@@ -31,6 +31,8 @@ fn default_imsg_path() -> String {
 #[serde(deny_unknown_fields, default)]
 pub struct UiConfig {
     pub mouse: bool,
+    /// What opens an attachment: a program and its arguments, split on whitespace and run without
+    /// a shell, with the file's path added last. `None` uses the platform's own opener.
     pub open_command: Option<String>,
 }
 

@@ -412,6 +412,48 @@ mod tests {
     }
 
     #[test]
+    fn fake_exit_counts_one_spawns_requests() {
+        let fake = FakeImsg::new()
+            .reply("status", json!({}))
+            .exit_after(3, 255);
+        let mut first = Client::new(&fake);
+        let mut second = Client::new(&fake);
+        // The second spawn's request does not bring the first one's exit closer.
+        second.call(1, "status");
+        assert_eq!(second.read().unwrap()["id"], 1);
+        for id in 1..=3 {
+            first.call(id, "status");
+            assert_eq!(first.read().unwrap()["id"], id);
+        }
+        assert!(first.read().is_none());
+        assert_eq!(first.io.process.wait().unwrap(), ExitKind::Code(255));
+        // Used up by the first spawn to reach it.
+        for id in 2..=4 {
+            second.call(id, "status");
+            assert_eq!(second.read().unwrap()["id"], id);
+        }
+        assert_eq!(second.io.process.try_wait().unwrap(), None);
+    }
+
+    #[test]
+    fn fake_logs_requests_across_spawns() {
+        let fake = FakeImsg::new().reply("status", json!({}));
+        let mut first = Client::new(&fake);
+        first.call(1, "status");
+        first.read().unwrap();
+        let mut second = Client::new(&fake);
+        second.call(1, "chats.list");
+        second.read().unwrap();
+        let methods: Vec<Value> = fake
+            .requests()
+            .iter()
+            .map(|request| request["method"].clone())
+            .collect();
+        assert_eq!(methods, ["status", "chats.list"]);
+        assert_eq!(fake.spawns(), 2);
+    }
+
+    #[test]
     fn fake_closes_on_stdin_eof() {
         let fake = FakeImsg::new().stderr("starting");
         let Client { io, mut out } = Client::new(&fake);

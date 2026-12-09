@@ -1,7 +1,10 @@
-//! View-ready data the session hands a window, and the types that stand in for the parts of it
-//! the session does not fill yet.
+//! View-ready data the session hands a window, and the attachment copies its runner makes.
+
+use std::path::PathBuf;
 
 use jiff::Timestamp;
+
+use crate::attach::AttachError;
 
 /// One row of the chat list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +34,8 @@ pub struct ConversationView {
     /// An older page may exist: the last page loaded was full and had something new in it.
     pub has_older: bool,
     pub loading_older: bool,
-    /// The link is connected and the session is not read-only.
+    /// The link is connected, imsg has not said its send lane is blocked, and the session is not
+    /// read-only.
     pub can_send: bool,
 }
 
@@ -108,18 +112,40 @@ pub enum SendState {
     Sending,
     Sent,
     NotSent,
-    /// The link dropped or timed out mid-send, so the message may have gone out.
+    /// imsg could not say whether the message went out, or the link dropped before it answered.
+    /// Never sent again on its own: sending again could deliver it twice.
     MaybeSent,
 }
 
 /// How opening an attachment is going.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttachmentState {}
+pub enum AttachmentState {
+    /// Being copied from the Mac: `done` bytes so far of `total`, when imsg gave the size.
+    Fetching {
+        done: u64,
+        total: Option<u64>,
+    },
+    /// The viewer has started.
+    Opened,
+    Failed(AttachError),
+}
 
 /// An attachment for the runner to copy from the Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FetchJob;
+pub(crate) struct FetchJob {
+    pub message_id: i64,
+    pub index: usize,
+    /// The file's path on the Mac.
+    pub remote: String,
+    /// Where the copy goes in the cache.
+    pub dest: PathBuf,
+}
 
 /// How copying an attachment ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FetchOutcome;
+pub(crate) struct FetchOutcome {
+    pub message_id: i64,
+    pub index: usize,
+    /// The copy's path in the cache.
+    pub result: Result<PathBuf, AttachError>,
+}

@@ -119,7 +119,8 @@ pub struct Status {
     pub version: String,
     #[serde(default)]
     pub methods: Vec<String>,
-    /// Not ready when imsg leaves it out.
+    /// Ready when imsg leaves it out, as an older imsg may: its `methods` then say what it can do,
+    /// and one that lacks a method must still fail the startup check.
     #[serde(default)]
     pub database: DatabaseStatus,
     /// Available when imsg leaves it out, so a missing block never starts a warm-up poll.
@@ -127,11 +128,20 @@ pub struct Status {
     pub contacts: ContactsStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DatabaseStatus {
     pub ready: bool,
     #[serde(default)]
     pub path: Option<String>,
+}
+
+impl Default for DatabaseStatus {
+    fn default() -> Self {
+        Self {
+            ready: true,
+            path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -245,11 +255,14 @@ mod tests {
         assert_eq!(
             status.database,
             DatabaseStatus {
-                ready: false,
+                ready: true,
                 path: None
             }
         );
         assert!(status.contacts.available);
+        let status: Status =
+            serde_json::from_str(r#"{"version": "9.9.9", "database": {"ready": false}}"#).unwrap();
+        assert!(!status.database.ready);
         let status: Status =
             serde_json::from_str(r#"{"version": "9.9.9", "contacts": {"available": false}}"#)
                 .unwrap();

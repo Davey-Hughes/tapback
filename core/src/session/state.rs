@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -13,12 +13,15 @@ use serde_json::{Value, json};
 
 use super::views::{FetchJob, FetchOutcome};
 use super::{
-    Action, AttachmentKind, AttachmentView, Body, ChatView, ConversationView, Event, FailReason,
-    LinkState, MessageKey, MessageView, Notice, ReactionCount, ReplyView, SeenMap, Timing,
+    Action, AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
+    Event, FailReason, LinkState, MessageKey, MessageView, Notice, ReactionCount, ReplyView,
+    SeenMap, SendState, Timing,
 };
-use crate::imsg::link::{LinkError, LinkEvent};
+use crate::attach::{AttachError, cache_path, messages_dir, validate};
+use crate::imsg::link::{LinkError, LinkEvent, LinkExit};
 use crate::imsg::types::{
-    Attachment, Chat, Message, Notification, Reaction, RpcError, Status, strip_part_prefix,
+    Attachment, Chat, Message, Notification, Reaction, RpcError, SendResult, Status,
+    strip_part_prefix,
 };
 
 /// The methods tapback cannot work without, checked against `status.methods`. Only that list
@@ -37,6 +40,27 @@ const ATTACHMENT_PLACEHOLDER: char = '\u{FFFC}';
 const TAPBACKS: [&str; 6] = ["love", "like", "dislike", "laugh", "emphasis", "question"];
 /// How much of an answered message a reply quotes.
 const QUOTE_CHARS: usize = 60;
+/// imsg's error for a send its send lane refused because an earlier send still holds it. Only a
+/// new child clears the lane, so every send on this link would fail the same way.
+const LANE_BLOCKED: i64 = -32004;
+/// imsg's error for a request that needs the Mac's message database while it cannot be read. The
+/// same imsg answers once it can read it again, so the request is asked again on the same link.
+const DATABASE_UNAVAILABLE: i64 = -32002;
+/// JSON-RPC's errors for a method the server does not know and for params it refuses. Every link
+/// starts with the same requests, so a startup request refused this way fails on every new link.
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+/// What ssh writes to stderr when the Mac refuses it in a way only the user can fix, such as a key,
+/// the known hosts, the host name, the ssh config's permissions or the algorithms on offer: no
+/// other try can work until one of them changes.
+const SSH_REFUSALS: [&str; 6] = [
+    "Permission denied",
+    "Host key verification failed",
+    "Could not resolve hostname",
+    "Too many authentication failures",
+    "Bad owner or permissions",
+    "Unable to negotiate",
+];
 
 /// What the state starts from.
 pub(crate) struct StateConfig {
@@ -45,6 +69,8 @@ pub(crate) struct StateConfig {
     pub read_only: bool,
     /// imsg runs over ssh, so an attachment is copied here before it opens.
     pub remote: bool,
+    /// Holds attachments copied from the Mac.
+    pub cache_dir: PathBuf,
     /// The seen map as loaded when the session opened.
     pub seen: SeenMap,
 }
@@ -54,7 +80,6 @@ pub(crate) struct StateConfig {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Now {
     pub mono: Instant,
-    #[expect(dead_code, reason = "read once the state stamps rows it makes itself")]
     pub wall: Timestamp,
 }
 
@@ -75,11 +100,20 @@ pub(crate) enum Input {
     },
     /// Sent every `Timing::tick`; deadlines are checked here.
     Tick,
-    #[expect(
-        dead_code,
-        reason = "attachment copies have no effect on the state yet"
-    )]
+    /// How far the copy of an attachment has come: `done` bytes so far.
+    FetchProgress {
+        message_id: i64,
+        index: usize,
+        done: u64,
+    },
+    /// How the copy of an attachment ended.
     Fetch(FetchOutcome),
+    /// How starting the viewer on an attachment went; `Err` says why, for the window.
+    Opened {
+        message_id: i64,
+        index: usize,
+        result: Result<(), String>,
+    },
     /// The seen file changed on disk, as another window saved it; the map is what it now holds.
     SeenChanged(SeenMap),
     /// The runner could not hand the request carrying `tag` to a link, so no answer will come.
@@ -105,12 +139,16 @@ pub(crate) enum Effect {
     /// Close the link. Its `Ended` may still arrive.
     StopLink,
     WriteSeen(SeenMap),
-    /// Copy an attachment, then send `Fetch` with how it went.
-    #[expect(dead_code, reason = "the state does not copy attachments yet")]
+    /// Copy an attachment into the cache, sending `FetchProgress` as it goes and `Fetch` with how
+    /// it ended. A file already at the job's `dest` is a finished copy, so it counts as copied
+    /// at once.
     Fetch(FetchJob),
-    /// Open a file with the user's opener.
-    #[expect(dead_code, reason = "the state does not open attachments yet")]
-    Open(PathBuf),
+    /// Open a file with the user's opener, then send `Opened` with how it went.
+    Open {
+        message_id: i64,
+        index: usize,
+        path: PathBuf,
+    },
 }
 
 /// What a request was for, so its answer reaches the code that asked.
@@ -128,7 +166,6 @@ pub(crate) enum Tag {
         open: u64,
     },
     /// A send, by the local id of the row that shows it.
-    #[expect(dead_code, reason = "the state does not send yet")]
     Send {
         local: u64,
     },
@@ -157,7 +194,7 @@ enum Phase {
     Retrying {
         at: Instant,
     },
-    /// Stopped for good: retrying cannot fix what went wrong.
+    /// Stopped until the user asks for another try: waiting cannot fix what went wrong.
     Failed,
 }
 
@@ -219,6 +256,9 @@ struct Loaded {
 #[allow(clippy::struct_excessive_bools)]
 struct Open {
     chat_id: i64,
+    /// What a send names the chat by: it stays valid when the Mac's database is replaced, unlike
+    /// `chat_id`.
+    guid: String,
     /// Counts openings across the session; carried in history requests.
     generation: u64,
     title: String,
@@ -231,14 +271,57 @@ struct Open {
     loading_older: bool,
 }
 
+/// A message the user sent, from the Enter until a row imsg stored takes its place.
+struct Outgoing {
+    /// Numbers the send across the session; its row's `MessageKey::Local`.
+    local: u64,
+    chat_id: i64,
+    /// As typed, which is what imsg was asked to send.
+    text: String,
+    state: SendState,
+    /// When the user sent it, which places its row among the chat's.
+    at: Timestamp,
+    /// The stored row's id, once the answer names it.
+    id: Option<i64>,
+    /// The newest row id when the send was asked for: a row at or before it was already there,
+    /// so it cannot be this send's echo.
+    after: Option<i64>,
+}
+
+/// A new row the user sent, kept while a send still waiting on its answer could turn out to be
+/// it: the echo can arrive before an answer that then says only that the send may have gone.
+struct Echo {
+    id: i64,
+    chat_id: i64,
+    /// Trimmed, as the comparison with a send's text is.
+    text: String,
+}
+
 /// The session's state: how far the link has come and what the window has been shown.
+// Each flag is a separate fact about the session or its link, so none folds into another.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct State {
     timing: Timing,
     read_only: bool,
-    #[expect(dead_code, reason = "read once the state opens attachments")]
+    /// imsg runs behind ssh, which gives exit codes 255 and 127 their meaning, and attachments are
+    /// copied before they open.
     remote: bool,
     seen: SeenMap,
     phase: Phase,
+    /// How many tries to start a link there have been since a link last stayed connected for
+    /// `backoff_reset_after`. Each try waits twice as long as the one before it.
+    tries: u32,
+    /// When the link connected, while it is connected.
+    connected_at: Option<Instant>,
+    /// A link has been lost since the session opened, so the next one to connect reloads the open
+    /// chat: the cursor replays new rows but not the edits and unsends made in between.
+    relinked: bool,
+    /// Requests that found the database unreadable, with when each is asked again. Only
+    /// `chats.list`, `messages.history` and the startup `status` are kept here.
+    db_retries: Vec<(Instant, Tag)>,
+    /// How many answers in a row found the database unreadable; 0 once one gets through. Retries
+    /// wait on the link's schedule, counted by this.
+    db_tries: u32,
     contacts: Contacts,
     /// The last chat list from imsg, newest first.
     chats: Vec<Chat>,
@@ -263,6 +346,26 @@ pub(crate) struct State {
     lists_waiting: usize,
     /// When the chat list is fetched again; moved on whenever one is asked for.
     next_refresh: Option<Instant>,
+    /// Sends whose stored row has not taken their place, oldest first. Kept apart from `Open` so
+    /// that a send outlives switching chats and every send in flight is in one list when the link
+    /// goes.
+    sends: Vec<Outgoing>,
+    /// How many sends the session has made, which numbers each one.
+    sent: u64,
+    /// The user's own new rows that a send in flight could still claim, oldest first.
+    echoes: Vec<Echo>,
+    /// imsg said this link's send lane is blocked: no send is offered, and the link restarts once
+    /// no send waits on it.
+    blocked: bool,
+    /// The Messages attachments folder on the machine imsg runs on, from the last startup
+    /// `status`; `None` when it named no database. Only files in it are opened.
+    attachments_dir: Option<PathBuf>,
+    /// Holds attachments copied from the Mac.
+    cache_dir: PathBuf,
+    /// Attachments being copied or opened, by message id and index, each with its size as imsg
+    /// gave it, for the progress shown. Opening one again waits for it to end rather than copy it
+    /// twice.
+    opening: HashMap<(i64, usize), Option<u64>>,
 }
 
 impl State {
@@ -273,6 +376,11 @@ impl State {
             remote: config.remote,
             seen: config.seen,
             phase: Phase::Starting,
+            tries: 0,
+            connected_at: None,
+            relinked: false,
+            db_retries: Vec::new(),
+            db_tries: 0,
             contacts: Contacts::Unknown,
             chats: Vec::new(),
             names: HashMap::new(),
@@ -285,6 +393,13 @@ impl State {
             shown_conversation: None,
             lists_waiting: 0,
             next_refresh: None,
+            sends: Vec::new(),
+            sent: 0,
+            echoes: Vec::new(),
+            blocked: false,
+            attachments_dir: None,
+            cache_dir: config.cache_dir,
+            opening: HashMap::new(),
         }
     }
 
@@ -299,52 +414,74 @@ impl State {
 
     pub(crate) fn handle(&mut self, input: Input, now: Now) -> Vec<Effect> {
         let mut out = Vec::new();
-        let tick = matches!(input, Input::Tick);
+        let quiet = matches!(input, Input::Tick | Input::FetchProgress { .. });
         match input {
             Input::LinkStarted => {
                 self.phase = Phase::Checking;
                 out.push(request("status", None, Tag::Status(StatusFor::Startup)));
             }
             Input::SpawnFailed { not_found: true } => {
-                // A missing program does not appear on a retry.
-                self.fail(FailReason::ImsgNotFound, &mut out);
+                // A missing program does not appear on a retry. Over ssh the program is ssh: imsg
+                // missing on the Mac shows as the remote shell's exit instead.
+                let reason = if self.remote {
+                    FailReason::SshNotFound
+                } else {
+                    FailReason::ImsgNotFound
+                };
+                self.fail(reason, now, &mut out);
             }
             Input::SpawnFailed { not_found: false } => self.retry_later(now, &mut out),
-            Input::Link(LinkEvent::Ended { .. }) => {
+            Input::Link(LinkEvent::Ended {
+                exit, stderr_tail, ..
+            }) => {
                 // A link the state stopped ends too, and before `LinkStarted` no link it wants
                 // exists yet: only losing one it still wanted retries.
                 if !matches!(
                     self.phase,
                     Phase::Starting | Phase::Retrying { .. } | Phase::Failed
                 ) {
-                    self.retry_later(now, &mut out);
+                    let connected = self.connected_at.is_some();
+                    match fatal_exit(self.remote, connected, exit, stderr_tail) {
+                        Some(reason) => self.fail(reason, now, &mut out),
+                        None => self.retry_later(now, &mut out),
+                    }
                 }
             }
             Input::Link(LinkEvent::Response { tag, result }) => {
                 self.response(tag, result, now, &mut out);
             }
             Input::Tick => self.tick(now, &mut out),
-            Input::Action(action) => self.action(&action, &mut out),
+            Input::Action(action) => self.action(&action, now, &mut out),
             Input::Link(LinkEvent::Notification(notification)) => {
                 self.notification(notification, now, &mut out);
             }
             Input::RequestFailed { tag, .. } => self.not_sent(tag, now, &mut out),
-            Input::Fetch(_) => {}
+            Input::FetchProgress {
+                message_id,
+                index,
+                done,
+            } => self.fetch_progress(message_id, index, done, &mut out),
+            Input::Fetch(outcome) => self.fetched(outcome, &mut out),
+            Input::Opened {
+                message_id,
+                index,
+                result,
+            } => self.attachment_opened(message_id, index, result, &mut out),
             Input::SeenChanged(other) => {
                 if self.seen.merge(&other) {
                     self.emit_chats(&mut out);
                 }
             }
         }
-        // A tick changes nothing the conversation shows, and building it every second for
-        // nothing would cost more than the check saves.
-        if !tick {
+        // Neither a tick nor a copy's progress changes what the conversation shows, and building it
+        // for each would cost more than the check saves.
+        if !quiet {
             self.emit_conversation(&mut out);
         }
         out
     }
 
-    fn action(&mut self, action: &Action, out: &mut Vec<Effect>) {
+    fn action(&mut self, action: &Action, now: Now, out: &mut Vec<Effect>) {
         match action {
             Action::OpenChat { chat_id } => self.open_chat(*chat_id, out),
             Action::CloseChat => {
@@ -355,8 +492,196 @@ impl State {
             }
             Action::LoadOlder => self.load_older(out),
             Action::Seen { chat_id } => self.mark_seen(*chat_id, out),
-            Action::SendText { .. } | Action::OpenAttachment { .. } | Action::Reconnect => {}
+            Action::SendText { text } => self.send_text(text, now, out),
+            Action::Reconnect => self.reconnect_now(out),
+            Action::OpenAttachment { message_id, index } => {
+                self.open_attachment(*message_id, *index, out);
+            }
         }
+    }
+
+    /// Starts the link now: the try that was waiting goes at once, and after a failure the user
+    /// may since have fixed, the next try does. A link already starting or up has nothing to skip.
+    fn reconnect_now(&mut self, out: &mut Vec<Effect>) {
+        match self.phase {
+            Phase::Retrying { .. } => {}
+            Phase::Failed => self.tries = self.tries.saturating_add(1),
+            Phase::Starting | Phase::Checking | Phase::Subscribing | Phase::Connected => return,
+        }
+        self.phase = Phase::Starting;
+        out.push(Effect::StartLink);
+        out.push(Effect::Emit(Event::Link(LinkState::Reconnecting {
+            attempt: self.tries,
+            retry_in: Duration::ZERO,
+        })));
+    }
+
+    /// Whether a send can go out now. Over a link that is not connected it would only fail or be
+    /// queued, and nothing may send later on its own.
+    fn can_send(&self) -> bool {
+        self.phase == Phase::Connected && !self.read_only && !self.blocked
+    }
+
+    /// Sends to the open chat, and shows the message at once as sending.
+    fn send_text(&mut self, text: &str, now: Now, out: &mut Vec<Effect>) {
+        // Only this check trims: imsg gets the text as typed.
+        if text.trim().is_empty() || !self.can_send() {
+            return;
+        }
+        let Some(open) = &self.open else {
+            return;
+        };
+        self.sent += 1;
+        let local = self.sent;
+        self.sends.push(Outgoing {
+            local,
+            chat_id: open.chat_id,
+            text: text.to_owned(),
+            state: SendState::Sending,
+            at: now.wall,
+            id: None,
+            after: self.max_rowid,
+        });
+        out.push(request(
+            "send",
+            Some(json!({"chat_guid": open.guid, "text": text})),
+            Tag::Send { local },
+        ));
+    }
+
+    /// How a send ended, from imsg's answer.
+    fn send_answered(
+        &mut self,
+        local: u64,
+        result: Result<Value, RpcError>,
+        now: Now,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(send) = self.sends.iter_mut().find(|send| send.local == local) else {
+            return;
+        };
+        // A send the link's end already settled keeps that outcome.
+        if send.state != SendState::Sending {
+            return;
+        }
+        match result.map(serde_json::from_value::<SendResult>) {
+            Ok(Ok(SendResult { ok: true, id, .. })) => {
+                send.state = SendState::Sent;
+                send.id = id;
+            }
+            Err(error) if error.code == LANE_BLOCKED => {
+                send.state = SendState::NotSent;
+                // Every send queued behind the one that blocked the lane is refused too, and the
+                // window needs telling only once per link.
+                if !self.blocked {
+                    self.blocked = true;
+                    out.push(Effect::Emit(Event::Notice(Notice::SendBlocked)));
+                }
+            }
+            Err(error) if error.retry_safe() == Some(true) => send.state = SendState::NotSent,
+            // An answer short of a clear yes, or an error that does not rule the send out, may
+            // still hide a message that went out.
+            _ => send.state = SendState::MaybeSent,
+        }
+        self.settle_sends(now, out);
+    }
+
+    /// A send the runner could not hand to a link: none was running, or it had ended before the
+    /// write, so nothing reached imsg.
+    fn send_not_taken(&mut self, local: u64, now: Now, out: &mut Vec<Effect>) {
+        if let Some(send) = self
+            .sends
+            .iter_mut()
+            .find(|send| send.local == local && send.state == SendState::Sending)
+        {
+            send.state = SendState::NotSent;
+        }
+        self.settle_sends(now, out);
+    }
+
+    /// After a send's outcome changed: a send whose stored row is already here gives way to it,
+    /// the rest claim echoes, and a blocked link restarts once nothing waits on it.
+    fn settle_sends(&mut self, now: Now, out: &mut Vec<Effect>) {
+        let open = self.open.as_ref();
+        let echoes = &mut self.echoes;
+        self.sends.retain(|send| {
+            let Some(id) = send.id else {
+                return true;
+            };
+            if let Some(at) = echoes.iter().position(|echo| echo.id == id) {
+                echoes.remove(at);
+                return false;
+            }
+            !open.is_some_and(|open| {
+                open.chat_id == send.chat_id && open.messages.iter().any(|m| m.id == id)
+            })
+        });
+        self.claim_echoes();
+        self.unblock(now, out);
+    }
+
+    /// Lets each send waiting on its echo take the first own row that can be it, oldest send
+    /// first, so one row settles one send. Then drops the rows that no send still waiting on an
+    /// answer could claim.
+    fn claim_echoes(&mut self) {
+        let echoes = &mut self.echoes;
+        self.sends.retain(|send| {
+            if !send.waits_for_echo() {
+                return true;
+            }
+            match echoes.iter().position(|echo| send.could_be(echo)) {
+                Some(at) => {
+                    echoes.remove(at);
+                    false
+                }
+                None => true,
+            }
+        });
+        let sends = &self.sends;
+        self.echoes.retain(|echo| {
+            sends
+                .iter()
+                .any(|send| send.state == SendState::Sending && send.could_be(echo))
+        });
+    }
+
+    /// A new row may be what a send was waiting for: its stored row, by the id its answer named,
+    /// or else its echo, by text.
+    fn row_for_sends(&mut self, row: &Message, fresh: bool) {
+        let before = self.sends.len();
+        self.sends.retain(|send| send.id != Some(row.id));
+        // A row seen before, as after a resubscribe, already had its chance to settle a send.
+        if self.sends.len() < before || !fresh || !row.is_from_me {
+            return;
+        }
+        self.echoes.push(Echo {
+            id: row.id,
+            chat_id: row.chat_id,
+            text: row.text.as_deref().unwrap_or_default().trim().to_owned(),
+        });
+        self.claim_echoes();
+    }
+
+    /// Restarts a link whose send lane is blocked once no send waits on its answer: stopping the
+    /// link sooner would turn an answer still to come into "may have sent".
+    fn unblock(&mut self, now: Now, out: &mut Vec<Effect>) {
+        if !self.blocked
+            || self
+                .sends
+                .iter()
+                .any(|send| send.state == SendState::Sending)
+        {
+            return;
+        }
+        out.push(Effect::StopLink);
+        self.link_gone(now);
+        // At once: the link did not fail, and a send into the old lane would fail the same way.
+        self.phase = Phase::Starting;
+        out.push(Effect::StartLink);
+        out.push(Effect::Emit(Event::Link(LinkState::Reconnecting {
+            attempt: 1,
+            retry_in: Duration::ZERO,
+        })));
     }
 
     /// The chat's newest message is on screen: its dot clears, and the other windows learn of it
@@ -375,6 +700,127 @@ impl State {
         }
     }
 
+    /// Opens attachment `index` of loaded message `message_id`: where it is when imsg runs here,
+    /// from a copy in the cache when imsg runs on the Mac. One not loaded, or already on its way,
+    /// is left alone.
+    fn open_attachment(&mut self, message_id: i64, index: usize, out: &mut Vec<Effect>) {
+        if self.opening.contains_key(&(message_id, index)) {
+            return;
+        }
+        let Some((guid, attachment)) = self.open.as_ref().and_then(|open| {
+            let message = open.messages.iter().find(|m| m.id == message_id)?;
+            Some((
+                message.guid.clone(),
+                message.attachments.get(index)?.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let failed = |error| attachment_event(message_id, index, AttachmentState::Failed(error));
+        let Some(original) = attachment.original_path.filter(|_| !attachment.missing) else {
+            out.push(failed(AttachError::Missing));
+            return;
+        };
+        // With no folder to check against, no path is trusted.
+        let checked = self
+            .attachments_dir
+            .as_deref()
+            .map_or(Err(AttachError::OutsideMessages), |dir| {
+                validate(&original, dir)
+            });
+        let path = match checked {
+            Ok(path) => path,
+            Err(error) => {
+                out.push(failed(error));
+                return;
+            }
+        };
+        self.opening
+            .insert((message_id, index), attachment.total_bytes);
+        if !self.remote {
+            out.push(Effect::Open {
+                message_id,
+                index,
+                path,
+            });
+            return;
+        }
+        // The sender's name for the file keeps its extension, which a viewer goes by; the Mac's
+        // own name for it is next best.
+        let name = named(attachment.transfer_name.as_deref())
+            .or_else(|| original.rsplit('/').next())
+            .unwrap_or_default();
+        let dest = cache_path(&self.cache_dir, &guid, index, name);
+        out.push(attachment_event(
+            message_id,
+            index,
+            AttachmentState::Fetching {
+                done: 0,
+                total: attachment.total_bytes,
+            },
+        ));
+        out.push(Effect::Fetch(FetchJob {
+            message_id,
+            index,
+            remote: original,
+            dest,
+        }));
+    }
+
+    fn fetch_progress(&self, message_id: i64, index: usize, done: u64, out: &mut Vec<Effect>) {
+        if let Some(&total) = self.opening.get(&(message_id, index)) {
+            out.push(attachment_event(
+                message_id,
+                index,
+                AttachmentState::Fetching { done, total },
+            ));
+        }
+    }
+
+    /// A finished copy opens; a failed one ends the attachment's turn.
+    fn fetched(&mut self, outcome: FetchOutcome, out: &mut Vec<Effect>) {
+        let FetchOutcome {
+            message_id,
+            index,
+            result,
+        } = outcome;
+        if !self.opening.contains_key(&(message_id, index)) {
+            return;
+        }
+        match result {
+            Ok(path) => out.push(Effect::Open {
+                message_id,
+                index,
+                path,
+            }),
+            Err(error) => {
+                self.opening.remove(&(message_id, index));
+                out.push(attachment_event(
+                    message_id,
+                    index,
+                    AttachmentState::Failed(error),
+                ));
+            }
+        }
+    }
+
+    fn attachment_opened(
+        &mut self,
+        message_id: i64,
+        index: usize,
+        result: Result<(), String>,
+        out: &mut Vec<Effect>,
+    ) {
+        if self.opening.remove(&(message_id, index)).is_none() {
+            return;
+        }
+        let state = match result {
+            Ok(()) => AttachmentState::Opened,
+            Err(why) => AttachmentState::Failed(AttachError::Open(why)),
+        };
+        out.push(attachment_event(message_id, index, state));
+    }
+
     fn open_chat(&mut self, chat_id: i64, out: &mut Vec<Effect>) {
         // A chat the list does not hold has no title or GUID to show or send to.
         let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id) else {
@@ -383,6 +829,7 @@ impl State {
         self.opened += 1;
         self.open = Some(Open {
             chat_id,
+            guid: chat.guid.clone(),
             generation: self.opened,
             title: chat_title(chat, &self.names),
             is_group: chat.is_group,
@@ -459,6 +906,8 @@ impl State {
         for row in &rows {
             names_changed |= self.learn_name(row);
         }
+        self.sends
+            .retain(|send| send.id.is_none_or(|id| rows.iter().all(|row| row.id != id)));
 
         let Some(open) = &mut self.open else {
             return;
@@ -491,7 +940,7 @@ impl State {
 
     /// Emits the open conversation when it differs from the one last emitted.
     fn emit_conversation(&mut self, out: &mut Vec<Effect>) {
-        let can_send = self.phase == Phase::Connected && !self.read_only;
+        let can_send = self.can_send();
         let Some(open) = &mut self.open else {
             return;
         };
@@ -499,15 +948,25 @@ impl State {
             open.title = chat_title(chat, &self.names);
             open.is_group = chat.is_group;
         }
+        let mut messages: Vec<MessageView> = open
+            .messages
+            .iter()
+            .map(|message| message.view(&open.messages))
+            .collect();
+        messages.extend(
+            self.sends
+                .iter()
+                .filter(|send| send.chat_id == open.chat_id)
+                .map(Outgoing::view),
+        );
+        // Stable, so loaded rows keep their order and a send goes after a loaded row of the same
+        // instant.
+        messages.sort_by_key(|message| (message.at, matches!(message.key, MessageKey::Local(_))));
         let view = ConversationView {
             chat_id: open.chat_id,
             title: open.title.clone(),
             is_group: open.is_group,
-            messages: open
-                .messages
-                .iter()
-                .map(|message| message.view(&open.messages))
-                .collect(),
+            messages,
             has_older: open.has_older,
             loading_older: open.loading_older,
             can_send,
@@ -525,6 +984,16 @@ impl State {
         now: Now,
         out: &mut Vec<Effect>,
     ) {
+        match &result {
+            Err(error) => {
+                if self.refused(tag, error.code, now, out) {
+                    return;
+                }
+            }
+            // The database answered, so it is readable again.
+            Ok(_) if matches!(tag, Tag::ChatsList | Tag::History { .. }) => self.db_tries = 0,
+            Ok(_) => {}
+        }
         match tag {
             Tag::Status(StatusFor::Startup) => self.startup_status(parse(result), now, out),
             Tag::Status(StatusFor::Contacts) => self.contacts_status(parse(result), now, out),
@@ -536,8 +1005,108 @@ impl State {
                 open,
             } => self.history(chat_id, older, open, result.ok(), out),
             Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, parse(result), out),
-            Tag::Send { .. } => {}
+            Tag::Send { local } => self.send_answered(local, result, now, out),
         }
+    }
+
+    /// Acts on an error code that means more than a failed request. True when that is all the
+    /// answer needs; false passes it on to the request's own handler.
+    fn refused(&mut self, tag: Tag, code: i64, now: Now, out: &mut Vec<Effect>) -> bool {
+        match (tag, code) {
+            (Tag::ChatsList | Tag::History { .. }, DATABASE_UNAVAILABLE) => {
+                // A list stays counted as waiting, so no refresh goes out on top of the retry.
+                let wait = self.database_unreadable(out);
+                self.db_retries.push((now.mono + wait, tag));
+                true
+            }
+            // Without the feed the link is no use, so the handler restarts it as for any failure.
+            (Tag::Subscribe, DATABASE_UNAVAILABLE) => {
+                self.database_unreadable(out);
+                false
+            }
+            (Tag::Status(StatusFor::Startup), _) if self.phase == Phase::Checking => {
+                self.startup_refused("status", code, now, out)
+            }
+            // Only at startup: after an overflow, what imsg refused may be the cursor the overflow
+            // named, and the startup that follows subscribes from the state's own.
+            (Tag::Subscribe, _) if self.phase == Phase::Subscribing => {
+                self.startup_refused("watch.subscribe", code, now, out)
+            }
+            _ => false,
+        }
+    }
+
+    /// Stops the link for good when imsg does not know a startup request's method or refuses its
+    /// params; whether it did.
+    fn startup_refused(
+        &mut self,
+        method: &str,
+        code: i64,
+        now: Now,
+        out: &mut Vec<Effect>,
+    ) -> bool {
+        let reason = match code {
+            METHOD_NOT_FOUND => FailReason::MissingMethod(method.to_owned()),
+            INVALID_PARAMS => FailReason::Incompatible {
+                method: method.to_owned(),
+            },
+            _ => return false,
+        };
+        self.fail(reason, now, out);
+        out.push(Effect::StopLink);
+        true
+    }
+
+    /// Counts an answer that found the database unreadable, telling the window on the first in a
+    /// row; returns how long a request it refused waits before it is asked again.
+    fn database_unreadable(&mut self, out: &mut Vec<Effect>) -> Duration {
+        if self.db_tries == 0 {
+            out.push(Effect::Emit(Event::Notice(Notice::DatabaseUnavailable)));
+        }
+        self.db_tries = self.db_tries.saturating_add(1);
+        self.backoff(self.db_tries)
+    }
+
+    /// Asks again each request whose wait for the database is over.
+    fn retry_database(&mut self, now: Now, out: &mut Vec<Effect>) {
+        let (due, waiting) = std::mem::take(&mut self.db_retries)
+            .into_iter()
+            .partition(|(at, _)| now.mono >= *at);
+        self.db_retries = waiting;
+        for (_, tag) in due {
+            match tag {
+                Tag::ChatsList => self.ask_for_list(now, out),
+                Tag::History {
+                    chat_id,
+                    older,
+                    open,
+                } => self.ask_history_again(chat_id, older, open, out),
+                Tag::Status(StatusFor::Startup) => {
+                    out.push(request("status", None, Tag::Status(StatusFor::Startup)));
+                }
+                // Nothing keeps any other request.
+                _ => {}
+            }
+        }
+    }
+
+    /// Asks again for a page that found the database unreadable, unless the window has since left
+    /// the opening that asked.
+    fn ask_history_again(&self, chat_id: i64, older: bool, generation: u64, out: &mut Vec<Effect>) {
+        let Some(open) = self
+            .open
+            .as_ref()
+            .filter(|open| open.chat_id == chat_id && open.generation == generation)
+        else {
+            return;
+        };
+        let end = match (older, open.messages.first()) {
+            (false, _) => None,
+            (true, Some(oldest)) => Some(oldest.created_at),
+            // `LoadOlder` asks only once a message is loaded, and loaded messages stay.
+            (true, None) => return,
+        };
+        out.push(history_request(chat_id, generation, end));
     }
 
     /// A request the runner could not hand to a link: no answer will come, so what waits on it
@@ -554,7 +1123,7 @@ impl State {
                 open,
             } => self.history(chat_id, older, open, None, out),
             Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, None, out),
-            Tag::Send { .. } => {}
+            Tag::Send { local } => self.send_not_taken(local, now, out),
         }
     }
 
@@ -567,16 +1136,26 @@ impl State {
             self.restart(now, out);
             return;
         };
+        if !status.database.ready {
+            // imsg lists its database reads only while it can read the database, so the methods
+            // say nothing until then. The same imsg reports it ready once it can, so the status is
+            // asked again on this link.
+            let wait = self.database_unreadable(out);
+            self.db_retries
+                .push((now.mono + wait, Tag::Status(StatusFor::Startup)));
+            return;
+        }
         if let Some(missing) = REQUIRED_METHODS
             .into_iter()
             .find(|required| !status.methods.iter().any(|m| m == required))
         {
             // An imsg without the method will not grow one on a retry.
-            self.fail(FailReason::MissingMethod(missing.to_owned()), out);
+            self.fail(FailReason::MissingMethod(missing.to_owned()), now, out);
             out.push(Effect::StopLink);
             return;
         }
         self.chats_get = status.methods.iter().any(|m| m == "chats.get");
+        self.attachments_dir = status.database.path.as_deref().and_then(messages_dir);
         self.phase = Phase::Subscribing;
         out.push(request(
             "watch.subscribe",
@@ -598,10 +1177,12 @@ impl State {
     }
 
     fn contacts_status(&mut self, status: Option<Status>, now: Now, out: &mut Vec<Effect>) {
-        let Contacts::Polling { waiting, .. } = &mut self.contacts else {
-            return;
-        };
-        *waiting = false;
+        match &mut self.contacts {
+            Contacts::Polling { waiting, .. } => *waiting = false,
+            // A poll still out when the session gave up can yet bring the names.
+            Contacts::GaveUp => {}
+            Contacts::Unknown | Contacts::Ready => return,
+        }
         if status.is_some_and(|status| status.contacts.available) {
             self.contacts = Contacts::Ready;
             // The list fetched before names loaded titles chats by handle, and the open chat's
@@ -623,7 +1204,11 @@ impl State {
         }
         if ok {
             self.phase = Phase::Connected;
+            self.connected_at = Some(now.mono);
             out.push(Effect::Emit(Event::Link(LinkState::Connected)));
+            if self.relinked {
+                self.reload_open(out);
+            }
         } else {
             // Without the watch feed no new message would arrive; a new link subscribes again.
             self.restart(now, out);
@@ -732,7 +1317,12 @@ impl State {
     /// A new row: the open chat shows it, and its chat's time and unread count follow. Whether
     /// the chat list changed.
     fn add_row(&mut self, row: Message, now: Now, out: &mut Vec<Effect>) -> bool {
+        // The feed delivers rows in id order, so one at or below the newest seen is a repeat.
+        let fresh = self.max_rowid < Some(row.id);
         self.max_rowid = self.max_rowid.max(Some(row.id));
+        if !row.is_reaction {
+            self.row_for_sends(&row, fresh);
+        }
         let chat_id = row.chat_id;
         let created_at = row.created_at;
         let unread = !row.is_from_me && row.is_read != Some(true);
@@ -837,6 +1427,7 @@ impl State {
             }
             _ => {}
         }
+        self.retry_database(now, out);
         if let Contacts::Polling {
             next,
             give_up,
@@ -857,6 +1448,11 @@ impl State {
     /// Asks for the chat list and moves the next refresh a full period on.
     fn list_chats(&mut self, now: Now, out: &mut Vec<Effect>) {
         self.lists_waiting += 1;
+        self.ask_for_list(now, out);
+    }
+
+    /// `list_chats` for a list already counted as waiting.
+    fn ask_for_list(&mut self, now: Now, out: &mut Vec<Effect>) {
         self.next_refresh = Some(now.mono + self.timing.chats_refresh);
         out.push(request(
             "chats.list",
@@ -880,21 +1476,33 @@ impl State {
         self.retry_later(now, out);
     }
 
-    /// Starts a new link after `backoff_start`.
+    /// Starts a new link once the next try's wait is over.
     fn retry_later(&mut self, now: Now, out: &mut Vec<Effect>) {
-        self.link_gone();
-        let wait = self.timing.backoff_start;
+        self.link_gone(now);
+        self.tries = self.tries.saturating_add(1);
+        let wait = self.backoff(self.tries);
         self.phase = Phase::Retrying {
             at: now.mono + wait,
         };
         out.push(Effect::Emit(Event::Link(LinkState::Reconnecting {
-            attempt: 1,
+            attempt: self.tries,
             retry_in: wait,
         })));
     }
 
-    fn fail(&mut self, reason: FailReason, out: &mut Vec<Effect>) {
-        self.link_gone();
+    /// The wait before try `n`: `backoff_start`, doubled for each try before it, at most
+    /// `backoff_max`.
+    fn backoff(&self, n: u32) -> Duration {
+        // Capped so the shift cannot overflow; the cap on the wait comes long before.
+        let doublings = n.saturating_sub(1).min(31);
+        self.timing
+            .backoff_start
+            .saturating_mul(1 << doublings)
+            .min(self.timing.backoff_max)
+    }
+
+    fn fail(&mut self, reason: FailReason, now: Now, out: &mut Vec<Effect>) {
+        self.link_gone(now);
         self.phase = Phase::Failed;
         out.push(Effect::Emit(Event::Link(LinkState::Failed { reason })));
     }
@@ -902,10 +1510,30 @@ impl State {
     /// Drops what waited on the link: none of its answers can arrive any more, and a poll or
     /// refresh left due would go to the next link before its startup checks. An older page still
     /// loading would otherwise block `LoadOlder` until the chat is opened again.
-    fn link_gone(&mut self) {
+    fn link_gone(&mut self, now: Now) {
+        // A link that stayed up long enough shows the Mac reachable again, so the next try waits
+        // the least; one that keeps dropping soon after it connects keeps the waits growing.
+        if self.connected_at.take().is_some_and(|at| {
+            now.mono.saturating_duration_since(at) >= self.timing.backoff_reset_after
+        }) {
+            self.tries = 0;
+        }
+        self.relinked = true;
+        // The next link lists the chats and reloads the open one anyway.
+        self.db_retries.clear();
         if let Some(open) = &mut self.open {
             open.loading_older = false;
         }
+        // Every way the state loses or stops a link passes here. A send still waiting may have
+        // gone out, and an echo already seen can still settle it.
+        for send in &mut self.sends {
+            if send.state == SendState::Sending {
+                send.state = SendState::MaybeSent;
+            }
+        }
+        self.claim_echoes();
+        // The lane belonged to the child that is gone.
+        self.blocked = false;
         if matches!(self.contacts, Contacts::Polling { .. }) {
             self.contacts = Contacts::Unknown;
         }
@@ -967,6 +1595,38 @@ impl Loaded {
             reactions: fold_reactions(&self.reactions),
             attachments: self.attachments.iter().map(attachment_view).collect(),
             send_state: None,
+        }
+    }
+}
+
+impl Outgoing {
+    /// "Sent" without the row's id, or "may have sent": only a row that echoes it tells more.
+    fn waits_for_echo(&self) -> bool {
+        match self.state {
+            SendState::MaybeSent => true,
+            SendState::Sent => self.id.is_none(),
+            SendState::Sending | SendState::NotSent => false,
+        }
+    }
+
+    /// Whether `echo` can be this send's own row: the same chat and text, and new since the send
+    /// was asked for.
+    fn could_be(&self, echo: &Echo) -> bool {
+        echo.chat_id == self.chat_id && Some(echo.id) > self.after && echo.text == self.text.trim()
+    }
+
+    fn view(&self) -> MessageView {
+        MessageView {
+            key: MessageKey::Local(self.local),
+            from_me: true,
+            sender: None,
+            body: Body::Text(self.text.clone()),
+            at: self.at,
+            edited: false,
+            reply: None,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            send_state: Some(self.state),
         }
     }
 }
@@ -1071,6 +1731,14 @@ fn attachment_view(attachment: &Attachment) -> AttachmentView {
     }
 }
 
+fn attachment_event(message_id: i64, index: usize, state: AttachmentState) -> Effect {
+    Effect::Emit(Event::Attachment {
+        message_id,
+        index,
+        state,
+    })
+}
+
 /// Text without the attachment placeholder; empty when nothing but whitespace is left.
 fn clean_text(text: Option<&str>) -> String {
     let text: String = text
@@ -1082,6 +1750,36 @@ fn clean_text(text: Option<&str>) -> String {
         String::new()
     } else {
         text
+    }
+}
+
+/// Why the link's exit means it cannot work, when another try could not change that. Only ssh gives
+/// 255 and 127 those meanings: run locally, they are imsg's own codes and the stderr is its own.
+/// ssh refuses before imsg runs, so a refusal is read only from a link that never `connected`:
+/// after that imsg writes to the same stderr, and a line of its own that matched would end the
+/// retries for good over a dropped connection.
+fn fatal_exit(
+    remote: bool,
+    connected: bool,
+    exit: LinkExit,
+    stderr_tail: Vec<String>,
+) -> Option<FailReason> {
+    if !remote {
+        return None;
+    }
+    match exit {
+        LinkExit::ImsgNotFound => Some(FailReason::ImsgNotFound),
+        LinkExit::SshFailed
+            if !connected
+                && stderr_tail
+                    .iter()
+                    .any(|line| SSH_REFUSALS.iter().any(|refusal| line.contains(refusal))) =>
+        {
+            Some(FailReason::SshRefused {
+                detail: stderr_tail,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1179,10 +1877,20 @@ mod tests {
 
     impl Run {
         fn new() -> Self {
+            Self::with(false)
+        }
+
+        /// A state whose imsg runs on the Mac, behind ssh.
+        fn over_ssh() -> Self {
+            Self::with(true)
+        }
+
+        fn with(remote: bool) -> Self {
             let config = StateConfig {
                 timing: Timing::default(),
                 read_only: false,
-                remote: false,
+                remote,
+                cache_dir: PathBuf::from("/synthetic/cache"),
                 seen: SeenMap::default(),
             };
             Self {
@@ -1223,11 +1931,17 @@ mod tests {
         }
 
         fn refuse(&mut self, tag: Tag) -> Vec<Effect> {
-            let error = RpcError {
-                code: -32603,
-                message: "synthetic failure".to_owned(),
-                data: None,
-            };
+            self.answer_error(
+                tag,
+                RpcError {
+                    code: -32603,
+                    message: "synthetic failure".to_owned(),
+                    data: None,
+                },
+            )
+        }
+
+        fn answer_error(&mut self, tag: Tag, error: RpcError) -> Vec<Effect> {
             self.handle(Input::Link(LinkEvent::Response {
                 tag,
                 result: Err(error),
@@ -1321,11 +2035,46 @@ mod tests {
         })
     }
 
+    /// The link ended as `exit`, with `stderr` as the last lines of its stderr.
+    fn ended_with(exit: LinkExit, stderr: &[&str]) -> Input {
+        Input::Link(LinkEvent::Ended {
+            exit,
+            stderr_tail: stderr.iter().map(|line| (*line).to_owned()).collect(),
+            unanswered: Vec::new(),
+        })
+    }
+
+    /// The first try after a drop.
     fn reconnecting() -> Effect {
-        Effect::Emit(Event::Link(LinkState::Reconnecting {
-            attempt: 1,
-            retry_in: secs(1),
-        }))
+        reconnecting_in(1, secs(1))
+    }
+
+    fn reconnecting_in(attempt: u32, retry_in: Duration) -> Effect {
+        Effect::Emit(Event::Link(LinkState::Reconnecting { attempt, retry_in }))
+    }
+
+    fn failed(reason: FailReason) -> Effect {
+        Effect::Emit(Event::Link(LinkState::Failed { reason }))
+    }
+
+    fn rpc_error(code: i64) -> RpcError {
+        RpcError {
+            code,
+            message: "synthetic error".to_owned(),
+            data: None,
+        }
+    }
+
+    fn reconnect() -> Input {
+        Input::Action(Action::Reconnect)
+    }
+
+    /// Runs the startup of the link the last `StartLink` asked for, through the subscription's
+    /// answer; returns what that answer did.
+    fn link_up(run: &mut Run) -> Vec<Effect> {
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        run.answer(Tag::Subscribe, json!({"subscription": 2}))
     }
 
     fn chat(value: Value) -> Chat {
@@ -1614,11 +2363,12 @@ mod tests {
     }
 
     #[test]
-    fn resubscribe_resumes_after_the_newest_row() {
-        let mut run = Run::new();
-        run.connect(ready());
+    fn resubscribe_uses_max_rowid() {
+        let mut run = ready_run();
+        run.handle(live(incoming(1, 301, "2026-12-09T13:00:00.000Z")));
+        // A row delivered late does not move the cursor back.
+        run.handle(live(incoming(2, 299, "2026-12-09T12:59:00.000Z")));
         run.handle(ended());
-        run.state.max_rowid = Some(9000);
         assert_eq!(run.ticks_until(secs(1)), [Effect::StartLink]);
         run.handle(Input::LinkStarted);
         let effects = run.answer(STARTUP, ready());
@@ -1626,9 +2376,104 @@ mod tests {
             requests(&effects)[0],
             (
                 "watch.subscribe",
-                Some(json!({"attachments": true, "include_reactions": true, "since_rowid": 9000}))
+                Some(json!({"attachments": true, "include_reactions": true, "since_rowid": 301}))
             )
         );
+    }
+
+    #[test]
+    fn backoff_doubles_to_thirty() {
+        let mut run = Run::new();
+        run.connect(ready());
+        let mut effects = run.handle(ended());
+        for (attempt, wait) in (1..).zip([1, 2, 4, 8, 16, 30, 30]) {
+            assert_eq!(effects, [reconnecting_in(attempt, secs(wait))]);
+            let dropped = run.at;
+            let early = run.tick_at(dropped + Duration::from_millis(wait * 1000 - 500));
+            assert!(early.is_empty(), "{early:?}");
+            assert_eq!(run.tick_at(dropped + secs(wait)), [Effect::StartLink]);
+            // Each new link starts, then drops before it connects.
+            run.handle(Input::LinkStarted);
+            effects = run.handle(ended());
+        }
+    }
+
+    #[test]
+    fn backoff_resets_after_a_good_minute() {
+        let mut run = Run::new();
+        run.connect(ready());
+        assert_eq!(run.handle(ended()), [reconnecting()]);
+        assert_eq!(run.ticks_until(secs(1)), [Effect::StartLink]);
+        link_up(&mut run);
+        // Connected at 1 s and lost a second short of a minute later: the waits go on growing.
+        run.at = secs(60);
+        assert_eq!(run.handle(ended()), [reconnecting_in(2, secs(2))]);
+        assert_eq!(run.ticks_until(secs(62)), [Effect::StartLink]);
+        link_up(&mut run);
+        // Connected at 62 s and lost a full minute later: back to the first wait.
+        run.at = secs(122);
+        assert_eq!(run.handle(ended()), [reconnecting()]);
+    }
+
+    #[test]
+    fn auth_failure_is_fatal() {
+        let refusals = [
+            "synthetic@synthetic-mac: Permission denied (publickey).",
+            "Host key verification failed.",
+            "ssh: Could not resolve hostname synthetic-mac: Name or service not known",
+            "Received disconnect from synthetic-mac port 22:2: Too many authentication failures",
+            "Bad owner or permissions on /home/synthetic/.ssh/config",
+            "Unable to negotiate with synthetic-mac port 22: no matching host key type found.",
+        ];
+        for refusal in refusals {
+            let mut run = Run::over_ssh();
+            run.start();
+            run.handle(Input::LinkStarted);
+            let tail = ["synthetic banner", refusal];
+            assert_eq!(
+                run.handle(ended_with(LinkExit::SshFailed, &tail)),
+                [failed(FailReason::SshRefused {
+                    detail: tail.map(str::to_owned).to_vec()
+                })]
+            );
+            let later = run.ticks_until(secs(120));
+            assert!(later.is_empty(), "{later:?}");
+        }
+
+        // Any other ssh failure, such as a dropped connection, is worth another try.
+        let mut run = Run::over_ssh();
+        run.connect(ready());
+        let dropped = ended_with(
+            LinkExit::SshFailed,
+            &["Connection to synthetic-mac closed by remote host."],
+        );
+        assert_eq!(run.handle(dropped), [reconnecting()]);
+    }
+
+    #[test]
+    fn a_refusal_line_after_connecting_retries() {
+        // ssh refuses before imsg runs, and once it runs imsg writes to the same stderr: a link
+        // that connected and then ends with 255 lost its connection, whatever the tail says.
+        let mut run = Run::over_ssh();
+        run.connect(ready());
+        let tail = ["synthetic imsg: Permission denied"];
+        assert_eq!(
+            run.handle(ended_with(LinkExit::SshFailed, &tail)),
+            [reconnecting()]
+        );
+    }
+
+    #[test]
+    fn local_exits_always_retry() {
+        // Without ssh, 255 and 127 are imsg's own exit codes, and its stderr is not ssh's.
+        for exit in [LinkExit::SshFailed, LinkExit::ImsgNotFound] {
+            let mut run = Run::new();
+            run.connect(ready());
+            assert_eq!(
+                run.handle(ended_with(exit, &["Permission denied"])),
+                [reconnecting()]
+            );
+        }
     }
 
     #[test]
@@ -1647,14 +2492,36 @@ mod tests {
     }
 
     #[test]
-    fn imsg_not_found_is_fatal() {
+    fn imsg_missing_is_fatal() {
         let mut run = Run::new();
         run.start();
         assert_eq!(
             run.handle(Input::SpawnFailed { not_found: true }),
-            [Effect::Emit(Event::Link(LinkState::Failed {
-                reason: FailReason::ImsgNotFound
-            }))]
+            [failed(FailReason::ImsgNotFound)]
+        );
+        let later = run.ticks_until(secs(120));
+        assert!(later.is_empty(), "{later:?}");
+
+        // Over ssh, the remote shell exits 127 when nothing runs at the imsg path.
+        let mut run = Run::over_ssh();
+        run.start();
+        run.handle(Input::LinkStarted);
+        assert_eq!(
+            run.handle(ended_with(
+                LinkExit::ImsgNotFound,
+                &["sh: imsg: command not found"]
+            )),
+            [failed(FailReason::ImsgNotFound)]
+        );
+        let later = run.ticks_until(secs(120));
+        assert!(later.is_empty(), "{later:?}");
+
+        // Over ssh, the program that cannot be found is ssh itself.
+        let mut run = Run::over_ssh();
+        run.start();
+        assert_eq!(
+            run.handle(Input::SpawnFailed { not_found: true }),
+            [failed(FailReason::SshNotFound)]
         );
         let later = run.ticks_until(secs(120));
         assert!(later.is_empty(), "{later:?}");
@@ -1669,6 +2536,10 @@ mod tests {
             [reconnecting()]
         );
         assert_eq!(run.ticks_until(secs(1)), [Effect::StartLink]);
+        assert_eq!(
+            run.handle(Input::SpawnFailed { not_found: false }),
+            [reconnecting_in(2, secs(2))]
+        );
     }
 
     #[test]
@@ -1685,9 +2556,9 @@ mod tests {
         run.handle(Input::LinkStarted);
         assert_eq!(
             run.answer(STARTUP, json!({"methods": []})),
-            [Effect::StopLink, reconnecting()]
+            [Effect::StopLink, reconnecting_in(2, secs(2))]
         );
-        assert_eq!(run.ticks_until(secs(2)), [Effect::StartLink]);
+        assert_eq!(run.ticks_until(secs(3)), [Effect::StartLink]);
         // Nor when it comes after the next start.
         let late = run.handle(ended());
         assert!(late.is_empty(), "{late:?}");
@@ -1696,7 +2567,83 @@ mod tests {
         run.answer(STARTUP, ready());
         assert_eq!(
             run.refuse(Tag::Subscribe),
+            [Effect::StopLink, reconnecting_in(3, secs(4))]
+        );
+    }
+
+    #[test]
+    fn a_startup_request_imsg_cannot_take_is_fatal() {
+        let mut run = Run::new();
+        run.start();
+        run.handle(Input::LinkStarted);
+        assert_eq!(
+            run.answer_error(STARTUP, rpc_error(-32601)),
+            [
+                failed(FailReason::MissingMethod("status".to_owned())),
+                Effect::StopLink
+            ]
+        );
+        let later = run.ticks_until(secs(120));
+        assert!(later.is_empty(), "{later:?}");
+
+        let mut run = Run::new();
+        run.start();
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        assert_eq!(
+            run.answer_error(Tag::Subscribe, rpc_error(-32602)),
+            [
+                failed(FailReason::Incompatible {
+                    method: "watch.subscribe".to_owned()
+                }),
+                Effect::StopLink
+            ]
+        );
+        let later = run.ticks_until(secs(120));
+        assert!(later.is_empty(), "{later:?}");
+
+        // After an overflow, what imsg refused may be the cursor the overflow named: the startup
+        // that follows subscribes from the state's own cursor, and decides.
+        let mut run = ready_run();
+        run.handle(notify(&fixture("notify-overflow.json")));
+        assert_eq!(
+            run.answer_error(Tag::Subscribe, rpc_error(-32602)),
             [Effect::StopLink, reconnecting()]
+        );
+    }
+
+    #[test]
+    fn reconnect_action_skips_the_wait() {
+        let mut run = Run::new();
+        run.connect(ready());
+        // A link that is up has no wait to skip.
+        let up = run.handle(reconnect());
+        assert!(up.is_empty(), "{up:?}");
+
+        run.handle(ended());
+        run.at = Duration::from_millis(200);
+        assert_eq!(
+            run.handle(reconnect()),
+            [Effect::StartLink, reconnecting_in(1, Duration::ZERO)]
+        );
+        // Nor does one already starting, and the wait it skipped starts nothing later.
+        let starting = run.handle(reconnect());
+        assert!(starting.is_empty(), "{starting:?}");
+        let later = run.ticks_until(secs(5));
+        assert!(later.is_empty(), "{later:?}");
+
+        // A failure no wait would fix is tried again too, as the next try.
+        assert_eq!(
+            run.handle(Input::SpawnFailed { not_found: true }),
+            [failed(FailReason::ImsgNotFound)]
+        );
+        assert_eq!(
+            run.handle(reconnect()),
+            [Effect::StartLink, reconnecting_in(2, Duration::ZERO)]
+        );
+        assert_eq!(
+            link_up(&mut run),
+            [Effect::Emit(Event::Link(LinkState::Connected))]
         );
     }
 
@@ -1724,7 +2671,10 @@ mod tests {
             tag: Tag::Subscribe,
             error: LinkError::Busy,
         };
-        assert_eq!(run.handle(busy), [Effect::StopLink, reconnecting()]);
+        assert_eq!(
+            run.handle(busy),
+            [Effect::StopLink, reconnecting_in(2, secs(2))]
+        );
     }
 
     #[test]
@@ -2728,6 +3678,190 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_reloads_open_chat() {
+        let mut run = ready_run();
+        opened(&mut run, 1, page(100..103));
+        run.handle(ended());
+        assert_eq!(run.ticks_until(secs(1)), [Effect::StartLink]);
+        let effects = link_up(&mut run);
+        assert_eq!(effects[0], Effect::Emit(Event::Link(LinkState::Connected)));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({"chat_id": 1, "limit": 50, "attachments": true}))
+            )]
+        );
+        assert_eq!(tags(&effects), [run.tag(1, false)]);
+
+        // The cursor does not replay an edit made while the link was down; the page shows it.
+        let mut newest = page(100..103);
+        newest["messages"][2]["text"] = json!("hello again");
+        newest["messages"][2]["edited_at"] = json!(at(103));
+        let view = conversation(&run.answer(run.tag(1, false), newest)).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102]);
+        assert_eq!(view.messages[2].body, Body::Text("hello again".to_owned()));
+        assert!(view.messages[2].edited);
+    }
+
+    fn database_unavailable() -> RpcError {
+        rpc_error(-32002)
+    }
+
+    fn database_notice() -> Effect {
+        Effect::Emit(Event::Notice(Notice::DatabaseUnavailable))
+    }
+
+    #[test]
+    fn database_unavailable_retries_request() {
+        let mut run = Run::new();
+        run.connect(ready());
+        // The link stays: the same imsg answers once the database can be read.
+        assert_eq!(
+            run.answer_error(Tag::ChatsList, database_unavailable()),
+            [database_notice()]
+        );
+        let early = run.tick_at(Duration::from_millis(500));
+        assert!(early.is_empty(), "{early:?}");
+        assert_eq!(
+            requests(&run.tick_at(secs(1))),
+            [("chats.list", Some(list_params()))]
+        );
+
+        // Told once while it lasts, and each retry waits twice as long.
+        let again = run.answer_error(Tag::ChatsList, database_unavailable());
+        assert!(again.is_empty(), "{again:?}");
+        let early = run.ticks_until(secs(2));
+        assert!(early.is_empty(), "{early:?}");
+        assert_eq!(tags(&run.tick_at(secs(3))), [Tag::ChatsList]);
+
+        // A success ends it, so the next failure is told again and waits the least. A history
+        // page is asked for again the same way.
+        run.answer(Tag::ChatsList, chats());
+        run.handle(open(1));
+        assert_eq!(
+            run.answer_error(run.tag(1, false), database_unavailable()),
+            [database_notice()]
+        );
+        assert_eq!(tags(&run.tick_at(secs(4))), [run.tag(1, false)]);
+    }
+
+    #[test]
+    fn database_retries_end_with_the_opening_or_the_link() {
+        let mut run = ready_run();
+        run.handle(open(1));
+        run.answer_error(run.tag(1, false), database_unavailable());
+        // The window left the chat before the retry was due.
+        run.handle(open(2));
+        let quiet = run.ticks_until(secs(5));
+        assert!(quiet.is_empty(), "{quiet:?}");
+
+        let view = opened(&mut run, 1, page(100..150));
+        assert!(view.has_older);
+        run.handle(Input::Action(Action::LoadOlder));
+        run.answer_error(run.tag(1, true), database_unavailable());
+        // The page is still coming, so asking again adds nothing.
+        let waiting = run.handle(Input::Action(Action::LoadOlder));
+        assert!(waiting.is_empty(), "{waiting:?}");
+        // The next link lists and reloads anyway, so a retry due on the lost one is dropped.
+        run.handle(ended());
+        assert_eq!(run.tick_at(secs(6)), [Effect::StartLink]);
+    }
+
+    /// A startup status from an imsg that cannot read the database: it lists none of the reads.
+    fn database_down() -> Value {
+        json!({
+            "version": "0.21.2",
+            "database": {"ready": false},
+            "methods": ["status", "send"],
+        })
+    }
+
+    #[test]
+    fn a_startup_status_without_the_database_asks_again() {
+        let mut run = Run::new();
+        run.start();
+        run.handle(Input::LinkStarted);
+        // The reads it leaves out come back with the database, so their absence is no verdict.
+        assert_eq!(run.answer(STARTUP, database_down()), [database_notice()]);
+        let early = run.tick_at(Duration::from_millis(500));
+        assert!(early.is_empty(), "{early:?}");
+        // On the same link: the same imsg answers once it can read the database.
+        assert_eq!(run.tick_at(secs(1)), [request("status", None, STARTUP)]);
+
+        // Told once while it lasts, and each retry waits twice as long.
+        let again = run.answer(STARTUP, database_down());
+        assert!(again.is_empty(), "{again:?}");
+        let early = run.ticks_until(secs(2));
+        assert!(early.is_empty(), "{early:?}");
+        assert_eq!(tags(&run.tick_at(secs(3))), [STARTUP]);
+
+        assert_eq!(
+            requests(&run.answer(STARTUP, ready())),
+            [
+                ("watch.subscribe", Some(subscribe_params())),
+                ("chats.list", Some(list_params()))
+            ]
+        );
+        assert_eq!(
+            run.answer(Tag::Subscribe, json!({"subscription": 1})),
+            [Effect::Emit(Event::Link(LinkState::Connected))]
+        );
+    }
+
+    #[test]
+    fn a_status_without_a_database_block_still_needs_every_method() {
+        // An older imsg may not report the database at all; it is taken as ready, so a method
+        // that imsg lacks still fails the link.
+        let mut status = ready();
+        status.as_object_mut().unwrap().remove("database");
+        status["methods"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m != "chats.list");
+        let mut run = Run::new();
+        run.start();
+        run.handle(Input::LinkStarted);
+        assert_eq!(
+            run.answer(STARTUP, status),
+            [
+                failed(FailReason::MissingMethod("chats.list".to_owned())),
+                Effect::StopLink
+            ]
+        );
+    }
+
+    #[test]
+    fn database_unavailable_on_subscribe_restarts_the_link() {
+        let mut run = Run::new();
+        run.start();
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        assert_eq!(
+            run.answer_error(Tag::Subscribe, database_unavailable()),
+            [database_notice(), Effect::StopLink, reconnecting()]
+        );
+    }
+
+    #[test]
+    fn a_contacts_poll_answered_after_giving_up_is_taken() {
+        let mut run = Run::new();
+        run.connect(pending());
+        run.answer(Tag::ChatsList, chats());
+        assert_eq!(tags(&run.ticks_until(secs(2))), [CONTACTS]);
+        // The poll is still out when the minute ends.
+        let gave_up = run.ticks_until(secs(60));
+        assert!(
+            events(&gave_up).contains(&&Event::Notice(Notice::ContactsUnavailable)),
+            "{gave_up:?}"
+        );
+        assert_eq!(
+            requests(&run.answer(CONTACTS, ready())),
+            [("chats.list", Some(list_params()))]
+        );
+    }
+
+    #[test]
     fn unread_needs_mac_unread_and_newer_than_seen() {
         let seen = Some(at_time("2026-12-09T12:00:00Z"));
         let before = Some(at_time("2026-12-09T11:00:00Z"));
@@ -2798,5 +3932,732 @@ mod tests {
         );
         let again = run.handle(Input::SeenChanged(other));
         assert!(again.is_empty(), "{again:?}");
+    }
+
+    fn say(text: &str) -> Input {
+        Input::Action(Action::SendText {
+            text: text.to_owned(),
+        })
+    }
+
+    fn send_tag(local: u64) -> Tag {
+        Tag::Send { local }
+    }
+
+    /// How many `send` requests the effects make.
+    fn sends(effects: &[Effect]) -> usize {
+        requests(effects)
+            .iter()
+            .filter(|(method, _)| *method == "send")
+            .count()
+    }
+
+    /// Each local row of a conversation, by its id, with how its send is going.
+    fn local_rows(view: &ConversationView) -> Vec<(u64, SendState)> {
+        view.messages
+            .iter()
+            .filter_map(|m| match (m.key, m.send_state) {
+                (MessageKey::Local(local), Some(state)) => Some((local, state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A new row the user sent in chat 1, as the watch feed carries it.
+    fn own_row(id: i64, text: &str) -> Value {
+        json!({
+            "id": id, "chat_id": 1, "guid": format!("S{id}"), "sender": "+15555550100",
+            "is_from_me": true, "text": text, "created_at": at(id),
+        })
+    }
+
+    /// A delivery failure as imsg reports one.
+    fn delivery_error(code: i64, retry_safe: bool, disposition: &str) -> RpcError {
+        RpcError {
+            code,
+            message: "synthetic delivery failure".to_owned(),
+            data: Some(json!({
+                "retry_safe": retry_safe, "disposition": disposition,
+                "transport": "applescript", "operation": "send", "detail": "synthetic",
+            })),
+        }
+    }
+
+    fn maybe_sent() -> RpcError {
+        serde_json::from_value(fixture("error-maybe-sent.json")).unwrap()
+    }
+
+    /// Chat 1 open on rows 100 to 102.
+    fn chat_open() -> Run {
+        let mut run = ready_run();
+        opened(&mut run, 1, page(100..103));
+        run
+    }
+
+    #[test]
+    fn send_uses_chat_guid_and_exact_keys() {
+        let mut run = chat_open();
+        let effects = run.handle(say("  On my way\n"));
+        // Only the check for a blank message trims: imsg gets the text as typed.
+        assert_eq!(
+            requests(&effects),
+            [(
+                "send",
+                Some(json!({"chat_guid": "iMessage;-;+15555550101", "text": "  On my way\n"}))
+            )]
+        );
+        assert_eq!(tags(&effects), [send_tag(1)]);
+        let view = conversation(&effects).expect("no conversation");
+        assert_eq!(local_rows(&view), [(1, SendState::Sending)]);
+        let row = view
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Local(1))
+            .unwrap();
+        assert!(row.from_me && row.sender.is_none());
+        assert_eq!(row.body, Body::Text("  On my way\n".to_owned()));
+        assert_eq!(row.at, run.now().wall);
+    }
+
+    #[test]
+    fn blank_text_is_not_sent() {
+        let mut run = chat_open();
+        for blank in ["", "   ", "\n\t "] {
+            let effects = run.handle(say(blank));
+            assert!(effects.is_empty(), "{blank:?}: {effects:?}");
+        }
+        assert_eq!(sends(&run.handle(say(" x "))), 1);
+    }
+
+    #[test]
+    fn read_only_never_sends() {
+        let mut run = ready_run();
+        run.state.read_only = true;
+        opened(&mut run, 1, page(100..103));
+        let mut effects = run.handle(say("On my way"));
+        effects.extend(run.ticks_until(secs(120)));
+        assert_eq!(sends(&effects), 0);
+        assert_eq!(conversation(&effects), None, "no local row");
+    }
+
+    #[test]
+    fn send_needs_an_open_chat_and_a_connected_link() {
+        let mut run = ready_run();
+        let effects = run.handle(say("On my way"));
+        assert!(effects.is_empty(), "no chat open: {effects:?}");
+        opened(&mut run, 1, page(100..103));
+        run.handle(ended());
+        let effects = run.handle(say("On my way"));
+        assert!(effects.is_empty(), "link down: {effects:?}");
+
+        // Nothing was kept to send once the link is back.
+        let mut effects = run.ticks_until(secs(1));
+        effects.extend(run.handle(Input::LinkStarted));
+        effects.extend(run.answer(STARTUP, ready()));
+        effects.extend(run.answer(Tag::Subscribe, json!({"subscription": 2})));
+        assert_eq!(sends(&effects), 0);
+        assert_eq!(sends(&run.handle(say("On my way"))), 1);
+    }
+
+    #[test]
+    fn ok_with_id_is_replaced_by_echo() {
+        let mut run = chat_open();
+        run.handle(say("On my way"));
+        let effects = run.answer(send_tag(1), json!({"ok": true, "id": 900, "guid": "S900"}));
+        assert_eq!(
+            local_rows(&conversation(&effects).unwrap()),
+            [(1, SendState::Sent)]
+        );
+        // One row, not two: the stored row takes the local one's place.
+        let view = conversation(&run.handle(live(own_row(900, "On my way")))).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102, 900]);
+
+        // The echo can come first; the answer's id then names a row already shown.
+        run.handle(say("Parking now"));
+        run.handle(live(own_row(901, "Parking now")));
+        let view = conversation(&run.answer(send_tag(2), json!({"ok": true, "id": 901}))).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102, 900, 901]);
+
+        // Or a page of history carries it, as when the chat loads again.
+        run.handle(say("See you"));
+        run.answer(send_tag(3), json!({"ok": true, "id": 902}));
+        let reload = json!({"messages": [own_row(902, "See you")]});
+        let view = conversation(&run.answer(run.tag(1, false), reload)).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102, 900, 901, 902]);
+    }
+
+    #[test]
+    fn not_started_is_not_sent() {
+        let mut run = chat_open();
+        run.handle(say("On my way"));
+        let effects = run.answer_error(send_tag(1), delivery_error(-32603, true, "not_started"));
+        let view = conversation(&effects).unwrap();
+        assert_eq!(local_rows(&view), [(1, SendState::NotSent)]);
+        // Nothing to clear: the link stays, and only a new Enter sends again.
+        assert!(!effects.contains(&Effect::StopLink), "{effects:?}");
+        assert!(view.can_send);
+        assert_eq!(sends(&run.ticks_until(secs(120))), 0);
+    }
+
+    #[test]
+    fn maybe_sent_is_never_retried() {
+        let mut run = chat_open();
+        run.handle(say("On my way"));
+        let view = conversation(&run.answer_error(send_tag(1), maybe_sent())).unwrap();
+        assert_eq!(local_rows(&view), [(1, SendState::MaybeSent)]);
+        let mut later = run.ticks_until(secs(600));
+        // Nor once a new link is up.
+        later.extend(run.handle(ended()));
+        later.extend(run.ticks_until(secs(601)));
+        later.extend(run.handle(Input::LinkStarted));
+        later.extend(run.answer(STARTUP, ready()));
+        later.extend(run.answer(Tag::Subscribe, json!({"subscription": 2})));
+        later.extend(run.ticks_until(secs(1200)));
+        assert_eq!(sends(&later), 0);
+        let view = conversation(&later).unwrap();
+        assert_eq!(local_rows(&view), [(1, SendState::MaybeSent)]);
+    }
+
+    #[test]
+    fn self_chat_received_copy_does_not_settle() {
+        let mut run = chat_open();
+        run.handle(say("Note to self"));
+        run.answer_error(send_tag(1), maybe_sent());
+        // A chat with yourself stores each message twice: once sent, once received.
+        let mut received = own_row(900, "Note to self");
+        received["is_from_me"] = json!(false);
+        let view = conversation(&run.handle(live(received))).unwrap();
+        assert_eq!(local_rows(&view), [(1, SendState::MaybeSent)]);
+
+        let view = conversation(&run.handle(live(own_row(901, "Note to self")))).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102, 900, 901]);
+        assert!(view.messages[4].from_me);
+    }
+
+    #[test]
+    fn blocked_lane_restarts_link() {
+        let mut run = chat_open();
+        run.handle(say("On my way"));
+        let effects = run.answer_error(
+            send_tag(1),
+            delivery_error(-32004, false, "still_in_flight"),
+        );
+        assert_eq!(
+            effects[..4],
+            [
+                Effect::Emit(Event::Notice(Notice::SendBlocked)),
+                Effect::StopLink,
+                Effect::StartLink,
+                Effect::Emit(Event::Link(LinkState::Reconnecting {
+                    attempt: 1,
+                    retry_in: Duration::ZERO
+                })),
+            ]
+        );
+        let view = conversation(&effects).unwrap();
+        assert_eq!(local_rows(&view), [(1, SendState::NotSent)]);
+        assert!(!view.can_send);
+
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        let view = conversation(&run.answer(Tag::Subscribe, json!({"subscription": 2}))).unwrap();
+        assert!(view.can_send);
+        assert_eq!(sends(&run.handle(say("Again"))), 1);
+    }
+
+    #[test]
+    fn blocked_lane_waits_for_the_sends_in_flight() {
+        let mut run = chat_open();
+        run.handle(say("first"));
+        run.handle(say("second"));
+        let effects = run.answer_error(
+            send_tag(1),
+            delivery_error(-32004, false, "still_in_flight"),
+        );
+        // Stopping the link now would lose the second send's answer.
+        assert!(!effects.contains(&Effect::StopLink), "{effects:?}");
+        let view = conversation(&effects).unwrap();
+        assert_eq!(
+            local_rows(&view),
+            [(1, SendState::NotSent), (2, SendState::Sending)]
+        );
+        assert!(!view.can_send);
+        let effects = run.handle(say("third"));
+        assert!(effects.is_empty(), "{effects:?}");
+
+        let effects = run.answer(send_tag(2), json!({"ok": true}));
+        assert_eq!(
+            effects[..3],
+            [
+                Effect::StopLink,
+                Effect::StartLink,
+                Effect::Emit(Event::Link(LinkState::Reconnecting {
+                    attempt: 1,
+                    retry_in: Duration::ZERO
+                })),
+            ]
+        );
+        assert_eq!(
+            local_rows(&conversation(&effects).unwrap()),
+            [(1, SendState::NotSent), (2, SendState::Sent)]
+        );
+    }
+
+    #[test]
+    fn a_blocked_lane_is_told_once() {
+        let mut run = chat_open();
+        run.handle(say("first"));
+        run.handle(say("second"));
+        let blocked = || delivery_error(-32004, false, "still_in_flight");
+        let mut effects = run.answer_error(send_tag(1), blocked());
+        // The second send was queued behind the first, so the lane refuses it too.
+        effects.extend(run.answer_error(send_tag(2), blocked()));
+        let notices = events(&effects)
+            .into_iter()
+            .filter(|event| **event == Event::Notice(Notice::SendBlocked))
+            .count();
+        assert_eq!(notices, 1, "{effects:?}");
+        assert_eq!(
+            local_rows(&conversation(&effects).unwrap()),
+            [(1, SendState::NotSent), (2, SendState::NotSent)]
+        );
+    }
+
+    #[test]
+    fn ok_without_id_settles_on_an_own_row_with_its_text() {
+        let mut run = chat_open();
+        run.handle(say("Same text"));
+        run.handle(say("Same text"));
+        run.answer(send_tag(1), json!({"ok": true}));
+        let view = conversation(&run.answer(send_tag(2), json!({"ok": true}))).unwrap();
+        assert_eq!(
+            local_rows(&view),
+            [(1, SendState::Sent), (2, SendState::Sent)]
+        );
+        // Neither another chat's row nor other text is its echo.
+        let mut elsewhere = own_row(900, "Same text");
+        elsewhere["chat_id"] = json!(2);
+        run.handle(live(elsewhere));
+        let view = conversation(&run.handle(live(own_row(901, "Other text")))).unwrap();
+        assert_eq!(local_rows(&view).len(), 2);
+
+        // Each row settles one send, the oldest first, spacing aside.
+        let view = conversation(&run.handle(live(own_row(902, " Same text\n")))).unwrap();
+        assert_eq!(local_rows(&view), [(2, SendState::Sent)]);
+        let view = conversation(&run.handle(live(own_row(903, "Same text")))).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102, 901, 902, 903]);
+    }
+
+    #[test]
+    fn an_echo_before_the_answer_settles_the_send() {
+        let mut run = chat_open();
+        run.handle(say("On my way"));
+        // The echo can beat an answer that says only that the send may have gone.
+        run.handle(live(own_row(900, "On my way")));
+        let view = conversation(&run.answer_error(send_tag(1), maybe_sent())).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102, 900]);
+
+        // A row that came while no send could claim it is not kept for a later one.
+        run.handle(live(own_row(901, "Again")));
+        run.handle(say("Again"));
+        let view = conversation(&run.answer(send_tag(2), json!({"ok": true}))).unwrap();
+        assert_eq!(local_rows(&view), [(2, SendState::Sent)]);
+    }
+
+    #[test]
+    fn a_row_kept_for_one_send_is_not_a_later_sends_echo() {
+        let mut run = chat_open();
+        run.handle(say("Same text"));
+        // Kept while the first send waits on its answer.
+        run.handle(live(own_row(900, "Same text")));
+        run.handle(say("Same text"));
+        let view = conversation(&run.answer_error(send_tag(2), maybe_sent())).unwrap();
+        assert_eq!(
+            local_rows(&view),
+            [(1, SendState::Sending), (2, SendState::MaybeSent)]
+        );
+        let view = conversation(&run.answer(send_tag(1), json!({"ok": true}))).unwrap();
+        assert_eq!(local_rows(&view), [(2, SendState::MaybeSent)]);
+    }
+
+    #[test]
+    fn a_row_seen_again_settles_no_second_send() {
+        let mut run = chat_open();
+        run.handle(say("Same text"));
+        run.handle(say("Same text"));
+        run.answer_error(send_tag(1), maybe_sent());
+        run.answer_error(send_tag(2), maybe_sent());
+        let view = conversation(&run.handle(live(own_row(900, "Same text")))).unwrap();
+        assert_eq!(local_rows(&view), [(2, SendState::MaybeSent)]);
+        // As after a resubscribe from an earlier row; the next row shows the chat again.
+        run.handle(live(own_row(900, "Same text")));
+        let view = conversation(&run.handle(live(incoming(1, 901, &at(901))))).unwrap();
+        assert_eq!(local_rows(&view), [(2, SendState::MaybeSent)]);
+    }
+
+    #[test]
+    fn a_send_the_link_never_took_is_not_sent() {
+        let mut run = chat_open();
+        run.handle(say("one"));
+        run.handle(say("two"));
+        run.handle(not_sent(send_tag(1)));
+        let busy = Input::RequestFailed {
+            tag: send_tag(2),
+            error: LinkError::Busy,
+        };
+        let view = conversation(&run.handle(busy)).unwrap();
+        assert_eq!(
+            local_rows(&view),
+            [(1, SendState::NotSent), (2, SendState::NotSent)]
+        );
+    }
+
+    #[test]
+    fn an_answer_short_of_a_clear_ok_may_have_sent() {
+        let mut run = chat_open();
+        run.handle(say("one"));
+        run.handle(say("two"));
+        run.handle(say("three"));
+        run.answer(send_tag(1), json!({"ok": false}));
+        run.answer(send_tag(2), json!("garbled"));
+        let view = conversation(&run.refuse(send_tag(3))).unwrap();
+        assert_eq!(
+            local_rows(&view),
+            [
+                (1, SendState::MaybeSent),
+                (2, SendState::MaybeSent),
+                (3, SendState::MaybeSent)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_send_in_flight_when_the_link_goes_may_have_sent() {
+        let mut run = chat_open();
+        run.handle(say("one"));
+        run.handle(say("two"));
+        run.handle(live(own_row(900, "one")));
+        // No answer can come any more; the echo already seen settles the first send.
+        let view = conversation(&run.handle(ended())).unwrap();
+        assert_eq!(local_rows(&view), [(2, SendState::MaybeSent)]);
+
+        run.ticks_until(secs(1));
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        run.answer(Tag::Subscribe, json!({"subscription": 2}));
+        run.handle(say("three"));
+        // A link the state stops itself takes its answers with it too.
+        run.handle(notify(&fixture("notify-overflow.json")));
+        let effects = run.refuse(Tag::Subscribe);
+        assert_eq!(
+            effects[..2],
+            [Effect::StopLink, reconnecting_in(2, secs(2))]
+        );
+        assert_eq!(
+            local_rows(&conversation(&effects).unwrap()),
+            [(2, SendState::MaybeSent), (3, SendState::MaybeSent)]
+        );
+    }
+
+    #[test]
+    fn drop_marks_pending_maybe_sent() {
+        let mut run = chat_open();
+        run.handle(say("one"));
+        run.handle(say("two"));
+        // The first answer names its row, which has not arrived yet.
+        run.answer(send_tag(1), json!({"ok": true, "id": 900}));
+        let end = Input::Link(LinkEvent::Ended {
+            exit: LinkExit::SshFailed,
+            stderr_tail: Vec::new(),
+            unanswered: vec![send_tag(2)],
+        });
+        let view = conversation(&run.handle(end)).unwrap();
+        assert_eq!(
+            local_rows(&view),
+            [(1, SendState::Sent), (2, SendState::MaybeSent)]
+        );
+        assert!(!view.can_send);
+
+        // Nothing goes out again on its own once the link is back.
+        run.ticks_until(secs(1));
+        let mut effects = link_up(&mut run);
+        effects.extend(run.ticks_until(secs(120)));
+        assert_eq!(sends(&effects), 0);
+    }
+
+    /// A loaded row of chat 1 at `created_at`.
+    fn row_at(id: i64, created_at: &str) -> Value {
+        let mut row = row(id, "hello");
+        row["created_at"] = json!(created_at);
+        row
+    }
+
+    #[test]
+    fn local_rows_stay_with_their_chat() {
+        let mut run = ready_run();
+        // Around the start of the run's clock, so the send falls among them.
+        let rows = json!({"messages": [
+            row_at(10, "1969-12-31T23:59:00Z"),
+            row_at(11, "1970-01-01T00:00:00Z"),
+            row_at(12, "1970-01-01T00:01:00Z"),
+        ]});
+        opened(&mut run, 1, rows.clone());
+        run.handle(say("Hello"));
+        let view = conversation(&run.handle(open(2))).unwrap();
+        assert!(local_rows(&view).is_empty(), "{view:?}");
+
+        let view = opened(&mut run, 1, rows);
+        let keys: Vec<MessageKey> = view.messages.iter().map(|m| m.key).collect();
+        // By time, after a loaded row of the same instant.
+        assert_eq!(
+            keys,
+            [
+                MessageKey::Row(10),
+                MessageKey::Row(11),
+                MessageKey::Local(1),
+                MessageKey::Row(12)
+            ]
+        );
+        assert_eq!(local_rows(&view), [(1, SendState::Sending)]);
+    }
+
+    /// The photo on message 103 of history-direct.json.
+    const PHOTO: &str = "/Users/example/Library/Messages/Attachments/ab/11/IMG_0001.heic";
+    const PHOTO_BYTES: Option<u64> = Some(2_048_000);
+
+    fn open_attachment(message_id: i64, index: usize) -> Input {
+        Input::Action(Action::OpenAttachment { message_id, index })
+    }
+
+    fn photo(state: AttachmentState) -> Effect {
+        attachment_event(103, 0, state)
+    }
+
+    fn photo_failed(error: AttachError) -> Effect {
+        photo(AttachmentState::Failed(error))
+    }
+
+    fn photo_copied(result: Result<PathBuf, AttachError>) -> Input {
+        Input::Fetch(FetchOutcome {
+            message_id: 103,
+            index: 0,
+            result,
+        })
+    }
+
+    fn photo_opened(result: Result<(), String>) -> Input {
+        Input::Opened {
+            message_id: 103,
+            index: 0,
+            result,
+        }
+    }
+
+    /// Connected over ssh when `remote`, else locally, with chat 1 open on history-direct.json
+    /// and `fields` laid over its photo's.
+    fn photo_open(remote: bool, fields: &Value) -> Run {
+        let mut run = Run::with(remote);
+        run.connect(ready());
+        run.answer(Tag::ChatsList, chats());
+        let mut page = fixture("history-direct.json");
+        let photo = page["messages"][2]["attachments"][0]
+            .as_object_mut()
+            .unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            photo.insert(key.clone(), value.clone());
+        }
+        opened(&mut run, 1, page);
+        run
+    }
+
+    /// Where the photo is copied to in ssh mode.
+    fn photo_cached() -> PathBuf {
+        PathBuf::from("/synthetic/cache/attachments/MSG-0003-0/IMG_0001.heic")
+    }
+
+    #[test]
+    fn local_mode_opens_original() {
+        let mut run = photo_open(false, &json!({}));
+        assert_eq!(
+            run.handle(open_attachment(103, 0)),
+            [Effect::Open {
+                message_id: 103,
+                index: 0,
+                path: PathBuf::from(PHOTO)
+            }]
+        );
+        assert_eq!(
+            run.handle(photo_opened(Ok(()))),
+            [photo(AttachmentState::Opened)]
+        );
+    }
+
+    #[test]
+    fn remote_mode_copies_then_opens() {
+        let mut run = photo_open(true, &json!({}));
+        assert_eq!(
+            run.handle(open_attachment(103, 0)),
+            [
+                photo(AttachmentState::Fetching {
+                    done: 0,
+                    total: PHOTO_BYTES
+                }),
+                Effect::Fetch(FetchJob {
+                    message_id: 103,
+                    index: 0,
+                    remote: PHOTO.to_owned(),
+                    dest: photo_cached(),
+                }),
+            ]
+        );
+        assert_eq!(
+            run.handle(Input::FetchProgress {
+                message_id: 103,
+                index: 0,
+                done: 1024
+            }),
+            [photo(AttachmentState::Fetching {
+                done: 1024,
+                total: PHOTO_BYTES
+            })]
+        );
+        assert_eq!(
+            run.handle(photo_copied(Ok(photo_cached()))),
+            [Effect::Open {
+                message_id: 103,
+                index: 0,
+                path: photo_cached()
+            }]
+        );
+        assert_eq!(
+            run.handle(photo_opened(Ok(()))),
+            [photo(AttachmentState::Opened)]
+        );
+    }
+
+    #[test]
+    fn a_copy_without_a_transfer_name_keeps_the_files_own() {
+        let mut run = photo_open(true, &json!({"transfer_name": null, "total_bytes": null}));
+        let effects = run.handle(open_attachment(103, 0));
+        assert_eq!(
+            effects[0],
+            photo(AttachmentState::Fetching {
+                done: 0,
+                total: None
+            })
+        );
+        let Effect::Fetch(job) = &effects[1] else {
+            panic!("no copy: {effects:?}");
+        };
+        assert_eq!(job.dest, photo_cached());
+    }
+
+    #[test]
+    fn missing_attachment_fails_fast() {
+        for remote in [false, true] {
+            let mut run = photo_open(remote, &json!({"missing": true}));
+            assert_eq!(
+                run.handle(open_attachment(103, 0)),
+                [photo_failed(AttachError::Missing)]
+            );
+            // Nothing was left in flight, so a second try gets the same answer.
+            assert_eq!(
+                run.handle(open_attachment(103, 0)),
+                [photo_failed(AttachError::Missing)]
+            );
+            let mut run = photo_open(remote, &json!({"original_path": null}));
+            assert_eq!(
+                run.handle(open_attachment(103, 0)),
+                [photo_failed(AttachError::Missing)]
+            );
+        }
+    }
+
+    #[test]
+    fn paths_outside_messages_are_refused() {
+        for remote in [false, true] {
+            for path in [
+                "/Users/example/Library/Messages/chat.db",
+                "/Users/example/Library/Messages/Attachments/../chat.db",
+            ] {
+                let mut run = photo_open(remote, &json!({"original_path": path}));
+                assert_eq!(
+                    run.handle(open_attachment(103, 0)),
+                    [photo_failed(AttachError::OutsideMessages)],
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_database_path_nothing_opens() {
+        let mut status = ready();
+        status["database"].as_object_mut().unwrap().remove("path");
+        for remote in [false, true] {
+            let mut run = Run::with(remote);
+            run.connect(status.clone());
+            run.answer(Tag::ChatsList, chats());
+            opened(&mut run, 1, fixture("history-direct.json"));
+            assert_eq!(
+                run.handle(open_attachment(103, 0)),
+                [photo_failed(AttachError::OutsideMessages)]
+            );
+        }
+    }
+
+    #[test]
+    fn an_attachment_in_flight_is_not_asked_again() {
+        let mut run = photo_open(true, &json!({}));
+        run.handle(open_attachment(103, 0));
+        assert_eq!(run.handle(open_attachment(103, 0)), []);
+        run.handle(photo_copied(Ok(photo_cached())));
+        assert_eq!(run.handle(open_attachment(103, 0)), [], "opening");
+        run.handle(photo_opened(Ok(())));
+        // Opened, so another open starts over; the copy is then found in the cache.
+        let effects = run.handle(open_attachment(103, 0));
+        assert!(matches!(effects[..], [_, Effect::Fetch(_)]), "{effects:?}");
+    }
+
+    #[test]
+    fn a_failed_copy_or_viewer_says_why() {
+        let mut run = photo_open(true, &json!({}));
+        run.handle(open_attachment(103, 0));
+        let failure = AttachError::Fetch("synthetic: the link dropped".to_owned());
+        assert_eq!(
+            run.handle(photo_copied(Err(failure.clone()))),
+            [photo_failed(failure)]
+        );
+        // Failed, so it can be asked again.
+        assert_eq!(run.handle(open_attachment(103, 0)).len(), 2);
+
+        let mut run = photo_open(false, &json!({}));
+        run.handle(open_attachment(103, 0));
+        assert_eq!(
+            run.handle(photo_opened(Err("synthetic: no viewer".to_owned()))),
+            [photo_failed(AttachError::Open(
+                "synthetic: no viewer".to_owned()
+            ))]
+        );
+    }
+
+    #[test]
+    fn an_attachment_not_loaded_is_ignored() {
+        let mut run = photo_open(false, &json!({}));
+        assert_eq!(run.handle(open_attachment(103, 1)), []);
+        assert_eq!(run.handle(open_attachment(999, 0)), []);
+        run.handle(Input::Action(Action::CloseChat));
+        assert_eq!(run.handle(open_attachment(103, 0)), []);
+        // Reports on nothing in flight change nothing.
+        assert_eq!(run.handle(photo_opened(Ok(()))), []);
+        assert_eq!(run.handle(photo_copied(Ok(photo_cached()))), []);
+        assert_eq!(
+            run.handle(Input::FetchProgress {
+                message_id: 103,
+                index: 0,
+                done: 1
+            }),
+            []
+        );
     }
 }

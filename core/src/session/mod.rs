@@ -42,7 +42,7 @@ pub enum Action {
         message_id: i64,
         index: usize,
     },
-    /// Start the link now instead of waiting out the backoff.
+    /// Start the link now: instead of waiting out the backoff, or again after it failed.
     Reconnect,
 }
 
@@ -55,6 +55,8 @@ pub enum Event {
     Chats(Vec<ChatView>),
     /// The open chat, or `None` once no chat is open.
     Conversation(Option<ConversationView>),
+    /// How an `Action::OpenAttachment` is going: `Fetching` while it is copied from the Mac, in ssh
+    /// mode only, then `Opened` or `Failed`.
     Attachment {
         message_id: i64,
         index: usize,
@@ -74,20 +76,27 @@ pub enum LinkState {
     Connecting,
     /// imsg passed the startup checks and the watch feed is live.
     Connected,
-    /// The link dropped and starts again in `retry_in`; `attempt` counts the tries since it was
-    /// last connected.
+    /// The link dropped and starts again in `retry_in`; `attempt` counts the tries since a link
+    /// last stayed connected for `Timing::backoff_reset_after`.
     Reconnecting { attempt: u32, retry_in: Duration },
-    /// The link stopped for a reason that retrying cannot fix.
+    /// The link stopped for a reason that retrying cannot fix, so it waits for
+    /// `Action::Reconnect`.
     Failed { reason: FailReason },
 }
 
 /// Why the link stopped for good.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailReason {
-    /// imsg's `status` does not list a method tapback needs.
+    /// imsg lacks a method tapback needs: `status` does not list it, or imsg does not know a
+    /// method tapback asks for at startup.
     MissingMethod(String),
+    /// imsg refused the params of `method`, which tapback asks for at startup: this imsg speaks a
+    /// version of the protocol tapback was not written for.
+    Incompatible { method: String },
     /// Nothing runs at the configured imsg path.
     ImsgNotFound,
+    /// ssh is not installed on this machine.
+    SshNotFound,
     /// ssh could not reach or log in to the Mac; `detail` is its stderr tail.
     SshRefused { detail: Vec<String> },
 }
@@ -96,7 +105,7 @@ pub enum FailReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
     /// The Mac's message database cannot be read, which usually means imsg lacks Full Disk
-    /// Access.
+    /// Access. Sent once until a request gets through again; meanwhile the session keeps asking.
     DatabaseUnavailable,
     /// imsg's send lane was blocked; the link restarts to clear it.
     SendBlocked,
@@ -116,9 +125,10 @@ pub struct Timing {
     /// How often the chat list is fetched again: read state and renames do not arrive on the
     /// watch feed.
     pub chats_refresh: Duration,
-    /// The first wait before the link starts again.
+    /// The first wait before the link starts again, or before a request that found the database
+    /// unreadable is asked again. Each try after it waits twice as long as the one before.
     pub backoff_start: Duration,
-    /// The longest wait between starts.
+    /// The longest of those waits.
     pub backoff_max: Duration,
     /// How long a link must stay connected before the wait goes back to `backoff_start`.
     pub backoff_reset_after: Duration,

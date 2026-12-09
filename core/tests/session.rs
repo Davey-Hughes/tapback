@@ -1,22 +1,23 @@
 //! The session runner against the scripted imsg: real threads and pipes, clocks in milliseconds.
 
-use std::io::{self, Read};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use serde_json::json;
-use tapback_core::attach::Opener;
+use tapback_core::attach::Fetcher;
 use tapback_core::imsg::child::{ChildIo, ExitKind, Spawner};
 use tapback_core::log::ProtocolLog;
 use tapback_core::session::{
-    Action, Body, ChatView, ConversationView, Event, LinkState, MessageKey, SeenMap, Session,
-    SessionOptions, Timing,
+    Action, AttachmentState, Body, ChatView, ConversationView, Event, FailReason, LinkState,
+    MessageKey, Notice, SeenMap, SendState, Session, SessionOptions, Timing,
 };
-use tapback_core::test_support::{FakeImsg, fixture};
+use tapback_core::test_support::{FakeImsg, NoOpener, RecordingOpener, fixture};
 
 /// How long a test waits for an event before it fails. Far past what any step takes, so only a
 /// session that is stuck reaches it.
@@ -43,14 +44,6 @@ fn timing() -> Timing {
 
 fn at(time: &str) -> Timestamp {
     time.parse().unwrap()
-}
-
-struct NoOpener;
-
-impl Opener for NoOpener {
-    fn open(&self, _path: &Path) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn options(spawner: Arc<dyn Spawner>, state_dir: &Path) -> SessionOptions {
@@ -260,6 +253,89 @@ fn a_refused_startup_stops_the_link_and_starts_another() {
         [Some(ExitKind::Code(0)), Some(ExitKind::Code(0))],
         "each link ended by its stdin closing"
     );
+}
+
+#[test]
+fn survives_child_exit() {
+    // The first link's third request, chats.list, is its last: the fake answers it and exits as
+    // ssh does when the connection drops. The row the subscription delivers sets the cursor.
+    let fake = ready_fake()
+        .notify_after("watch.subscribe", fixture("notify-new.json"))
+        .exit_after(3, 255);
+    let run = Run::open(Arc::new(fake.clone()));
+    assert_eq!(run.next(), Event::Link(LinkState::Connecting));
+    assert_eq!(run.next(), Event::Link(LinkState::Connected));
+    let retry = run.until("the drop", |event| match event {
+        Event::Link(state @ LinkState::Reconnecting { .. }) => Some(state),
+        _ => None,
+    });
+    assert_eq!(
+        retry,
+        LinkState::Reconnecting {
+            attempt: 1,
+            retry_in: ms(20)
+        }
+    );
+    run.until("the link back", |event| {
+        (event == Event::Link(LinkState::Connected)).then_some(())
+    });
+
+    assert_eq!(fake.spawns(), 2);
+    assert_eq!(fake.exits()[0], Some(ExitKind::Code(255)));
+    let subscribes: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|request| request["method"] == "watch.subscribe")
+        .map(|request| request["params"].clone())
+        .collect();
+    assert_eq!(
+        subscribes,
+        [
+            json!({"attachments": true, "include_reactions": true}),
+            json!({"attachments": true, "include_reactions": true, "since_rowid": 301}),
+        ]
+    );
+}
+
+/// Stands in for the copier only ssh mode has, which is what tells the session that imsg runs
+/// behind ssh.
+struct NoFetcher;
+
+impl Fetcher for NoFetcher {
+    fn fetch(
+        &self,
+        _remote: &str,
+        _dest: &mut dyn Write,
+        _progress: &mut dyn FnMut(u64),
+    ) -> io::Result<()> {
+        Err(io::Error::other("synthetic: nothing to copy"))
+    }
+}
+
+#[test]
+fn an_ssh_refusal_stops_the_retries() {
+    // ssh's 255, with its refusal on stderr. ssh refuses before imsg runs, so the startup status
+    // gets no answer: the fake drops a delayed reply when it exits.
+    let fake = ready_fake()
+        .stderr("synthetic@synthetic-mac: Permission denied (publickey).")
+        .delay("status", ms(1))
+        .exit_after(1, 255);
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = options(Arc::new(fake.clone()), dir.path());
+    options.fetcher = Some(Arc::new(NoFetcher));
+    let run = Run::open_with(dir, options);
+    assert_eq!(run.next(), Event::Link(LinkState::Connecting));
+    assert_eq!(
+        run.next(),
+        Event::Link(LinkState::Failed {
+            reason: FailReason::SshRefused {
+                detail: vec!["synthetic@synthetic-mac: Permission denied (publickey).".to_owned()]
+            }
+        })
+    );
+    // Many times the first wait, and no second start.
+    thread::sleep(ms(200));
+    assert_eq!(fake.spawns(), 1);
 }
 
 /// Panics where the session's thread starts the child.
@@ -482,4 +558,235 @@ fn a_garbled_seen_file_saved_later_is_logged() {
     let text = wait_for_line(&log, " seen not read InvalidData\n");
     // A first run has no file, which is not worth a line.
     assert!(!text.contains("NotFound"), "{text}");
+}
+
+#[test]
+fn send_round_trip_with_fake() {
+    let mut echo = fixture("notify-new.json");
+    let row = echo["params"]["message"].as_object_mut().unwrap();
+    row.remove("sender_name");
+    row.insert("id".to_owned(), json!(900));
+    row.insert("guid".to_owned(), json!("MSG-0900"));
+    row.insert("sender".to_owned(), json!("+15555550100"));
+    row.insert("is_from_me".to_owned(), json!(true));
+    row.insert("is_read".to_owned(), json!(true));
+    row.insert("text".to_owned(), json!("On my way"));
+    let fake = ready_fake()
+        .reply("messages.history", fixture("history-direct.json"))
+        .reply("send", json!({"ok": true, "id": 900, "guid": "MSG-0900"}))
+        .notify_after("send", echo);
+    let run = Run::open(Arc::new(fake.clone()));
+    run.chats();
+    run.session.send(Action::OpenChat { chat_id: 1 });
+    run.conversation_where("the chat, ready to send", |view| {
+        view.messages.len() == 3 && view.can_send
+    });
+
+    run.session.send(Action::SendText {
+        text: "On my way".to_owned(),
+    });
+    let sending = run.conversation_where("the local row", |view| {
+        view.messages.iter().any(|m| m.key == MessageKey::Local(1))
+    });
+    let local = sending
+        .messages
+        .iter()
+        .find(|m| m.key == MessageKey::Local(1))
+        .unwrap();
+    assert_eq!(local.send_state, Some(SendState::Sending));
+
+    // One row, not two: the echo takes the local row's place.
+    let sent = run.conversation_where("the echo", |view| {
+        view.messages.iter().any(|m| m.key == MessageKey::Row(900))
+    });
+    let keys: Vec<MessageKey> = sent.messages.iter().map(|m| m.key).collect();
+    assert_eq!(
+        keys,
+        [
+            MessageKey::Row(101),
+            MessageKey::Row(102),
+            MessageKey::Row(103),
+            MessageKey::Row(900)
+        ]
+    );
+    let sends: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|request| request["method"] == "send")
+        .collect();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        sends[0]["params"],
+        json!({"chat_guid": CHAT_1_GUID, "text": "On my way"})
+    );
+}
+
+/// The send state of the conversation's local row `local`, if it shows one.
+fn local_state(view: &ConversationView, local: u64) -> Option<SendState> {
+    view.messages
+        .iter()
+        .find(|m| m.key == MessageKey::Local(local))
+        .and_then(|m| m.send_state)
+}
+
+#[test]
+fn a_blocked_send_lane_restarts_the_link() {
+    let fake = ready_fake()
+        .reply("messages.history", fixture("history-direct.json"))
+        .error_once("send", fixture("error-send-blocked.json"));
+    let run = Run::open(Arc::new(fake.clone()));
+    run.chats();
+    run.session.send(Action::OpenChat { chat_id: 1 });
+    run.conversation_where("the chat, ready to send", |view| {
+        view.messages.len() == 3 && view.can_send
+    });
+
+    run.session.send(Action::SendText {
+        text: "On my way".to_owned(),
+    });
+    run.until("the notice", |event| {
+        (event == Event::Notice(Notice::SendBlocked)).then_some(())
+    });
+    let blocked = run.conversation_where("the row not sent", |view| {
+        local_state(view, 1) == Some(SendState::NotSent)
+    });
+    assert!(!blocked.can_send);
+
+    // Only a new child clears the lane, so sending is offered again once the next link is up.
+    let back = run.conversation_where("sending offered again", |view| view.can_send);
+    assert_eq!(local_state(&back, 1), Some(SendState::NotSent));
+    assert_eq!(fake.spawns(), 2);
+    // A send the lane refused is never sent again on its own.
+    let sends = fake
+        .requests()
+        .into_iter()
+        .filter(|request| request["method"] == "send")
+        .count();
+    assert_eq!(sends, 1);
+}
+
+/// The photo on message 103 of history-direct.json, where imsg says it is on the Mac.
+const PHOTO: &str = "/Users/example/Library/Messages/Attachments/ab/11/IMG_0001.heic";
+/// What the fake copier writes, one chunk at a time.
+const CHUNKS: [&[u8]; 3] = [b"synthetic ", b"photo ", b"bytes"];
+
+/// Copies by writing `CHUNKS`, and records each path it is asked for. Clones share the record.
+#[derive(Clone, Default)]
+struct ChunkFetcher {
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl ChunkFetcher {
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Fetcher for ChunkFetcher {
+    fn fetch(
+        &self,
+        remote: &str,
+        dest: &mut dyn Write,
+        progress: &mut dyn FnMut(u64),
+    ) -> io::Result<()> {
+        self.asked.lock().unwrap().push(remote.to_owned());
+        let mut done = 0;
+        for chunk in CHUNKS {
+            dest.write_all(chunk)?;
+            done += chunk.len() as u64;
+            progress(done);
+        }
+        Ok(())
+    }
+}
+
+/// A session in ssh mode, copying with `fetcher` and opening with `opener`, with chat 1 open on
+/// history-direct.json.
+fn photo_chat(fetcher: &ChunkFetcher, opener: &RecordingOpener) -> Run {
+    let fake = ready_fake().reply("messages.history", fixture("history-direct.json"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = options(Arc::new(fake), dir.path());
+    options.fetcher = Some(Arc::new(fetcher.clone()));
+    options.opener = Arc::new(opener.clone());
+    let run = Run::open_with(dir, options);
+    run.chats();
+    run.session.send(Action::OpenChat { chat_id: 1 });
+    run.conversation_where("the chat", |view| view.messages.len() == 3);
+    run
+}
+
+/// The photo's next state; fails the test after `WAIT`.
+fn photo_state(run: &Run) -> AttachmentState {
+    run.until("the photo's state", |event| match event {
+        Event::Attachment {
+            message_id: 103,
+            index: 0,
+            state,
+        } => Some(state),
+        _ => None,
+    })
+}
+
+/// Where the session keeps its copy of the photo.
+fn photo_cached(run: &Run) -> PathBuf {
+    run.dir
+        .path()
+        .join("cache/attachments/MSG-0003-0/IMG_0001.heic")
+}
+
+const COPYING: AttachmentState = AttachmentState::Fetching {
+    done: 0,
+    total: Some(2_048_000),
+};
+
+#[test]
+fn fetch_then_open() {
+    let fetcher = ChunkFetcher::default();
+    let opener = RecordingOpener::default();
+    let run = photo_chat(&fetcher, &opener);
+    run.session.send(Action::OpenAttachment {
+        message_id: 103,
+        index: 0,
+    });
+    assert_eq!(photo_state(&run), COPYING);
+    // This copy ends long before the first progress report is due, so the end comes next unless
+    // a slow run lets a report in first; any such report is skipped.
+    let end = loop {
+        match photo_state(&run) {
+            AttachmentState::Fetching { .. } => {}
+            end => break end,
+        }
+    };
+    assert_eq!(end, AttachmentState::Opened);
+
+    let cached = photo_cached(&run);
+    assert_eq!(opener.opened(), [cached.as_path()]);
+    assert_eq!(fetcher.asked(), [PHOTO]);
+    assert_eq!(fs::read(&cached).unwrap(), CHUNKS.concat());
+    // The part file was renamed into place, so the copy is all that is left.
+    let names: Vec<_> = fs::read_dir(cached.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [cached.file_name().unwrap().to_owned()]);
+}
+
+#[test]
+fn cached_file_skips_fetch() {
+    let fetcher = ChunkFetcher::default();
+    let opener = RecordingOpener::default();
+    let run = photo_chat(&fetcher, &opener);
+    let cached = photo_cached(&run);
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    fs::write(&cached, b"synthetic earlier copy").unwrap();
+
+    run.session.send(Action::OpenAttachment {
+        message_id: 103,
+        index: 0,
+    });
+    assert_eq!(photo_state(&run), COPYING);
+    assert_eq!(photo_state(&run), AttachmentState::Opened);
+    assert_eq!(opener.opened(), [cached.as_path()]);
+    assert_eq!(fetcher.asked(), Vec::<String>::new());
+    assert_eq!(fs::read(&cached).unwrap(), b"synthetic earlier copy");
 }

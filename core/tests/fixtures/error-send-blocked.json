@@ -1,0 +1,11 @@
+{
+  "code": -32004,
+  "message": "The send lane is blocked by an earlier send",
+  "data": {
+    "retry_safe": true,
+    "disposition": "not_started",
+    "transport": "applescript",
+    "operation": "send",
+    "detail": "mutation lane blocked"
+  }
+}

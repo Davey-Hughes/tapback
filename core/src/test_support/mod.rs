@@ -1,5 +1,8 @@
-//! What tests share: a scripted stand-in for imsg and the synthetic fixtures.
+//! What tests share: a scripted stand-in for imsg, openers that start no viewer, and the synthetic
+//! fixtures.
 
 pub mod fake_imsg;
+pub mod opener;
 
 pub use fake_imsg::{FakeImsg, fixture};
+pub use opener::{NoOpener, RecordingOpener};

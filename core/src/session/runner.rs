@@ -18,8 +18,9 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use super::state::{Effect, Input, Now, State, StateConfig, Tag};
+use super::views::{FetchJob, FetchOutcome};
 use super::{Action, Event, SeenMap, Timing};
-use crate::attach::{CommandOpener, Fetcher, Opener};
+use crate::attach::{AttachError, CommandOpener, Fetcher, Opener, SshFetcher, fetch_into};
 use crate::config::{Mode, Platform, UiConfig, default_open_command};
 use crate::dirs;
 use crate::imsg::child::{CommandSpawner, Spawner, imsg_rpc_remote, local_command, ssh_command};
@@ -28,13 +29,17 @@ use crate::log::ProtocolLog;
 
 /// The file in the state directory that keeps which chats were seen.
 const SEEN_FILE: &str = "seen.toml";
+/// How often a copy reports its progress at most. A window redraws for each report, so a copy
+/// reporting every chunk would flood it.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 /// What a session runs with.
 pub struct SessionOptions {
     /// Starts imsg, once for each link.
     pub spawner: Arc<dyn Spawner>,
     /// Copies attachments from the Mac. `None` opens them where imsg says they are, which works
-    /// only when imsg runs on this machine.
+    /// only when imsg runs on this machine. Having one is also what tells the session that imsg
+    /// runs behind ssh.
     pub fetcher: Option<Arc<dyn Fetcher>>,
     pub opener: Arc<dyn Opener>,
     /// Holds `seen.toml`.
@@ -62,7 +67,7 @@ impl SessionOptions {
     ) -> io::Result<Self> {
         Ok(Self {
             spawner: Arc::new(spawner_for(mode)),
-            fetcher: None,
+            fetcher: fetcher_for(mode).map(|fetcher| Arc::new(fetcher) as Arc<dyn Fetcher>),
             opener: Arc::new(opener_for(ui, platform)),
             state_dir: dirs::state_dir()?,
             cache_dir: dirs::cache_dir()?,
@@ -77,6 +82,15 @@ fn spawner_for(mode: &Mode) -> CommandSpawner {
     match mode {
         Mode::Local { imsg } => local_command(imsg),
         Mode::Ssh { host, imsg_path } => ssh_command(host, &imsg_rpc_remote(imsg_path)),
+    }
+}
+
+/// The copier only ssh mode has: locally, imsg's paths are on this machine already. Its presence
+/// is also how the state knows imsg runs behind ssh.
+fn fetcher_for(mode: &Mode) -> Option<SshFetcher> {
+    match mode {
+        Mode::Local { .. } => None,
+        Mode::Ssh { host, .. } => Some(SshFetcher::new(host)),
     }
 }
 
@@ -170,6 +184,14 @@ enum Msg {
         event: LinkEvent<Tag>,
     },
     Tick,
+    /// How far a copy has come, from the copy's thread.
+    FetchProgress {
+        message_id: i64,
+        index: usize,
+        done: u64,
+    },
+    /// How a copy ended, from the copy's thread.
+    Fetched(FetchOutcome),
     Close,
 }
 
@@ -213,6 +235,16 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "the session thread panicked".to_owned())
 }
 
+/// Whether a copy's progress is due for a report at `now`, given the `last` one; moves `last` on
+/// when it is.
+fn progress_due(last: &mut Instant, now: Instant) -> bool {
+    if now.duration_since(*last) < PROGRESS_EVERY {
+        return false;
+    }
+    *last = now;
+    true
+}
+
 /// Sends a tick every `period` until the sender of `stop` drops.
 fn tick_every(period: Duration, inbox: &Sender<Msg>, stop: &Receiver<()>) {
     while stop.recv_timeout(period) == Err(RecvTimeoutError::Timeout) {
@@ -233,6 +265,7 @@ fn now() -> Now {
 struct Core {
     state: State,
     spawner: Arc<dyn Spawner>,
+    fetcher: Option<Arc<dyn Fetcher>>,
     opener: Arc<dyn Opener>,
     log: Option<ProtocolLog>,
     events: Sender<Event>,
@@ -258,7 +291,7 @@ impl Core {
             fetcher,
             opener,
             state_dir,
-            cache_dir: _,
+            cache_dir,
             read_only,
             log,
             timing,
@@ -271,11 +304,13 @@ impl Core {
             timing,
             read_only,
             remote: fetcher.is_some(),
+            cache_dir,
             seen,
         });
         Self {
             state,
             spawner,
+            fetcher,
             opener,
             log,
             events,
@@ -317,6 +352,16 @@ impl Core {
                     self.feed(Input::SeenChanged(seen));
                 }
             }
+            Msg::FetchProgress {
+                message_id,
+                index,
+                done,
+            } => self.feed(Input::FetchProgress {
+                message_id,
+                index,
+                done,
+            }),
+            Msg::Fetched(outcome) => self.feed(Input::Fetch(outcome)),
         }
         true
     }
@@ -349,9 +394,12 @@ impl Core {
                 Effect::StartLink => self.start_link(),
                 Effect::StopLink => self.stop_link(),
                 Effect::WriteSeen(seen) => self.write_seen(&seen),
-                // A job names no file yet, so there is nothing to copy.
-                Effect::Fetch(_) => {}
-                Effect::Open(path) => self.open(&path),
+                Effect::Fetch(job) => self.fetch(job),
+                Effect::Open {
+                    message_id,
+                    index,
+                    path,
+                } => self.open(message_id, index, &path),
             }
         }
     }
@@ -434,19 +482,91 @@ impl Core {
         read_seen(&self.seen_path, self.log.as_ref())
     }
 
-    fn open(&self, path: &Path) {
-        if let Err(e) = self.opener.open(path) {
+    fn open(&mut self, message_id: i64, index: usize, path: &Path) {
+        let result = self.opener.open(path).map_err(|e| {
+            // By kind alone: the error's text can name the file.
             note(
                 self.log.as_ref(),
                 format_args!("open failed {:?}", e.kind()),
             );
+            e.to_string()
+        });
+        self.follow_ups.push_back(Input::Opened {
+            message_id,
+            index,
+            result,
+        });
+    }
+
+    /// Copies an attachment on a thread of its own, since a large file takes as long as the
+    /// network does. The thread is not joined when the session closes: ssh's timeouts end a copy
+    /// from a Mac that stopped answering, and its outcome then finds no session to tell.
+    fn fetch(&mut self, job: FetchJob) {
+        let FetchJob {
+            message_id,
+            index,
+            remote,
+            dest,
+        } = job;
+        let outcome = |result| {
+            Input::Fetch(FetchOutcome {
+                message_id,
+                index,
+                result,
+            })
+        };
+        // A copy is renamed into place only once whole, so a file there is one an earlier open
+        // or another window finished.
+        if dest.is_file() {
+            self.follow_ups.push_back(outcome(Ok(dest)));
+            return;
         }
+        let Some(fetcher) = self.fetcher.clone() else {
+            // The state copies only in ssh mode, which is what a fetcher stands for.
+            self.follow_ups.push_back(outcome(Err(AttachError::Fetch(
+                "nothing copies from the Mac in local mode".to_owned(),
+            ))));
+            return;
+        };
+        let inbox = self.inbox.clone();
+        let log = self.log.clone();
+        thread::spawn(move || {
+            // The state has shown 0 bytes already, so the first report waits its turn too.
+            let mut last = Instant::now();
+            let mut progress = |done: u64| {
+                if progress_due(&mut last, Instant::now()) {
+                    // Fails only once the session has gone, when nobody waits for the copy.
+                    let _ = inbox.send(Msg::FetchProgress {
+                        message_id,
+                        index,
+                        done,
+                    });
+                }
+            };
+            // A panicking copier still owes the state an outcome: without one the attachment
+            // stays in flight, and opening it again is ignored for the rest of the session.
+            let copied = panic::catch_unwind(AssertUnwindSafe(|| {
+                fetch_into(&*fetcher, &remote, &dest, &mut progress)
+            }))
+            .unwrap_or_else(|_| Err(io::Error::other("the copy panicked")));
+            let result = copied.map(|()| dest).map_err(|e| {
+                // By kind alone: the error's text can name the file.
+                note(log.as_ref(), format_args!("fetch failed {:?}", e.kind()));
+                AttachError::Fetch(e.to_string())
+            });
+            let _ = inbox.send(Msg::Fetched(FetchOutcome {
+                message_id,
+                index,
+                result,
+            }));
+        });
     }
 }
 
 impl Drop for Core {
-    /// Closes the link here rather than aside, and waits for the links closing aside, so no child
-    /// outlives the session's last event, even after a panic.
+    /// Closes the link here rather than aside, and waits for the links closing aside, so no link's
+    /// child outlives the session's last event, even after a panic. A copy still running keeps its
+    /// own ssh child until the copy ends, and a viewer runs for as long as the user looks.
     fn drop(&mut self) {
         if let Some(link) = self.link.take() {
             link.close();
@@ -532,17 +652,9 @@ mod tests {
     use super::*;
     use crate::imsg::types::Notification;
     use crate::session::LinkState;
-    use crate::test_support::{FakeImsg, fixture};
+    use crate::test_support::{FakeImsg, NoOpener, fixture};
 
     const WAIT: Duration = Duration::from_secs(10);
-
-    struct NoOpener;
-
-    impl Opener for NoOpener {
-        fn open(&self, _path: &Path) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     fn ended(msg: &Msg) -> Option<u64> {
         match msg {
@@ -678,5 +790,29 @@ mod tests {
             opener_for(&ui, Platform::MacOs),
             CommandOpener("synthetic-viewer".to_owned())
         );
+    }
+
+    #[test]
+    fn only_ssh_mode_copies_attachments() {
+        let ssh = Mode::Ssh {
+            host: "mac".to_owned(),
+            imsg_path: "/opt/imsg".to_owned(),
+        };
+        assert_eq!(fetcher_for(&ssh), Some(SshFetcher::new("mac")));
+        let local = Mode::Local {
+            imsg: PathBuf::from("/usr/local/bin/imsg"),
+        };
+        assert_eq!(fetcher_for(&local), None);
+    }
+
+    #[test]
+    fn progress_is_reported_at_most_every_100_ms() {
+        let start = Instant::now();
+        let mut last = start;
+        let due: Vec<bool> = [0, 50, 99, 100, 150, 199, 200, 450]
+            .into_iter()
+            .map(|ms| progress_due(&mut last, start + Duration::from_millis(ms)))
+            .collect();
+        assert_eq!(due, [false, false, false, true, false, false, true, true]);
     }
 }
