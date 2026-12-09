@@ -1,0 +1,7 @@
+# Words `clippy::doc_markdown` must not demand backticks around: proper nouns that look like
+# identifiers. `".."` keeps clippy's built-in list (macOS, GitHub, ...) instead of replacing it.
+# Add only real proper nouns; an identifier in prose wants backticks.
+doc-valid-idents = [
+  "iMessage",
+  "..",
+]

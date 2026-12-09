@@ -1,0 +1,43 @@
+# Fails a pull request whose squash subject, the title and ` (#N)`, is over 72 columns, once
+# Forgejo's draft prefix (`WIP:`, `[WIP]`) is taken off. The merge never wraps or shortens the
+# subject, so the title is the only place to fix it. The width is measured by the wrapper the forge
+# serves, the same file the merge box and `forge-merge` use; the script is
+# scripts/forge-commit-message.mjs, and ci.yml's `scripts` job runs its tests.
+#
+# A workflow of its own, not a job in ci.yml. `ci.yml` lists no `types:` under `pull_request`, so
+# it runs when a pull request is opened, reopened or pushed to, and never when it is edited. This
+# check has to run on `edited`, since a title edit is the one thing that changes its answer, and
+# adding `edited` to ci.yml would start every job there, Rust builds included, on each edit of a
+# description. Here it costs a checkout and one download.
+#
+# Its status, `pr-title / check (pull_request)`, is a required check on main, added to branch
+# protection by hand. It can be one because it reports on every pull request: there is no `paths:`
+# filter, which is what keeps advisories.yml from being one.
+
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+# Two quick edits must not leave the older run's status standing on a required check.
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: docker
+    timeout-minutes: 10
+    # The tag is exact so that two runs of one commit use one node. It moves together with
+    # merge-message.yml's and ci.yml's `scripts` job's.
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      # Through env, not inline ${{ }}: a title is text anyone opening a pull request writes.
+      - name: Subject fits in 72 columns
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node scripts/forge-commit-message.mjs title

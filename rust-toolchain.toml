@@ -1,0 +1,12 @@
+# The one Rust that scripts/check-all.sh and both forges' CI build with, so a local run and CI
+# lint with the same clippy. rustup reads this file from the working directory upward, so it
+# governs every cargo run inside the repository.
+#
+# To move on: change `channel` here and, with it, the `rust:<version>-bookworm` image tag in
+# .forgejo/workflows/ci.yml. A mismatch still builds with this version, since rustup honours the
+# file inside the image too, but the job downloads it first. advisories.yml and the GitHub workflow
+# install whatever this file names.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

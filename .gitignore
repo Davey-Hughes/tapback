@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+.DS_Store
+
+# Claude Code's local settings and worktrees, and the project instructions, which stay local.
+/.claude/
+/CLAUDE.md
+
+# Working files of the superpowers skills.
+/.superpowers/
+
+# Design specs and plans stay local: they carry host addresses and account names.
+/docs/superpowers/

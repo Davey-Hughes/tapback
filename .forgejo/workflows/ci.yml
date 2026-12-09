@@ -1,0 +1,110 @@
+name: CI
+
+# Push to main and pull requests only. main takes changes only through a pull request, so a push
+# event on a feature branch would run the jobs its pull request is already running.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# One run per ref: a newer push cancels the run in flight.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# This file is the Forgejo half of a two-forge CI, and the half that gates. The forge's runners are
+# Linux only, so .github/workflows/ci.yml runs the macOS leg on the GitHub push mirror. The mirror
+# pushes every branch, so that leg runs on a pull request's branch shortly after each push, but its
+# result never reaches the Forgejo pull request and cannot stop a merge. Before merging, look:
+#
+#   gh run list -R Davey-Hughes/tapback --branch <branch>
+#
+# Every job clones with git rather than with actions/checkout. checkout is a JavaScript action, and
+# a JS action needs a node inside the job's container: the Rust image carries none and this runner
+# does not inject one, so a job combining the two dies before its first step. The scripts job's
+# image has node and clones the same way all the same, so that no job leans on an action.
+#
+# The clone is authenticated because the instance requires sign-in for all content, so an anonymous
+# fetch is refused even for a public repository. The runner supplies FORGEJO_TOKEN for this, and
+# FORGEJO_SERVER_URL is the runner's own address for the forge rather than the public hostname.
+#
+# The rust job runs in rust:1.100.1-bookworm, the version rust-toolchain.toml names, and the two
+# move together (the file says how). A floating rust:1-bookworm lets the runner keep whatever copy
+# it pulled last; an exact tag cannot go stale, and with it matching the file rustup has nothing to
+# download. Should they ever differ, the file wins: rustup honours it inside the image too.
+
+jobs:
+  # scripts/check-all.sh runs these same steps locally: change it with this job.
+  rust:
+    name: rust
+    runs-on: docker
+    timeout-minutes: 20
+    container:
+      image: rust:1.100.1-bookworm
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+
+      # A script no step runs can carry a stray quote or a missing `fi` to main with CI green.
+      # This is the check that is about syntax.
+      - name: Syntax check
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+
+      # The image's minimal rustup profile may lack both, so they are added by name.
+      - name: Install rustfmt and clippy
+        run: rustup component add rustfmt clippy
+
+      - run: rustc --version
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+      # Doc links break silently: no other step compiles a doc comment, so a link left behind by a
+      # rename passes everything else. `--bins` because the crate is a binary, and
+      # `--document-private-items` because every item in it is private to it.
+      - name: Docs
+        run: cargo doc --locked --no-deps --document-private-items --bins
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # The tests of scripts/forge-commit-message.mjs, the script pr-title.yml and merge-message.yml
+  # run. Neither of those runs a test, so without this job the script's tests would run nowhere. A
+  # job of its own because the Rust image carries no node. Node and git alone: the tests stand a
+  # forge up on localhost and reach no network. scripts/check-all.sh runs the same step: change it
+  # with this job.
+  scripts:
+    name: scripts
+    runs-on: docker
+    timeout-minutes: 10
+    # The tag is exact so that two runs of one commit test on one node. It moves together with
+    # pr-title.yml's and merge-message.yml's.
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+
+      # So the log says which node this was.
+      - run: node --version
+
+      - name: Test the commit-message script
+        run: node --test scripts/forge-commit-message.test.mjs

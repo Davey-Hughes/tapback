@@ -1,0 +1,28 @@
+name: CI
+
+# The GitHub half of a two-forge CI: the forge's runners are Linux only, so the macOS leg runs here,
+# on the push mirror. The forge pushes every branch, so a pull request's branch runs here as a
+# `push` event; nothing opens pull requests on GitHub. It is not a merge gate:
+# .forgejo/workflows/ci.yml says why, and how to check this run before merging.
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macos
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # The toolchain rust-toolchain.toml names, with its components.
+      - run: rustup toolchain install
+      - run: rustc --version
+      # Clippy and the tests, because they compile and run against macOS's libc and terminal, which
+      # the forge never sees. Formatting and docs come out the same on every platform, so only the
+      # forge runs them.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

@@ -1,0 +1,53 @@
+# Checks that each commit a push brought onto main is the message its pull request's title and
+# description build: the number comes from the subject's `(#N)` suffix, and the message from the
+# wrapper the forge serves, the same file the merge box and `forge-merge` use. A commit that
+# differs fails the run, and the diff is printed. The script is scripts/forge-commit-message.mjs,
+# and ci.yml's `scripts` job runs its tests.
+#
+# It cannot block a merge, and is not meant to: it runs once the commit is on main, so a red mark
+# on main is the signal that a merge went around the wrapper, and the fix goes forward. A commit
+# with no `(#N)` fails too: direct pushes to main are off, so such a commit means something went
+# around the merge. Only commits new to main are read, so the first commit, pushed before main was
+# protected, is never judged.
+#
+# A forced push is skipped, not judged: when the commit pushed from is not an ancestor of the new
+# tip, or this clone cannot find it, the range is a rewrite and not a set of new merges. The same
+# holds for a re-run of an old run after main has been rewritten since. A shallow clone can lack it
+# after an ordinary push, so a shallow clone, like a directory with no repository, is an error
+# (exit 2) rather than a skip; otherwise such a run would pass without reading a commit.
+#
+# A workflow of its own, not a job in ci.yml, because ci.yml also runs on pull requests, where no
+# commit has landed on main. No `paths:` filter: the check is on the message, not on the files the
+# commit touches, so every push to main is checked whatever it changes.
+
+name: merge-message
+
+on:
+  push:
+    branches: [main]
+
+# Keyed by the pushed commit: a re-queued run for the same push waits for the first rather than
+# running beside it, while two different merges never share a group.
+concurrency:
+  group: merge-message-${{ github.sha }}
+
+jobs:
+  check:
+    runs-on: docker
+    timeout-minutes: 10
+    # The tag is exact so that two runs of one commit use one node. It moves together with
+    # pr-title.yml's and ci.yml's `scripts` job's.
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      # Full history, not the default single commit: the push's `before` has to be in the clone for
+      # `before..after` to list the new commits, and the script fails a shallow clone outright.
+      - uses: https://code.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - name: Commit messages match their pull requests
+        env:
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: node scripts/forge-commit-message.mjs commits "$BEFORE" "$AFTER"

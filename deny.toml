@@ -1,0 +1,21 @@
+# cargo-deny configuration. .forgejo/workflows/advisories.yml runs the advisories check against
+# it, and so can you, checking the same graph CI does:
+#
+#   cargo deny --locked check advisories
+#
+# Only that check is configured here. A bare `cargo deny check` runs all four, and licenses,
+# which this file does not configure, then rejects every dependency.
+#
+# [graph] turns every feature on, so a dependency behind an optional feature is checked too. It is
+# set here rather than on the command line so the local command and CI check the same graph.
+#
+# [advisories] keeps cargo-deny's defaults but one: an unsound advisory fails the check on any
+# crate. That is `unsound = "all"`; the default, "workspace", drops unsound advisories on
+# transitive dependencies without a note. How to accept a finding is in the workflow's header.
+
+[graph]
+all-features = true
+
+[advisories]
+unsound = "all"
+ignore = []

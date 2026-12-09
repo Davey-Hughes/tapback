@@ -1,0 +1,22 @@
+[package]
+name = "tapback"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A terminal iMessage client, on the Mac or over SSH"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Davey-Hughes/tapback"
+readme = "README.md"
+authors = ["Davey Hughes"]
+keywords = ["imessage", "tui", "ratatui", "ssh", "terminal"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+ratatui = "0.30.2"
+
+# Clippy's `pedantic` group for the whole crate. CI runs clippy with `-D warnings`, so `warn` is
+# still a hard gate; it lets a local `cargo clippy` list everything at once. `priority = -1`
+# applies the group first, so a single lint allowed below can override it. Every `allow` added
+# here carries its reason.
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
