@@ -119,11 +119,15 @@ pub struct Status {
     pub version: String,
     #[serde(default)]
     pub methods: Vec<String>,
+    /// Not ready when imsg leaves it out.
+    #[serde(default)]
     pub database: DatabaseStatus,
+    /// Available when imsg leaves it out, so a missing block never starts a warm-up poll.
+    #[serde(default)]
     pub contacts: ContactsStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct DatabaseStatus {
     pub ready: bool,
     #[serde(default)]
@@ -133,6 +137,12 @@ pub struct DatabaseStatus {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ContactsStatus {
     pub available: bool,
+}
+
+impl Default for ContactsStatus {
+    fn default() -> Self {
+        Self { available: true }
+    }
 }
 
 /// The `send` result; `id` and `guid` are absent when imsg could not observe the outgoing row.
@@ -176,9 +186,10 @@ impl RpcError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notification {
     Message(Message),
-    /// The subscription ended because its buffer filled; resume after this rowid.
+    /// The subscription ended because its buffer filled; resume after this rowid. imsg may leave
+    /// it out, and the session then resumes from the newest row it saw.
     Overflow {
-        resume_after_rowid: i64,
+        resume_after_rowid: Option<i64>,
     },
     /// Any other method, or a payload that does not parse, by method name.
     Other(String),
@@ -192,10 +203,9 @@ pub fn parse_notification(method: &str, params: &Value) -> Notification {
             .get("message")
             .and_then(|m| Message::deserialize(m).ok())
             .map(Notification::Message),
-        "watch.overflow" => params
-            .get("resume_after_rowid")
-            .and_then(Value::as_i64)
-            .map(|resume_after_rowid| Notification::Overflow { resume_after_rowid }),
+        "watch.overflow" => Some(Notification::Overflow {
+            resume_after_rowid: params.get("resume_after_rowid").and_then(Value::as_i64),
+        }),
         _ => None,
     };
     parsed.unwrap_or_else(|| Notification::Other(method.to_owned()))
@@ -227,6 +237,23 @@ mod tests {
     fn history(json: &str) -> Vec<Message> {
         let v: Value = serde_json::from_str(json).unwrap();
         serde_json::from_value(v["messages"].clone()).unwrap()
+    }
+
+    #[test]
+    fn status_without_blocks_parses_leniently() {
+        let status: Status = serde_json::from_str(r#"{"version": "9.9.9"}"#).unwrap();
+        assert_eq!(
+            status.database,
+            DatabaseStatus {
+                ready: false,
+                path: None
+            }
+        );
+        assert!(status.contacts.available);
+        let status: Status =
+            serde_json::from_str(r#"{"version": "9.9.9", "contacts": {"available": false}}"#)
+                .unwrap();
+        assert!(!status.contacts.available);
     }
 
     #[test]
@@ -356,7 +383,17 @@ mod tests {
         assert_eq!(
             notification(include_str!("../../tests/fixtures/notify-overflow.json")),
             Notification::Overflow {
-                resume_after_rowid: 9000
+                resume_after_rowid: Some(9000)
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_without_a_rowid_still_parses() {
+        assert_eq!(
+            parse_notification("watch.overflow", &serde_json::json!({"subscription": 1})),
+            Notification::Overflow {
+                resume_after_rowid: None
             }
         );
     }

@@ -1,0 +1,12 @@
+{
+  "id": 9,
+  "identifier": "chat000000000000003",
+  "guid": "iMessage;+;chat000000000000003",
+  "name": "Brunch crew",
+  "service": "iMessage",
+  "is_group": true,
+  "participants": [
+    "+15555550102",
+    "+15555550103"
+  ]
+}

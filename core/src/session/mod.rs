@@ -1,0 +1,141 @@
+//! The session: what a window asks for (actions), what it is told (events), and the state machine
+//! between them and imsg.
+//!
+//! The state machine is pure: inputs in, effects out, with the time passed in. Every rule is
+//! tested without threads, a clock or a child process; the runner that owns the link carries out
+//! the effects.
+
+mod runner;
+mod seen;
+mod state;
+mod views;
+
+use std::time::Duration;
+
+pub use runner::{Session, SessionOptions};
+pub use seen::SeenMap;
+pub use views::{
+    AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView, MessageKey,
+    MessageView, ReactionCount, ReplyView, SendState,
+};
+
+/// What a window asks the session to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Show this chat's messages.
+    OpenChat {
+        chat_id: i64,
+    },
+    CloseChat,
+    /// Load the page of history before the oldest message shown.
+    LoadOlder,
+    /// The chat's newest message is on screen.
+    Seen {
+        chat_id: i64,
+    },
+    /// Send to the open chat.
+    SendText {
+        text: String,
+    },
+    /// Open the attachment at `index` on a message.
+    OpenAttachment {
+        message_id: i64,
+        index: usize,
+    },
+    /// Start the link now instead of waiting out the backoff.
+    Reconnect,
+}
+
+/// What the session tells a window: view-ready data, never terminal types, so any front end can
+/// draw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Link(LinkState),
+    /// The whole chat list, newest first. Sent only when it differs from the last one sent.
+    Chats(Vec<ChatView>),
+    /// The open chat, or `None` once no chat is open.
+    Conversation(Option<ConversationView>),
+    Attachment {
+        message_id: i64,
+        index: usize,
+        state: AttachmentState,
+    },
+    Notice(Notice),
+    /// The last event. `fatal` says why when the session ended without being closed.
+    Ended {
+        fatal: Option<String>,
+    },
+}
+
+/// The link to imsg, as the status bar shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkState {
+    /// The first start: imsg has not answered yet.
+    Connecting,
+    /// imsg passed the startup checks and the watch feed is live.
+    Connected,
+    /// The link dropped and starts again in `retry_in`; `attempt` counts the tries since it was
+    /// last connected.
+    Reconnecting { attempt: u32, retry_in: Duration },
+    /// The link stopped for a reason that retrying cannot fix.
+    Failed { reason: FailReason },
+}
+
+/// Why the link stopped for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailReason {
+    /// imsg's `status` does not list a method tapback needs.
+    MissingMethod(String),
+    /// Nothing runs at the configured imsg path.
+    ImsgNotFound,
+    /// ssh could not reach or log in to the Mac; `detail` is its stderr tail.
+    SshRefused { detail: Vec<String> },
+}
+
+/// Something a window should tell the user that is not an error of the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// The Mac's message database cannot be read, which usually means imsg lacks Full Disk
+    /// Access.
+    DatabaseUnavailable,
+    /// imsg's send lane was blocked; the link restarts to clear it.
+    SendBlocked,
+    /// Contact names did not load, so chats show handles.
+    ContactsUnavailable,
+}
+
+/// The session's clocks. Tests shrink them to milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// How often the runner sends a tick. No deadline below resolves finer than this.
+    pub tick: Duration,
+    /// How often `status` is asked again while contact names load.
+    pub contacts_poll: Duration,
+    /// How long contact names may take to load before the session stops asking.
+    pub contacts_give_up: Duration,
+    /// How often the chat list is fetched again: read state and renames do not arrive on the
+    /// watch feed.
+    pub chats_refresh: Duration,
+    /// The first wait before the link starts again.
+    pub backoff_start: Duration,
+    /// The longest wait between starts.
+    pub backoff_max: Duration,
+    /// How long a link must stay connected before the wait goes back to `backoff_start`.
+    pub backoff_reset_after: Duration,
+}
+
+impl Default for Timing {
+    /// imsg reports contacts unavailable for a few seconds after it starts, so a poll every 2 s
+    /// fills names in soon after, and a minute without them means they are not coming.
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_secs(1),
+            contacts_poll: Duration::from_secs(2),
+            contacts_give_up: Duration::from_secs(60),
+            chats_refresh: Duration::from_secs(60),
+            backoff_start: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            backoff_reset_after: Duration::from_secs(60),
+        }
+    }
+}

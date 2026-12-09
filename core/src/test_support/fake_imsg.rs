@@ -49,8 +49,8 @@ struct Script {
 struct State {
     script: Script,
     requests: Vec<Value>,
-    spawns: usize,
-    newest: Option<Arc<Spawn>>,
+    /// Every spawn, oldest first.
+    spawned: Vec<Arc<Spawn>>,
 }
 
 /// What one request gets, decided under the state lock and carried out after it is released.
@@ -281,9 +281,18 @@ impl FakeImsg {
         lock(&self.state).requests.clone()
     }
 
+    /// How each spawn ended, oldest first: `Code(0)` when it read the end of its stdin, the code
+    /// `exit_after` gave when it ended on cue, `Signal` when it was killed, `None` while it runs.
+    #[must_use]
+    pub fn exits(&self) -> Vec<Option<ExitKind>> {
+        // Copied out first, so the state lock is never held while a spawn's lock is taken.
+        let spawned = lock(&self.state).spawned.clone();
+        spawned.iter().map(|spawn| *lock(&spawn.exit)).collect()
+    }
+
     #[must_use]
     pub fn spawns(&self) -> usize {
-        lock(&self.state).spawns
+        lock(&self.state).spawned.len()
     }
 
     /// Emits `notification` on the newest spawn.
@@ -291,7 +300,7 @@ impl FakeImsg {
     /// # Panics
     /// Panics when no spawn is live: a test that pushes into nothing has a bug.
     pub fn push(&self, notification: &Value) {
-        let spawn = lock(&self.state).newest.clone();
+        let spawn = lock(&self.state).spawned.last().cloned();
         let spawn = spawn.filter(|s| s.is_open()).expect("push: no live spawn");
         spawn.send(notification);
     }
@@ -312,11 +321,7 @@ impl Spawner for FakeImsg {
             exit: Mutex::new(None),
             exited: Condvar::new(),
         });
-        {
-            let mut state = lock(&self.state);
-            state.spawns += 1;
-            state.newest = Some(Arc::clone(&spawn));
-        }
+        lock(&self.state).spawned.push(Arc::clone(&spawn));
         let state = Arc::clone(&self.state);
         let server = Arc::clone(&spawn);
         thread::spawn(move || serve(&state, &server, stdin_r));
@@ -422,6 +427,23 @@ mod tests {
         let mut text = String::new();
         stderr.read_to_string(&mut text).unwrap();
         assert_eq!(text, "starting\n");
+    }
+
+    #[test]
+    fn fake_reports_how_each_spawn_ended() {
+        let fake = FakeImsg::new();
+        let ChildIo {
+            stdin, mut process, ..
+        } = fake.spawn().unwrap();
+        let mut killed = fake.spawn().unwrap();
+        let _running = fake.spawn().unwrap();
+        drop(stdin);
+        assert_eq!(process.wait().unwrap(), ExitKind::Code(0));
+        killed.process.kill();
+        assert_eq!(
+            fake.exits(),
+            [Some(ExitKind::Code(0)), Some(ExitKind::Signal), None]
+        );
     }
 
     #[test]

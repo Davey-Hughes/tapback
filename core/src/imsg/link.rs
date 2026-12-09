@@ -383,11 +383,15 @@ impl<T> Reader<T> {
             note(self.log.as_ref(), format_args!("<- malformed"));
             return None;
         };
-        note(self.log.as_ref(), format_args!("notify {method}"));
         let params = message.remove("params").unwrap_or(Value::Null);
-        Some(LinkEvent::Notification(parse_notification(
-            &method, &params,
-        )))
+        let notification = parse_notification(&method, &params);
+        // A payload that should have parsed and did not says imsg changed shape; the line names
+        // only the method, since the payload holds message content.
+        let unparsed = matches!(method.as_str(), "message" | "watch.overflow")
+            && matches!(notification, Notification::Other(_));
+        let suffix = if unparsed { " unparsed" } else { "" };
+        note(self.log.as_ref(), format_args!("notify {method}{suffix}"));
+        Some(LinkEvent::Notification(notification))
     }
 }
 
@@ -983,5 +987,28 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected:?} missing:\n{text}");
         }
+    }
+
+    #[test]
+    fn log_marks_a_notification_that_did_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protocol.log");
+        let bad =
+            json!({"jsonrpc": "2.0", "method": "message", "params": {"message": {"id": "x"}}});
+        let fake = FakeImsg::new()
+            .reply("chats.list", json!({}))
+            .notify_after("chats.list", bad)
+            .notify_after("chats.list", fixture("notify-new.json"));
+        let log = ProtocolLog::open(&path).unwrap();
+        let (mut link, events) = start_with(&fake, Some(log));
+        link.request("chats.list", Some(json!({"limit": 100})), 1)
+            .unwrap();
+        for _ in 0..3 {
+            next(&events);
+        }
+        close(link, &events);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(" notify message unparsed\n"), "{text}");
+        assert!(text.contains(" notify message\n"), "{text}");
     }
 }
