@@ -16,7 +16,7 @@ for f in scripts/*.sh; do run bash -n "$f"; done
 run cargo fmt --all --check
 run cargo clippy --locked --all-targets -- -D warnings
 run cargo test --locked
-run env RUSTDOCFLAGS=-Dwarnings cargo doc --locked --no-deps --document-private-items --bins
+run env RUSTDOCFLAGS=-Dwarnings cargo doc --locked --no-deps --document-private-items --workspace
 
 # --- the `scripts` job ---
 # The tests of scripts/forge-commit-message.mjs, the script the pr-title and merge-message workflows

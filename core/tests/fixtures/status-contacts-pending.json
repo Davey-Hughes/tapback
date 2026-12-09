@@ -1,0 +1,22 @@
+{
+  "version": "0.21.2",
+  "protocol_version": 1,
+  "database": {
+    "path": "/Users/example/Library/Messages/chat.db",
+    "ready": true
+  },
+  "bridge": {
+    "ready": false
+  },
+  "contacts": {
+    "available": false
+  },
+  "methods": [
+    "initialize",
+    "status",
+    "watch.subscribe",
+    "chats.list",
+    "messages.history",
+    "send"
+  ]
+}

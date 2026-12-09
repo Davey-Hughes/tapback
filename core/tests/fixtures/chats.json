@@ -1,0 +1,62 @@
+{
+  "chats": [
+    {
+      "id": 1,
+      "guid": "iMessage;-;+15555550101",
+      "name": "Alex Example",
+      "display_name": "",
+      "contact_name": "Alex Example",
+      "identifier": "+15555550101",
+      "service": "iMessage",
+      "last_message_at": "2026-12-09T12:30:00.000Z",
+      "is_group": false,
+      "participants": [
+        "+15555550101"
+      ],
+      "unread_count": 2
+    },
+    {
+      "id": 2,
+      "guid": "iMessage;+;chat000000000000001",
+      "name": "Weekend plans",
+      "display_name": "Weekend plans",
+      "identifier": "chat000000000000001",
+      "service": "iMessage",
+      "last_message_at": "2026-12-09T11:00:00.000Z",
+      "is_group": true,
+      "participants": [
+        "+15555550101",
+        "+15555550102",
+        "sam@example.com"
+      ],
+      "unread_count": 0
+    },
+    {
+      "id": 3,
+      "guid": "iMessage;+;chat000000000000002",
+      "name": "chat000000000000002",
+      "display_name": "",
+      "identifier": "chat000000000000002",
+      "service": "iMessage",
+      "last_message_at": "2026-12-08T20:15:00.000Z",
+      "is_group": true,
+      "participants": [
+        "+15555550102",
+        "+15555550103"
+      ]
+    },
+    {
+      "id": 4,
+      "guid": "iMessage;-;sam@example.com",
+      "name": "sam@example.com",
+      "identifier": "sam@example.com",
+      "service": "iMessage",
+      "last_message_at": "2026-12-01T08:00:00.000Z",
+      "is_group": false,
+      "participants": [
+        "sam@example.com"
+      ],
+      "unread_count": 0
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+//! Everything in tapback except drawing: the config, the imsg link, the session and the model.
+//! It holds no terminal types, so another front end can use it; the terminal one is the
+//! `tapback` crate.
+
+pub mod config;
+pub mod dirs;
+pub mod imsg;
+pub mod log;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

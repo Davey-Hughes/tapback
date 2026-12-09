@@ -1,0 +1,62 @@
+{
+  "messages": [
+    {
+      "id": 101,
+      "chat_id": 1,
+      "guid": "MSG-0001",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "is_read": true,
+      "text": "Are we still on for lunch?",
+      "created_at": "2026-12-09T12:00:00.000Z",
+      "attachments": [],
+      "reactions": []
+    },
+    {
+      "id": 102,
+      "chat_id": 1,
+      "guid": "MSG-0002",
+      "sender": "+15555550100",
+      "is_from_me": true,
+      "text": "Yes, noon works.",
+      "created_at": "2026-12-09T12:05:00.000Z",
+      "attachments": [],
+      "reactions": [
+        {
+          "id": 110,
+          "type": "like",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "chat_id": 1,
+      "guid": "MSG-0003",
+      "reply_to_guid": "MSG-0002",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "is_read": false,
+      "text": "Here is the menu",
+      "created_at": "2026-12-09T12:30:00.000Z",
+      "edited_at": "2026-12-09T12:31:00.000Z",
+      "attachments": [
+        {
+          "filename": "~/Library/Messages/Attachments/ab/11/IMG_0001.heic",
+          "transfer_name": "IMG_0001.heic",
+          "uti": "public.heic",
+          "mime_type": "image/heic",
+          "total_bytes": 2048000,
+          "is_sticker": false,
+          "missing": false,
+          "original_path": "/Users/example/Library/Messages/Attachments/ab/11/IMG_0001.heic"
+        }
+      ],
+      "reactions": []
+    }
+  ]
+}

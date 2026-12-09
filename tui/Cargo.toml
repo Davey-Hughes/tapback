@@ -1,0 +1,18 @@
+[package]
+name = "tapback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A terminal iMessage client, on the Mac or over SSH"
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+authors.workspace = true
+keywords = ["imessage", "tui", "ratatui", "ssh", "terminal"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+ratatui.workspace = true
+
+[lints]
+workspace = true

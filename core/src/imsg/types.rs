@@ -1,0 +1,417 @@
+//! imsg's JSON payloads as plain data. Every type is lenient: imsg omits fields that do not apply
+//! and adds new ones across releases, so unknown fields are ignored and absent optionals are
+//! `None` or empty.
+
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// One entry of `chats.list`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+    pub guid: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub contact_name: Option<String>,
+    pub identifier: String,
+    #[serde(default)]
+    pub last_message_at: Option<Timestamp>,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub participants: Vec<String>,
+    #[serde(default)]
+    pub unread_count: Option<u32>,
+}
+
+/// How a live update changed an already-seen message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mutation {
+    Edited,
+    Unsent,
+    /// A `type` from a newer imsg: parsing it keeps the message instead of dropping it.
+    #[serde(other)]
+    Other,
+}
+
+/// A message from history or a `message` notification, including standalone reaction rows.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Message {
+    pub id: i64,
+    pub chat_id: i64,
+    pub guid: String,
+    #[serde(default)]
+    pub reply_to_guid: Option<String>,
+    #[serde(default)]
+    pub sender: Option<String>,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub is_from_me: bool,
+    #[serde(default)]
+    pub is_read: Option<bool>,
+    #[serde(default)]
+    pub text: Option<String>,
+    pub created_at: Timestamp,
+    #[serde(default)]
+    pub edited_at: Option<Timestamp>,
+    #[serde(default)]
+    pub unsent_at: Option<Timestamp>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default, rename = "type")]
+    pub kind: Option<Mutation>,
+    #[serde(default)]
+    pub is_reaction: bool,
+    #[serde(default)]
+    pub reaction_type: Option<String>,
+    #[serde(default)]
+    pub reaction_emoji: Option<String>,
+    #[serde(default)]
+    pub is_reaction_add: Option<bool>,
+    #[serde(default)]
+    pub reacted_to_guid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Attachment {
+    #[serde(default)]
+    pub transfer_name: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub missing: bool,
+    #[serde(default)]
+    pub original_path: Option<String>,
+}
+
+/// A tapback attached to a message in history.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Reaction {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub emoji: Option<String>,
+    /// Empty when imsg leaves it out, so one odd reaction cannot drop the message it is on.
+    #[serde(default)]
+    pub sender: String,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub is_from_me: bool,
+}
+
+/// The `status` result.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Status {
+    pub version: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    pub database: DatabaseStatus,
+    pub contacts: ContactsStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DatabaseStatus {
+    pub ready: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ContactsStatus {
+    pub available: bool,
+}
+
+/// The `send` result; `id` and `guid` are absent when imsg could not observe the outgoing row.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SendResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub guid: Option<String>,
+}
+
+/// A JSON-RPC error object. `data` is a string for ordinary errors and an object for delivery
+/// failures.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default)]
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    /// Whether sending again cannot duplicate a delivered message; `None` when imsg did not say.
+    #[must_use]
+    pub fn retry_safe(&self) -> Option<bool> {
+        self.data.as_ref()?.get("retry_safe")?.as_bool()
+    }
+
+    /// imsg's verdict on the operation, such as `may_have_completed`.
+    #[must_use]
+    pub fn disposition(&self) -> Option<&str> {
+        self.data.as_ref()?.get("disposition")?.as_str()
+    }
+}
+
+/// A server-initiated notification, reduced to what the session acts on.
+// A notification is matched once and dropped, never stored in bulk, so boxing the message would
+// add an allocation for nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notification {
+    Message(Message),
+    /// The subscription ended because its buffer filled; resume after this rowid.
+    Overflow {
+        resume_after_rowid: i64,
+    },
+    /// Any other method, or a payload that does not parse, by method name.
+    Other(String),
+}
+
+/// Reads a notification's `params`; never fails, so one odd payload cannot end the stream.
+#[must_use]
+pub fn parse_notification(method: &str, params: &Value) -> Notification {
+    let parsed = match method {
+        "message" => params
+            .get("message")
+            .and_then(|m| Message::deserialize(m).ok())
+            .map(Notification::Message),
+        "watch.overflow" => params
+            .get("resume_after_rowid")
+            .and_then(Value::as_i64)
+            .map(|resume_after_rowid| Notification::Overflow { resume_after_rowid }),
+        _ => None,
+    };
+    parsed.unwrap_or_else(|| Notification::Other(method.to_owned()))
+}
+
+/// The message guid under a reaction's target: imsg prefixes it with the part (`p:0/ABC`).
+#[must_use]
+pub fn strip_part_prefix(guid: &str) -> &str {
+    guid.rsplit('/').next().unwrap_or(guid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(envelope: &str) -> (String, Value) {
+        let v: Value = serde_json::from_str(envelope).unwrap();
+        (
+            v["method"].as_str().unwrap().to_owned(),
+            v["params"].clone(),
+        )
+    }
+
+    fn notification(envelope: &str) -> Notification {
+        let (m, p) = params(envelope);
+        parse_notification(&m, &p)
+    }
+
+    fn history(json: &str) -> Vec<Message> {
+        let v: Value = serde_json::from_str(json).unwrap();
+        serde_json::from_value(v["messages"].clone()).unwrap()
+    }
+
+    #[test]
+    fn parses_status_ready() {
+        let s: Status =
+            serde_json::from_str(include_str!("../../tests/fixtures/status-ready.json")).unwrap();
+        assert!(s.database.ready);
+        assert!(s.contacts.available);
+        assert!(s.methods.iter().any(|m| m == "watch.subscribe"));
+    }
+
+    #[test]
+    fn parses_status_contacts_pending() {
+        let s: Status = serde_json::from_str(include_str!(
+            "../../tests/fixtures/status-contacts-pending.json"
+        ))
+        .unwrap();
+        assert!(!s.contacts.available);
+    }
+
+    #[test]
+    fn parses_chats() {
+        let v: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/chats.json")).unwrap();
+        let chats: Vec<Chat> = serde_json::from_value(v["chats"].clone()).unwrap();
+        assert_eq!(chats.len(), 4);
+        assert_eq!(chats[0].unread_count, Some(2));
+        assert!(chats[2].is_group);
+        assert_eq!(chats[2].display_name.as_deref(), Some(""));
+        assert_eq!(chats[3].display_name, None);
+        assert!(chats[0].last_message_at.is_some());
+    }
+
+    #[test]
+    fn parses_history_direct() {
+        let msgs = history(include_str!("../../tests/fixtures/history-direct.json"));
+        assert_eq!(msgs.len(), 3);
+        let from_me: Vec<bool> = msgs.iter().map(|m| m.is_from_me).collect();
+        assert_eq!(from_me, [false, true, false]);
+        assert_eq!(
+            msgs[2].attachments[0].mime_type.as_deref(),
+            Some("image/heic")
+        );
+        assert_eq!(msgs[2].reply_to_guid.as_deref(), Some("MSG-0002"));
+        assert!(msgs[2].edited_at.is_some());
+        assert_eq!(msgs[1].reactions[0].kind, "like");
+    }
+
+    #[test]
+    fn reaction_without_sender_keeps_its_message() {
+        let mut v: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/history-direct.json")).unwrap();
+        let reaction = v["messages"][1]["reactions"][0].as_object_mut().unwrap();
+        assert!(reaction.remove("sender").is_some());
+        let msgs: Vec<Message> = serde_json::from_value(v["messages"].clone()).unwrap();
+        assert_eq!(msgs[1].reactions[0].sender, "");
+        assert_eq!(msgs[1].reactions[0].kind, "like");
+    }
+
+    #[test]
+    fn parses_history_group() {
+        let msgs = history(include_str!("../../tests/fixtures/history-group.json"));
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].sender_name.as_deref(), Some("Alex Example"));
+        assert_eq!(msgs[1].sender_name, None);
+        assert_eq!(msgs[2].reactions[0].emoji.as_deref(), Some("❤️"));
+        assert!(msgs[3].unsent_at.is_some());
+    }
+
+    #[test]
+    fn parses_new_notification() {
+        let Notification::Message(m) =
+            notification(include_str!("../../tests/fixtures/notify-new.json"))
+        else {
+            panic!("not a message");
+        };
+        assert_eq!(m.kind, None);
+        assert!(!m.is_reaction);
+        assert_eq!(m.text.as_deref(), Some("Running late"));
+    }
+
+    #[test]
+    fn parses_edited_and_unsent_notifications() {
+        let Notification::Message(e) =
+            notification(include_str!("../../tests/fixtures/notify-edited.json"))
+        else {
+            panic!("not a message");
+        };
+        assert_eq!(e.kind, Some(Mutation::Edited));
+        let Notification::Message(u) =
+            notification(include_str!("../../tests/fixtures/notify-unsent.json"))
+        else {
+            panic!("not a message");
+        };
+        assert_eq!(u.kind, Some(Mutation::Unsent));
+        assert!(u.unsent_at.is_some());
+    }
+
+    #[test]
+    fn unknown_mutation_type_still_parses() {
+        let (m, mut p) = params(include_str!("../../tests/fixtures/notify-edited.json"));
+        p["message"]["type"] = Value::from("pinned");
+        let Notification::Message(msg) = parse_notification(&m, &p) else {
+            panic!("not a message");
+        };
+        assert_eq!(msg.kind, Some(Mutation::Other));
+    }
+
+    #[test]
+    fn parses_reaction_notification() {
+        let Notification::Message(m) =
+            notification(include_str!("../../tests/fixtures/notify-reaction.json"))
+        else {
+            panic!("not a message");
+        };
+        assert!(m.is_reaction);
+        assert_eq!(m.is_reaction_add, Some(true));
+        assert_eq!(m.reaction_type.as_deref(), Some("like"));
+        assert_eq!(
+            strip_part_prefix(m.reacted_to_guid.as_deref().unwrap()),
+            "MSG-0002"
+        );
+    }
+
+    #[test]
+    fn parses_overflow_notification() {
+        assert_eq!(
+            notification(include_str!("../../tests/fixtures/notify-overflow.json")),
+            Notification::Overflow {
+                resume_after_rowid: 9000
+            }
+        );
+    }
+
+    #[test]
+    fn unparseable_or_unknown_notifications_are_other() {
+        assert_eq!(
+            parse_notification("message", &serde_json::json!({"message": {"id": "x"}})),
+            Notification::Other("message".to_owned())
+        );
+        assert_eq!(
+            parse_notification("future.thing", &Value::Null),
+            Notification::Other("future.thing".to_owned())
+        );
+    }
+
+    #[test]
+    fn error_data_reads_retry_safe() {
+        let e: RpcError =
+            serde_json::from_str(include_str!("../../tests/fixtures/error-maybe-sent.json"))
+                .unwrap();
+        assert_eq!(e.code, -32001);
+        assert_eq!(e.retry_safe(), Some(false));
+        assert_eq!(e.disposition(), Some("may_have_completed"));
+    }
+
+    #[test]
+    fn string_error_data_has_no_disposition() {
+        let e: RpcError =
+            serde_json::from_str(r#"{"code":-32603,"message":"boom","data":"details"}"#).unwrap();
+        assert_eq!(e.retry_safe(), None);
+        assert_eq!(e.disposition(), None);
+    }
+
+    #[test]
+    fn parses_send_result() {
+        let r: SendResult = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+        assert!(r.ok);
+        assert_eq!(r.id, None);
+        let r: SendResult = serde_json::from_str(r#"{"ok":true,"id":7,"guid":"G"}"#).unwrap();
+        assert_eq!(r.id, Some(7));
+    }
+
+    #[test]
+    fn ignores_unknown_fields() {
+        let mut v: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/notify-new.json")).unwrap();
+        v["params"]["message"]["future_field"] = Value::from(1);
+        let n = parse_notification("message", &v["params"]);
+        assert!(matches!(n, Notification::Message(_)));
+    }
+
+    #[test]
+    fn strips_part_prefix() {
+        assert_eq!(strip_part_prefix("p:0/ABC"), "ABC");
+        assert_eq!(strip_part_prefix("ABC"), "ABC");
+    }
+}

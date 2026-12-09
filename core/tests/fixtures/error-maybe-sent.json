@@ -1,0 +1,11 @@
+{
+  "code": -32001,
+  "message": "The send may have completed",
+  "data": {
+    "retry_safe": false,
+    "disposition": "may_have_completed",
+    "transport": "applescript",
+    "operation": "send",
+    "detail": "receipt not observed"
+  }
+}

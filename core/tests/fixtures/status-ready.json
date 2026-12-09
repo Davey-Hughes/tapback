@@ -1,0 +1,40 @@
+{
+  "version": "0.21.2",
+  "protocol_version": 1,
+  "database": {
+    "path": "/Users/example/Library/Messages/chat.db",
+    "ready": true,
+    "features": {
+      "unread_state": true,
+      "reactions": true,
+      "reply_context": true
+    }
+  },
+  "bridge": {
+    "ready": false,
+    "error": "The bridge is not started."
+  },
+  "contacts": {
+    "available": true
+  },
+  "methods": [
+    "initialize",
+    "status",
+    "watch.subscribe",
+    "watch.unsubscribe",
+    "chats.list",
+    "chats.get",
+    "messages.history",
+    "send"
+  ],
+  "supported_methods": [
+    "initialize",
+    "status",
+    "watch.subscribe",
+    "chats.list",
+    "messages.history",
+    "send",
+    "typing",
+    "read"
+  ]
+}

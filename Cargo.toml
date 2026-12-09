@@ -1,22 +1,31 @@
-[package]
-name = "tapback"
+# No package of its own: a cargo command run here covers every member, which is how CI and
+# scripts/check-all.sh build, lint and test them all with the same commands.
+[workspace]
+members = ["core", "tui"]
+# A virtual root has no package edition to take the resolver from: without this line cargo uses
+# resolver 1, which lets dev-dependencies' features (core's `test-support`) into normal builds.
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "A terminal iMessage client, on the Mac or over SSH"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Davey-Hughes/tapback"
-readme = "README.md"
 authors = ["Davey Hughes"]
-keywords = ["imessage", "tui", "ratatui", "ssh", "terminal"]
-categories = ["command-line-utilities"]
 
-[dependencies]
+[workspace.dependencies]
+jiff = { version = "1", features = ["serde"] }
 ratatui = "0.30.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+toml = "0.9"
 
-# Clippy's `pedantic` group for the whole crate. CI runs clippy with `-D warnings`, so `warn` is
+# Clippy's `pedantic` group for the whole workspace. CI runs clippy with `-D warnings`, so `warn` is
 # still a hard gate; it lets a local `cargo clippy` list everything at once. `priority = -1`
 # applies the group first, so a single lint allowed below can override it. Every `allow` added
 # here carries its reason.
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -1,0 +1,10 @@
+{
+  "jsonrpc": "2.0",
+  "method": "watch.overflow",
+  "params": {
+    "subscription": 1,
+    "resume_after_rowid": 9000,
+    "reason": "buffer_limit_exceeded",
+    "terminal": true
+  }
+}

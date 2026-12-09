@@ -71,10 +71,11 @@ jobs:
       - run: cargo test --locked
 
       # Doc links break silently: no other step compiles a doc comment, so a link left behind by a
-      # rename passes everything else. `--bins` because the crate is a binary, and
-      # `--document-private-items` because every item in it is private to it.
+      # rename passes everything else. `--workspace` because the root is a virtual manifest that
+      # names the members, and `--document-private-items` because the binary's items are private
+      # to it.
       - name: Docs
-        run: cargo doc --locked --no-deps --document-private-items --bins
+        run: cargo doc --locked --no-deps --document-private-items --workspace
         env:
           RUSTDOCFLAGS: -D warnings
 

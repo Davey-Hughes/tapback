@@ -1,0 +1,20 @@
+{
+  "jsonrpc": "2.0",
+  "method": "message",
+  "params": {
+    "subscription": 1,
+    "message": {
+      "id": 301,
+      "chat_id": 1,
+      "guid": "MSG-0201",
+      "type": "edited",
+      "sender": "+15555550101",
+      "is_from_me": false,
+      "text": "Running a bit late",
+      "created_at": "2026-12-09T13:00:00.000Z",
+      "edited_at": "2026-12-09T13:01:00.000Z",
+      "attachments": [],
+      "reactions": []
+    }
+  }
+}

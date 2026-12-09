@@ -1,0 +1,29 @@
+[package]
+name = "tapback-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "tapback's library: everything except drawing"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# What tests share, for tests that see only what the library exports: its integration tests, and
+# the other members'. Dev-dependencies turn it on (theirs, and for this package's own tests the one
+# on itself below); no normal one does.
+test-support = []
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tapback-core = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "method": "message",
+  "params": {
+    "subscription": 1,
+    "message": {
+      "id": 302,
+      "chat_id": 1,
+      "guid": "MSG-0202",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "text": "Liked “Yes, noon works.”",
+      "created_at": "2026-12-09T13:05:00.000Z",
+      "attachments": [],
+      "reactions": [],
+      "is_reaction": true,
+      "reaction_type": "like",
+      "is_reaction_add": true,
+      "reacted_to_guid": "p:0/MSG-0002"
+    }
+  }
+}
