@@ -26,7 +26,10 @@ cargo run
 
 `scripts/check-all.sh` runs the checks of the forge's CI job locally: the shell scripts' syntax,
 formatting, clippy with warnings as errors, the tests, the docs, and the tests of the
-commit-message script when node is installed. Run it before opening a pull request.
+commit-message script when node is installed. Run it before opening a pull request. The tests run
+under [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov), and the check fails when they
+reach too few of the lines. So the script needs llvm-tools (`rustup component add llvm-tools`) and
+the cargo-llvm-cov version CI installs, and stops first, naming it, when either is missing.
 
 ## License
 

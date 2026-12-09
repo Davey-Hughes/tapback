@@ -23,6 +23,7 @@ jobs:
       - run: rustc --version
       # Clippy and the tests, because they compile and run against macOS's libc and terminal, which
       # the forge never sees. Formatting and docs come out the same on every platform, so only the
-      # forge runs them.
+      # forge runs them, and the coverage floor is measured there only: one check, in the job that
+      # gates, is enough.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
