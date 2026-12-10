@@ -96,6 +96,7 @@ pub struct AttachmentView {
     pub kind: AttachmentKind,
     pub name: String,
     pub bytes: Option<u64>,
+    pub preview: PreviewState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +105,16 @@ pub enum AttachmentKind {
     File,
     /// The file is gone from the Mac.
     Missing,
+}
+
+/// How generating an inline preview for a photo attachment is going.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PreviewState {
+    #[default]
+    None,
+    Loading,
+    Ready(PathBuf),
+    Failed(String),
 }
 
 /// How sending a message is going.
@@ -148,4 +159,24 @@ pub(crate) struct FetchOutcome {
     pub index: usize,
     /// The copy's path in the cache.
     pub result: Result<PathBuf, AttachError>,
+}
+
+/// A photo preview for the runner to convert into a cached JPEG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreviewJob {
+    pub message_id: i64,
+    pub index: usize,
+    /// The original photo's path on the Mac.
+    pub remote: String,
+    /// Where the JPEG preview goes in the cache.
+    pub dest: PathBuf,
+}
+
+/// How converting a photo preview ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreviewOutcome {
+    pub message_id: i64,
+    pub index: usize,
+    /// The cached preview's path, or why conversion failed.
+    pub result: Result<PathBuf, String>,
 }

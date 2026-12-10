@@ -2,8 +2,8 @@
 //! the runner passes the time in with every input and carries out the effects in order.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -11,11 +11,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::views::{FetchJob, FetchOutcome};
+use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome};
 use super::{
     Action, AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
-    Event, FailReason, LinkState, MessageKey, MessageView, Notice, ReactionCount, ReplyView,
-    SeenMap, SendState, Timing,
+    Event, FailReason, LinkState, MessageKey, MessageView, Notice, PreviewSettings, PreviewState,
+    ReactionCount, ReplyView, SeenMap, SendState, Timing,
 };
 use crate::attach::{AttachError, cache_path, messages_dir, validate};
 use crate::imsg::link::{LinkError, LinkEvent, LinkExit};
@@ -23,6 +23,7 @@ use crate::imsg::types::{
     Attachment, Chat, Message, Notification, Reaction, RpcError, SendResult, Status,
     strip_part_prefix,
 };
+use crate::preview::preview_cache_path;
 
 /// The methods tapback cannot work without, checked against `status.methods`. Only that list
 /// counts: `supported_methods` also names bridge methods, which fail without the bridge.
@@ -62,6 +63,11 @@ const SSH_REFUSALS: [&str; 6] = [
     "Unable to negotiate",
 ];
 
+/// How many photo preview conversions may run concurrently in the runner.
+const MAX_CONCURRENT_PREVIEWS: usize = 2;
+/// How many newest messages of an open chat are auto-prefetched when its first page loads.
+const PREFETCH_NEWEST_MESSAGES: usize = 20;
+
 /// What the state starts from.
 pub(crate) struct StateConfig {
     pub timing: Timing,
@@ -73,6 +79,8 @@ pub(crate) struct StateConfig {
     pub cache_dir: PathBuf,
     /// The seen map as loaded when the session opened.
     pub seen: SeenMap,
+    /// Inline photo preview settings, or `None` when previews are disabled.
+    pub previews: Option<PreviewSettings>,
 }
 
 /// When an input happened. `mono` drives every deadline, so a wall clock that jumps cannot fire
@@ -114,6 +122,8 @@ pub(crate) enum Input {
         index: usize,
         result: Result<(), String>,
     },
+    /// How converting an inline photo preview ended.
+    Preview(PreviewOutcome),
     /// The seen file changed on disk, as another window saved it; the map is what it now holds.
     SeenChanged(SeenMap),
     /// The runner could not hand the request carrying `tag` to a link, so no answer will come.
@@ -149,6 +159,9 @@ pub(crate) enum Effect {
         index: usize,
         path: PathBuf,
     },
+    /// Convert a photo attachment into a cached JPEG preview, then send `Preview` with how it
+    /// ended.
+    ConvertPreview(PreviewJob),
 }
 
 /// What a request was for, so its answer reaches the code that asked.
@@ -319,8 +332,9 @@ pub(crate) struct State {
     /// Requests that found the database unreadable, with when each is asked again. Only
     /// `chats.list`, `messages.history` and the startup `status` are kept here.
     db_retries: Vec<(Instant, Tag)>,
-    /// How many answers in a row found the database unreadable; 0 once one gets through. Retries
-    /// wait on the link's schedule, counted by this.
+    /// How many answers in a row on this link found the database unreadable: back to 0 once one
+    /// gets through, when the link connects, or when it goes. Retries wait on the link's
+    /// schedule, counted by this, and the first of a streak tells the window.
     db_tries: u32,
     contacts: Contacts,
     /// The last chat list from imsg, newest first.
@@ -350,7 +364,7 @@ pub(crate) struct State {
     /// that a send outlives switching chats and every send in flight is in one list when the link
     /// goes.
     sends: Vec<Outgoing>,
-    /// How many sends the session has made, which numbers each one.
+    /// How many messages the window has asked to send, which numbers each one.
     sent: u64,
     /// The user's own new rows that a send in flight could still claim, oldest first.
     echoes: Vec<Echo>,
@@ -366,6 +380,225 @@ pub(crate) struct State {
     /// gave it, for the progress shown. Opening one again waits for it to end rather than copy it
     /// twice.
     opening: HashMap<(i64, usize), Option<u64>>,
+    /// Session-wide photo preview states, concurrency slots, and priority queue.
+    previews: PreviewQueue,
+}
+
+/// A photo preview waiting for one of the runner's `MAX_CONCURRENT_PREVIEWS` slots.
+struct QueuedPreview {
+    job: PreviewJob,
+    chat_id: i64,
+    /// True when queued from opening or clicking in the open chat, so leaving the chat before it
+    /// starts drops it; false for live arrivals, which finish even for closed chats.
+    from_open_chat: bool,
+    clicked: bool,
+    /// `(created_at, message_id, index)` for ordering unclicked auto-prefetches newest message
+    /// first, then attachment index ascending.
+    order: (Timestamp, i64, usize),
+}
+
+impl QueuedPreview {
+    fn auto_key(&self) -> (Reverse<Timestamp>, Reverse<i64>, usize) {
+        (Reverse(self.order.0), Reverse(self.order.1), self.order.2)
+    }
+}
+
+struct PreviewTarget<'a> {
+    chat_id: i64,
+    message_id: i64,
+    message_guid: &'a str,
+    created_at: Timestamp,
+    index: usize,
+    attachment: &'a Attachment,
+}
+
+struct PreviewMessage<'a> {
+    chat_id: i64,
+    id: i64,
+    guid: &'a str,
+    created_at: Timestamp,
+    unsent: bool,
+    attachments: &'a [Attachment],
+}
+
+/// Tracks photo preview states across the session and schedules at most two conversions at once.
+struct PreviewQueue {
+    config: Option<PreviewSettings>,
+    states: HashMap<(i64, usize), PreviewState>,
+    in_flight: Vec<(i64, usize)>,
+    queue: VecDeque<QueuedPreview>,
+}
+
+impl PreviewQueue {
+    fn new(config: Option<PreviewSettings>) -> Self {
+        Self {
+            config,
+            states: HashMap::new(),
+            in_flight: Vec::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn schedule_message_auto(
+        &mut self,
+        msg: &PreviewMessage<'_>,
+        attachments_dir: Option<&Path>,
+        cache_dir: &Path,
+        from_open_chat: bool,
+    ) {
+        let Some(settings) = self.config else {
+            return;
+        };
+        if msg.unsent {
+            return;
+        }
+        for (index, attachment) in msg.attachments.iter().enumerate() {
+            if !is_photo(attachment)
+                || attachment
+                    .total_bytes
+                    .is_none_or(|b| b > settings.prefetch_max_bytes)
+                || self.states.contains_key(&(msg.id, index))
+            {
+                continue;
+            }
+            let target = PreviewTarget {
+                chat_id: msg.chat_id,
+                message_id: msg.id,
+                message_guid: msg.guid,
+                created_at: msg.created_at,
+                index,
+                attachment,
+            };
+            self.enqueue_validated(&target, attachments_dir, cache_dir, from_open_chat, false);
+        }
+    }
+
+    fn load_clicked(
+        &mut self,
+        target: &PreviewTarget<'_>,
+        attachments_dir: Option<&Path>,
+        cache_dir: &Path,
+        out: &mut Vec<Effect>,
+    ) {
+        if self.config.is_none() || !is_photo(target.attachment) {
+            return;
+        }
+        let key = (target.message_id, target.index);
+        if self.in_flight.contains(&key) {
+            return;
+        }
+        if let Some(pos) = self
+            .queue
+            .iter()
+            .position(|item| (item.job.message_id, item.job.index) == key)
+        {
+            if let Some(mut item) = self.queue.remove(pos) {
+                item.clicked = true;
+                self.queue.push_front(item);
+            }
+            return;
+        }
+        if matches!(self.states.get(&key), Some(PreviewState::Ready(_))) {
+            return;
+        }
+        self.enqueue_validated(target, attachments_dir, cache_dir, true, true);
+        self.pump(out);
+    }
+
+    fn enqueue_validated(
+        &mut self,
+        target: &PreviewTarget<'_>,
+        attachments_dir: Option<&Path>,
+        cache_dir: &Path,
+        from_open_chat: bool,
+        clicked: bool,
+    ) {
+        let key = (target.message_id, target.index);
+        match validate_attachment(target.attachment, attachments_dir) {
+            Ok((remote, _)) => {
+                self.states.insert(key, PreviewState::Loading);
+                let job = PreviewJob {
+                    message_id: target.message_id,
+                    index: target.index,
+                    remote,
+                    dest: preview_cache_path(cache_dir, target.message_guid, target.index),
+                };
+                let item = QueuedPreview {
+                    job,
+                    chat_id: target.chat_id,
+                    from_open_chat,
+                    clicked,
+                    order: (target.created_at, target.message_id, target.index),
+                };
+                if clicked {
+                    self.queue.push_front(item);
+                } else {
+                    self.insert_auto(item);
+                }
+            }
+            Err(err) => {
+                self.states
+                    .insert(key, PreviewState::Failed(err.to_string()));
+            }
+        }
+    }
+
+    fn insert_auto(&mut self, item: QueuedPreview) {
+        let key = item.auto_key();
+        let pos = self
+            .queue
+            .iter()
+            .position(|existing| !existing.clicked && existing.auto_key() > key);
+        match pos {
+            Some(at) => self.queue.insert(at, item),
+            None => self.queue.push_back(item),
+        }
+    }
+
+    fn pump(&mut self, out: &mut Vec<Effect>) {
+        while self.in_flight.len() < MAX_CONCURRENT_PREVIEWS {
+            let Some(item) = self.queue.pop_front() else {
+                break;
+            };
+            self.in_flight.push((item.job.message_id, item.job.index));
+            out.push(Effect::ConvertPreview(item.job));
+        }
+    }
+
+    fn finish(&mut self, outcome: PreviewOutcome, out: &mut Vec<Effect>) {
+        let key = (outcome.message_id, outcome.index);
+        let Some(pos) = self.in_flight.iter().position(|&active| active == key) else {
+            return;
+        };
+        self.in_flight.swap_remove(pos);
+        let state = match outcome.result {
+            Ok(path) => PreviewState::Ready(path),
+            Err(reason) => PreviewState::Failed(reason),
+        };
+        self.states.insert(key, state);
+        self.pump(out);
+    }
+
+    fn drop_open_chat(&mut self, chat_id: i64) {
+        self.drop_queued_where(|item| item.from_open_chat && item.chat_id == chat_id);
+    }
+
+    fn drop_queued_message(&mut self, message_id: i64) {
+        self.drop_queued_where(|item| item.job.message_id == message_id);
+    }
+
+    fn drop_queued_where(&mut self, mut drop_if: impl FnMut(&QueuedPreview) -> bool) {
+        self.queue.retain(|item| {
+            let drop = drop_if(item);
+            if drop {
+                let key = (item.job.message_id, item.job.index);
+                if matches!(self.states.get(&key), Some(PreviewState::Loading)) {
+                    self.states.remove(&key);
+                }
+            }
+            !drop
+        });
+    }
 }
 
 impl State {
@@ -400,6 +633,7 @@ impl State {
             attachments_dir: None,
             cache_dir: config.cache_dir,
             opening: HashMap::new(),
+            previews: PreviewQueue::new(config.previews),
         }
     }
 
@@ -467,6 +701,7 @@ impl State {
                 index,
                 result,
             } => self.attachment_opened(message_id, index, result, &mut out),
+            Input::Preview(outcome) => self.previews.finish(outcome, &mut out),
             Input::SeenChanged(other) => {
                 if self.seen.merge(&other) {
                     self.emit_chats(&mut out);
@@ -485,7 +720,8 @@ impl State {
         match action {
             Action::OpenChat { chat_id } => self.open_chat(*chat_id, out),
             Action::CloseChat => {
-                if self.open.take().is_some() {
+                if let Some(old) = self.open.take() {
+                    self.previews.drop_open_chat(old.chat_id);
                     self.shown_conversation = None;
                     out.push(Effect::Emit(Event::Conversation(None)));
                 }
@@ -496,6 +732,9 @@ impl State {
             Action::Reconnect => self.reconnect_now(out),
             Action::OpenAttachment { message_id, index } => {
                 self.open_attachment(*message_id, *index, out);
+            }
+            Action::LoadPreview { message_id, index } => {
+                self.load_preview(*message_id, *index, out);
             }
         }
     }
@@ -522,12 +761,16 @@ impl State {
         self.phase == Phase::Connected && !self.read_only && !self.blocked
     }
 
-    /// Sends to the open chat, and shows the message at once as sending.
+    /// Sends to the open chat, and shows the message at once as sending. When the session cannot
+    /// send now, the message shows as not sent instead: the window let go of the text on Enter, so
+    /// the row is where the user finds it to copy back, and nothing sends it later on its own.
     fn send_text(&mut self, text: &str, now: Now, out: &mut Vec<Effect>) {
-        // Only this check trims: imsg gets the text as typed.
-        if text.trim().is_empty() || !self.can_send() {
+        // Only this check trims: imsg gets the text as typed. A read-only window offers no send,
+        // so it has no typed text to keep.
+        if text.trim().is_empty() || self.read_only {
             return;
         }
+        let sending = self.can_send();
         let Some(open) = &self.open else {
             return;
         };
@@ -537,16 +780,22 @@ impl State {
             local,
             chat_id: open.chat_id,
             text: text.to_owned(),
-            state: SendState::Sending,
+            state: if sending {
+                SendState::Sending
+            } else {
+                SendState::NotSent
+            },
             at: now.wall,
             id: None,
             after: self.max_rowid,
         });
-        out.push(request(
-            "send",
-            Some(json!({"chat_guid": open.guid, "text": text})),
-            Tag::Send { local },
-        ));
+        if sending {
+            out.push(request(
+                "send",
+                Some(json!({"chat_guid": open.guid, "text": text})),
+                Tag::Send { local },
+            ));
+        }
     }
 
     /// How a send ended, from imsg's answer.
@@ -717,24 +966,14 @@ impl State {
             return;
         };
         let failed = |error| attachment_event(message_id, index, AttachmentState::Failed(error));
-        let Some(original) = attachment.original_path.filter(|_| !attachment.missing) else {
-            out.push(failed(AttachError::Missing));
-            return;
-        };
-        // With no folder to check against, no path is trusted.
-        let checked = self
-            .attachments_dir
-            .as_deref()
-            .map_or(Err(AttachError::OutsideMessages), |dir| {
-                validate(&original, dir)
-            });
-        let path = match checked {
-            Ok(path) => path,
-            Err(error) => {
-                out.push(failed(error));
-                return;
-            }
-        };
+        let (original, path) =
+            match validate_attachment(&attachment, self.attachments_dir.as_deref()) {
+                Ok(validated) => validated,
+                Err(error) => {
+                    out.push(failed(error));
+                    return;
+                }
+            };
         self.opening
             .insert((message_id, index), attachment.total_bytes);
         if !self.remote {
@@ -821,11 +1060,46 @@ impl State {
         out.push(attachment_event(message_id, index, state));
     }
 
+    fn load_preview(&mut self, message_id: i64, index: usize, out: &mut Vec<Effect>) {
+        if self.previews.config.is_none() {
+            return;
+        }
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(message) = open.messages.iter().find(|m| m.id == message_id) else {
+            return;
+        };
+        if message.unsent {
+            return;
+        }
+        let Some(attachment) = message.attachments.get(index) else {
+            return;
+        };
+        let target = PreviewTarget {
+            chat_id: open.chat_id,
+            message_id: message.id,
+            message_guid: &message.guid,
+            created_at: message.created_at,
+            index,
+            attachment,
+        };
+        self.previews.load_clicked(
+            &target,
+            self.attachments_dir.as_deref(),
+            &self.cache_dir,
+            out,
+        );
+    }
+
     fn open_chat(&mut self, chat_id: i64, out: &mut Vec<Effect>) {
         // A chat the list does not hold has no title or GUID to show or send to.
         let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id) else {
             return;
         };
+        if let Some(old) = self.open.take() {
+            self.previews.drop_open_chat(old.chat_id);
+        }
         self.opened += 1;
         self.open = Some(Open {
             chat_id,
@@ -932,6 +1206,26 @@ impl State {
         }
         open.loaded = true;
 
+        if !older && self.previews.config.is_some() {
+            let chat_id = open.chat_id;
+            for message in open.messages.iter().rev().take(PREFETCH_NEWEST_MESSAGES) {
+                self.previews.schedule_message_auto(
+                    &PreviewMessage {
+                        chat_id,
+                        id: message.id,
+                        guid: &message.guid,
+                        created_at: message.created_at,
+                        unsent: message.unsent,
+                        attachments: &message.attachments,
+                    },
+                    self.attachments_dir.as_deref(),
+                    &self.cache_dir,
+                    true,
+                );
+            }
+            self.previews.pump(out);
+        }
+
         // A learned name can retitle a group.
         if names_changed {
             self.emit_chats(out);
@@ -951,11 +1245,21 @@ impl State {
         let mut messages: Vec<MessageView> = open
             .messages
             .iter()
-            .map(|message| message.view(&open.messages))
+            .map(|message| message.view(&open.messages, &self.previews.states))
             .collect();
+        // An echo that beat its send's answer stands for that send: showing both would draw the
+        // message twice. Each echo hides one send, oldest first, as `claim_echoes` pairs them.
+        let mut unmatched: Vec<&Echo> = self.echoes.iter().collect();
         messages.extend(
             self.sends
                 .iter()
+                .filter(|send| {
+                    if send.state != SendState::Sending {
+                        return true;
+                    }
+                    let echo = unmatched.iter().position(|echo| send.could_be(echo));
+                    echo.map(|at| unmatched.remove(at)).is_none()
+                })
                 .filter(|send| send.chat_id == open.chat_id)
                 .map(Outgoing::view),
         );
@@ -1205,6 +1509,10 @@ impl State {
         if ok {
             self.phase = Phase::Connected;
             self.connected_at = Some(now.mono);
+            // A window may drop the database notice when the link connects, and imsg can refuse
+            // the startup list before it answers the subscription: the streak starts afresh here
+            // so that the next refusal tells the window again.
+            self.db_tries = 0;
             out.push(Effect::Emit(Event::Link(LinkState::Connected)));
             if self.relinked {
                 self.reload_open(out);
@@ -1295,6 +1603,9 @@ impl State {
     /// An edit or unsend replaces the loaded row. It is not a new row, so it moves neither the
     /// cursor nor the chat's time.
     fn mutate(&mut self, row: Message) {
+        if row.unsent_at.is_some() {
+            self.previews.drop_queued_message(row.id);
+        }
         let Some(open) = self
             .open
             .as_mut()
@@ -1330,13 +1641,34 @@ impl State {
             .open
             .as_ref()
             .is_some_and(|open| open.chat_id == chat_id);
-        if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
-            if row.is_reaction {
+        if row.is_reaction {
+            if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
                 open.react(&row);
-            } else if open.messages.iter().any(|m| m.id == row.id) {
+            }
+        } else {
+            if self.open.as_ref().is_some_and(|open| {
+                open.chat_id == chat_id && open.messages.iter().any(|m| m.id == row.id)
+            }) {
                 // A row seen twice, as after a resubscribe, changes nothing.
                 return false;
-            } else {
+            }
+            if self.previews.config.is_some() {
+                self.previews.schedule_message_auto(
+                    &PreviewMessage {
+                        chat_id,
+                        id: row.id,
+                        guid: &row.guid,
+                        created_at,
+                        unsent: row.unsent_at.is_some(),
+                        attachments: &row.attachments,
+                    },
+                    self.attachments_dir.as_deref(),
+                    &self.cache_dir,
+                    false,
+                );
+                self.previews.pump(out);
+            }
+            if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
                 open.messages.push(Loaded::new(row));
                 open.messages.sort_by_key(|m| (m.created_at, m.id));
             }
@@ -1519,8 +1851,11 @@ impl State {
             self.tries = 0;
         }
         self.relinked = true;
-        // The next link lists the chats and reloads the open one anyway.
+        // The next link lists the chats and reloads the open one anyway. It starts a streak of its
+        // own: a window may take a connected link as a fresh start and drop what it was told,
+        // so the next link that finds the database unreadable tells it again.
         self.db_retries.clear();
+        self.db_tries = 0;
         if let Some(open) = &mut self.open {
             open.loading_older = false;
         }
@@ -1568,7 +1903,11 @@ impl Loaded {
     }
 
     /// The row as drawn; `loaded` is the whole chat, for finding what a reply answers.
-    fn view(&self, loaded: &[Loaded]) -> MessageView {
+    fn view(
+        &self,
+        loaded: &[Loaded],
+        previews: &HashMap<(i64, usize), PreviewState>,
+    ) -> MessageView {
         let body = if self.unsent {
             Body::Unsent
         } else if !self.text.is_empty() || !self.attachments.is_empty() {
@@ -1580,6 +1919,7 @@ impl Loaded {
             loaded
                 .iter()
                 .find(|m| &m.guid == guid)
+                .filter(|target| !target.unsent && !target.text.is_empty())
                 .map_or(ReplyView::Unknown, |target| {
                     ReplyView::Quote(target.text.chars().take(QUOTE_CHARS).collect())
                 })
@@ -1593,7 +1933,22 @@ impl Loaded {
             edited: self.edited,
             reply,
             reactions: fold_reactions(&self.reactions),
-            attachments: self.attachments.iter().map(attachment_view).collect(),
+            attachments: self
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(index, attachment)| {
+                    let preview = if is_photo(attachment) {
+                        previews
+                            .get(&(self.id, index))
+                            .cloned()
+                            .unwrap_or(PreviewState::None)
+                    } else {
+                        PreviewState::None
+                    };
+                    attachment_view(attachment, preview)
+                })
+                .collect(),
             send_state: None,
         }
     }
@@ -1706,14 +2061,35 @@ fn fold_reactions(entries: &[ReactionEntry]) -> Vec<ReactionCount> {
     counts
 }
 
-fn attachment_view(attachment: &Attachment) -> AttachmentView {
+fn is_photo(attachment: &Attachment) -> bool {
+    !attachment.missing
+        && attachment
+            .mime_type
+            .as_deref()
+            .is_some_and(|mime| mime.starts_with("image/"))
+}
+
+fn validate_attachment(
+    attachment: &Attachment,
+    attachments_dir: Option<&Path>,
+) -> Result<(String, PathBuf), AttachError> {
+    let Some(original) = attachment
+        .original_path
+        .as_deref()
+        .filter(|_| !attachment.missing)
+    else {
+        return Err(AttachError::Missing);
+    };
+    // With no folder to check against, no path is trusted.
+    let dir = attachments_dir.ok_or(AttachError::OutsideMessages)?;
+    let path = validate(original, dir)?;
+    Ok((original.to_owned(), path))
+}
+
+fn attachment_view(attachment: &Attachment, preview: PreviewState) -> AttachmentView {
     let kind = if attachment.missing {
         AttachmentKind::Missing
-    } else if attachment
-        .mime_type
-        .as_deref()
-        .is_some_and(|mime| mime.starts_with("image/"))
-    {
+    } else if is_photo(attachment) {
         AttachmentKind::Photo
     } else {
         AttachmentKind::File
@@ -1728,6 +2104,7 @@ fn attachment_view(attachment: &Attachment) -> AttachmentView {
         kind,
         name: name.to_owned(),
         bytes: attachment.total_bytes,
+        preview,
     }
 }
 
@@ -1831,10 +2208,14 @@ fn unseen(last_message_at: Option<Timestamp>, seen: Option<Timestamp>) -> bool {
     seen.is_none_or(|seen| last_message_at.is_some_and(|last| last > seen))
 }
 
-/// A chat's title: its own name, else its contact's name, else for a group its members' learned
-/// names or handles, else its identifier.
+/// A chat's title: its display name, else its contact's name, else imsg's `name` when it is not
+/// blank and not the identifier (chats.list repeats the identifier for an unnamed group), else for
+/// a group its members' learned names or handles joined by ", ", else its identifier.
 pub(crate) fn chat_title(chat: &Chat, names: &HashMap<String, String>) -> String {
-    if let Some(name) = named(chat.display_name.as_deref()).or(named(chat.contact_name.as_deref()))
+    let own_name = named(chat.name.as_deref()).filter(|name| *name != chat.identifier);
+    if let Some(name) = named(chat.display_name.as_deref())
+        .or(named(chat.contact_name.as_deref()))
+        .or(own_name)
     {
         return name.to_owned();
     }
@@ -1892,6 +2273,7 @@ mod tests {
                 remote,
                 cache_dir: PathBuf::from("/synthetic/cache"),
                 seen: SeenMap::default(),
+                previews: None,
             };
             Self {
                 state: State::new(config),
@@ -2310,6 +2692,28 @@ mod tests {
             "id": 5, "guid": "G5", "identifier": "chat000000000000005", "is_group": true,
         }));
         assert_eq!(chat_title(&empty_group, &learned), "chat000000000000005");
+    }
+
+    #[test]
+    fn chat_title_takes_the_name_chats_get_gives() {
+        let group = chat(json!({
+            "id": 6, "guid": "G6", "identifier": "chat000000000000006", "name": "Weekend plans",
+            "is_group": true, "participants": ["+15555550102", "+15555550103"],
+        }));
+        assert_eq!(chat_title(&group, &HashMap::new()), "Weekend plans");
+    }
+
+    #[test]
+    fn a_name_equal_to_the_identifier_is_not_a_title() {
+        let group = chat(json!({
+            "id": 6, "guid": "G6", "identifier": "chat000000000000006",
+            "name": "chat000000000000006", "is_group": true,
+            "participants": ["+15555550102", "+15555550103"],
+        }));
+        assert_eq!(
+            chat_title(&group, &HashMap::new()),
+            "+15555550102, +15555550103"
+        );
     }
 
     #[test]
@@ -3007,7 +3411,8 @@ mod tests {
             [AttachmentView {
                 kind: AttachmentKind::Photo,
                 name: "IMG_0001.heic".to_owned(),
-                bytes: Some(2_048_000)
+                bytes: Some(2_048_000),
+                preview: PreviewState::None,
             }]
         );
         assert!(third.send_state.is_none());
@@ -3147,6 +3552,32 @@ mod tests {
             Some(ReplyView::Quote("x".repeat(60)))
         );
         assert_eq!(view.messages[2].reply, Some(ReplyView::Unknown));
+    }
+
+    #[test]
+    fn a_reply_to_an_unsent_or_empty_message_is_not_quoted() {
+        let mut run = ready_run();
+        let mut unsent = row(1, "withdrawn words");
+        unsent["unsent_at"] = json!(at(1));
+        let mut attachment_only = row(2, "\u{FFFC}");
+        attachment_only["attachments"] =
+            json!([{"transfer_name": "notes.pdf", "mime_type": "application/pdf"}]);
+        let text = row(3, "plain words");
+        let mut replies = Vec::new();
+        for (id, guid) in [(4, "M1"), (5, "M2"), (6, "M3")] {
+            let mut reply = row(id, "answer");
+            reply["reply_to_guid"] = json!(guid);
+            replies.push(reply);
+        }
+        let mut messages = vec![unsent, attachment_only, text];
+        messages.extend(replies);
+        let view = opened(&mut run, 1, json!({ "messages": messages }));
+        assert_eq!(view.messages[3].reply, Some(ReplyView::Unknown));
+        assert_eq!(view.messages[4].reply, Some(ReplyView::Unknown));
+        assert_eq!(
+            view.messages[5].reply,
+            Some(ReplyView::Quote("plain words".to_owned()))
+        );
     }
 
     #[test]
@@ -3556,7 +3987,7 @@ mod tests {
             Some(at_time("2026-12-09T13:02:00Z"))
         );
         assert!(list[0].unread, "one held row was incoming and unread");
-        assert_eq!(list[0].title, "+15555550102, +15555550103");
+        assert_eq!(list[0].title, "Brunch crew");
     }
 
     #[test]
@@ -3832,6 +4263,59 @@ mod tests {
     }
 
     #[test]
+    fn each_link_tells_of_an_unreadable_database_afresh() {
+        let mut run = Run::new();
+        run.connect(ready());
+        assert_eq!(
+            run.answer_error(Tag::ChatsList, database_unavailable()),
+            [database_notice()]
+        );
+        assert_eq!(tags(&run.tick_at(secs(1))), [Tag::ChatsList]);
+        let again = run.answer_error(Tag::ChatsList, database_unavailable());
+        assert!(again.is_empty(), "{again:?}");
+
+        // The link drops before the database is back. A window may take a connected link as a
+        // fresh start, so the new link tells it again, and its retries wait the least again.
+        run.handle(ended());
+        assert_eq!(run.ticks_until(secs(2)), [Effect::StartLink]);
+        link_up(&mut run);
+        assert_eq!(
+            run.answer_error(Tag::ChatsList, database_unavailable()),
+            [database_notice()]
+        );
+        assert_eq!(tags(&run.tick_at(secs(3))), [Tag::ChatsList]);
+
+        // The same for a startup status that finds the database down.
+        run.handle(ended());
+        assert_eq!(run.ticks_until(secs(5)), [Effect::StartLink]);
+        run.handle(Input::LinkStarted);
+        assert_eq!(run.answer(STARTUP, database_down()), [database_notice()]);
+    }
+
+    #[test]
+    fn a_streak_begun_before_the_link_connects_ends_with_the_connection() {
+        let mut run = Run::new();
+        run.start();
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        // imsg answers out of order: the list's refusal comes before the subscription's answer.
+        assert_eq!(
+            run.answer_error(Tag::ChatsList, database_unavailable()),
+            [database_notice()]
+        );
+        assert_eq!(
+            run.answer(Tag::Subscribe, json!({"subscription": 1})),
+            [Effect::Emit(Event::Link(LinkState::Connected))]
+        );
+        // A window clears the notice when the link connects, so the next refusal tells it again.
+        assert_eq!(tags(&run.tick_at(secs(1))), [Tag::ChatsList]);
+        assert_eq!(
+            run.answer_error(Tag::ChatsList, database_unavailable()),
+            [database_notice()]
+        );
+    }
+
+    #[test]
     fn database_unavailable_on_subscribe_restarts_the_link() {
         let mut run = Run::new();
         run.start();
@@ -4041,14 +4525,22 @@ mod tests {
     }
 
     #[test]
-    fn send_needs_an_open_chat_and_a_connected_link() {
+    fn a_send_while_the_link_is_down_is_not_sent() {
         let mut run = ready_run();
         let effects = run.handle(say("On my way"));
         assert!(effects.is_empty(), "no chat open: {effects:?}");
         opened(&mut run, 1, page(100..103));
         run.handle(ended());
+        // The window has let go of the text, so it shows, ready to copy back.
         let effects = run.handle(say("On my way"));
-        assert!(effects.is_empty(), "link down: {effects:?}");
+        assert_eq!(sends(&effects), 0, "link down: {effects:?}");
+        let view = conversation(&effects).expect("the row not sent");
+        assert_eq!(local_rows(&view), [(1, SendState::NotSent)]);
+        let row = view.messages.iter().find(|m| m.key == MessageKey::Local(1));
+        assert_eq!(
+            row.map(|m| &m.body),
+            Some(&Body::Text("On my way".to_owned()))
+        );
 
         // Nothing was kept to send once the link is back.
         let mut effects = run.ticks_until(secs(1));
@@ -4056,6 +4548,8 @@ mod tests {
         effects.extend(run.answer(STARTUP, ready()));
         effects.extend(run.answer(Tag::Subscribe, json!({"subscription": 2})));
         assert_eq!(sends(&effects), 0);
+        let view = conversation(&effects).expect("sending offered again");
+        assert_eq!(local_rows(&view), [(1, SendState::NotSent)]);
         assert_eq!(sends(&run.handle(say("On my way"))), 1);
     }
 
@@ -4074,9 +4568,9 @@ mod tests {
 
         // The echo can come first; the answer's id then names a row already shown.
         run.handle(say("Parking now"));
-        run.handle(live(own_row(901, "Parking now")));
-        let view = conversation(&run.answer(send_tag(2), json!({"ok": true, "id": 901}))).unwrap();
+        let view = conversation(&run.handle(live(own_row(901, "Parking now")))).unwrap();
         assert_eq!(ids(&view), [100, 101, 102, 900, 901]);
+        run.answer(send_tag(2), json!({"ok": true, "id": 901}));
 
         // Or a page of history carries it, as when the chat loads again.
         run.handle(say("See you"));
@@ -4183,7 +4677,15 @@ mod tests {
         );
         assert!(!view.can_send);
         let effects = run.handle(say("third"));
-        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(sends(&effects), 0, "{effects:?}");
+        assert_eq!(
+            local_rows(&conversation(&effects).unwrap()),
+            [
+                (1, SendState::NotSent),
+                (2, SendState::Sending),
+                (3, SendState::NotSent)
+            ]
+        );
 
         let effects = run.answer(send_tag(2), json!({"ok": true}));
         assert_eq!(
@@ -4199,7 +4701,11 @@ mod tests {
         );
         assert_eq!(
             local_rows(&conversation(&effects).unwrap()),
-            [(1, SendState::NotSent), (2, SendState::Sent)]
+            [
+                (1, SendState::NotSent),
+                (2, SendState::Sent),
+                (3, SendState::NotSent)
+            ]
         );
     }
 
@@ -4253,15 +4759,58 @@ mod tests {
         let mut run = chat_open();
         run.handle(say("On my way"));
         // The echo can beat an answer that says only that the send may have gone.
-        run.handle(live(own_row(900, "On my way")));
-        let view = conversation(&run.answer_error(send_tag(1), maybe_sent())).unwrap();
+        let view = conversation(&run.handle(live(own_row(900, "On my way")))).unwrap();
         assert_eq!(ids(&view), [100, 101, 102, 900]);
+        assert!(local_rows(&view).is_empty(), "{view:?}");
+        run.answer_error(send_tag(1), maybe_sent());
 
         // A row that came while no send could claim it is not kept for a later one.
         run.handle(live(own_row(901, "Again")));
         run.handle(say("Again"));
         let view = conversation(&run.answer(send_tag(2), json!({"ok": true}))).unwrap();
         assert_eq!(local_rows(&view), [(2, SendState::Sent)]);
+    }
+
+    #[test]
+    fn an_echo_hides_its_sending_row() {
+        let mut run = chat_open();
+        run.handle(say("hi"));
+        let view = conversation(&run.handle(live(own_row(900, "hi")))).unwrap();
+        assert_eq!(ids(&view), [100, 101, 102, 900]);
+        assert!(local_rows(&view).is_empty(), "{view:?}");
+        // The answer changes nothing the user sees.
+        let effects = run.answer(send_tag(1), json!({"ok": true, "id": 900}));
+        assert!(conversation(&effects).is_none(), "{effects:?}");
+    }
+
+    #[test]
+    fn one_echo_hides_one_of_two_sending_rows() {
+        let mut run = chat_open();
+        run.handle(say("hi"));
+        run.handle(say("hi"));
+        let view = conversation(&run.handle(live(own_row(900, "hi")))).unwrap();
+        assert_eq!(local_rows(&view), [(2, SendState::Sending)]);
+    }
+
+    #[test]
+    fn an_echo_in_another_chat_hides_nothing() {
+        let mut run = chat_open();
+        run.handle(say("hi"));
+        let mut other = own_row(900, "hi");
+        other["chat_id"] = json!(2);
+        run.handle(live(other));
+        let view = conversation(&run.handle(live(own_row(901, "other")))).unwrap();
+        assert_eq!(local_rows(&view), [(1, SendState::Sending)]);
+    }
+
+    #[test]
+    fn a_not_sent_answer_brings_the_row_back() {
+        let mut run = chat_open();
+        run.handle(say("hi"));
+        run.handle(live(own_row(900, "hi")));
+        let effects = run.answer_error(send_tag(1), delivery_error(-32603, true, "not_started"));
+        let view = conversation(&effects).unwrap();
+        assert_eq!(local_rows(&view), [(1, SendState::NotSent)]);
     }
 
     #[test]
@@ -4272,12 +4821,9 @@ mod tests {
         run.handle(live(own_row(900, "Same text")));
         run.handle(say("Same text"));
         let view = conversation(&run.answer_error(send_tag(2), maybe_sent())).unwrap();
-        assert_eq!(
-            local_rows(&view),
-            [(1, SendState::Sending), (2, SendState::MaybeSent)]
-        );
-        let view = conversation(&run.answer(send_tag(1), json!({"ok": true}))).unwrap();
+        // The kept row hides the first send only.
         assert_eq!(local_rows(&view), [(2, SendState::MaybeSent)]);
+        run.answer(send_tag(1), json!({"ok": true}));
     }
 
     #[test]
@@ -4659,5 +5205,542 @@ mod tests {
             }),
             []
         );
+    }
+
+    const ATTACHMENTS_DIR: &str = "/Users/example/Library/Messages/Attachments";
+
+    fn ready_with_previews(read_only: bool, prefetch_max_bytes: u64) -> Run {
+        let mut run = Run {
+            state: State::new(StateConfig {
+                timing: Timing::default(),
+                read_only,
+                remote: true,
+                cache_dir: PathBuf::from("/synthetic/cache"),
+                seen: SeenMap::default(),
+                previews: Some(PreviewSettings { prefetch_max_bytes }),
+            }),
+            t0: Instant::now(),
+            at: Duration::ZERO,
+        };
+        run.connect(ready());
+        run.answer(Tag::ChatsList, chats());
+        run
+    }
+
+    fn attachment_msg(chat_id: i64, id: i64, attachments: &[Value]) -> Value {
+        json!({
+            "id": id,
+            "chat_id": chat_id,
+            "guid": format!("M{id}"),
+            "sender": "+15555550101",
+            "is_from_me": false,
+            "text": "",
+            "created_at": at(id),
+            "attachments": attachments,
+        })
+    }
+
+    fn photo_att(
+        name: &str,
+        bytes: Option<u64>,
+        missing: bool,
+        original_path: Option<&str>,
+    ) -> Value {
+        json!({
+            "transfer_name": name,
+            "mime_type": "image/heic",
+            "total_bytes": bytes,
+            "missing": missing,
+            "original_path": original_path,
+        })
+    }
+
+    fn valid_photo_att(id: i64, bytes: Option<u64>) -> Value {
+        let path = format!("{ATTACHMENTS_DIR}/ab/{id}.heic");
+        photo_att(&format!("IMG_{id}.heic"), bytes, false, Some(&path))
+    }
+
+    fn convert_jobs(effects: &[Effect]) -> Vec<&PreviewJob> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ConvertPreview(job) => Some(job),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const NO_IDS: [i64; 0] = [];
+
+    fn convert_ids(effects: &[Effect]) -> Vec<i64> {
+        convert_jobs(effects)
+            .into_iter()
+            .map(|job| job.message_id)
+            .collect()
+    }
+
+    fn convert_keys(effects: &[Effect]) -> Vec<(i64, usize)> {
+        convert_jobs(effects)
+            .into_iter()
+            .map(|job| (job.message_id, job.index))
+            .collect()
+    }
+
+    fn load_preview(message_id: i64, index: usize) -> Input {
+        Input::Action(Action::LoadPreview { message_id, index })
+    }
+
+    fn preview_done(message_id: i64, index: usize, result: Result<PathBuf, String>) -> Input {
+        Input::Preview(PreviewOutcome {
+            message_id,
+            index,
+            result,
+        })
+    }
+
+    fn preview_of(view: &ConversationView, message_id: i64, index: usize) -> &PreviewState {
+        let msg = view
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Row(message_id))
+            .unwrap_or_else(|| panic!("message {message_id} missing"));
+        &msg.attachments[index].preview
+    }
+
+    #[test]
+    fn prefetches_newest_20_photos_within_cap_newest_first_two_at_a_time() {
+        let mut run = ready_with_previews(false, 10_000);
+        let messages: Vec<Value> = (1..=25)
+            .map(|id| {
+                let att = match id {
+                    23 => valid_photo_att(id, Some(10_000)),
+                    22 => valid_photo_att(id, Some(20_000)),
+                    21 => valid_photo_att(id, None),
+                    20 => photo_att(
+                        "gone.heic",
+                        Some(1_000),
+                        true,
+                        Some(&format!("{ATTACHMENTS_DIR}/ab/20.heic")),
+                    ),
+                    19 => json!({
+                        "transfer_name": "doc.pdf",
+                        "mime_type": "application/pdf",
+                        "total_bytes": 1_000,
+                        "missing": false,
+                        "original_path": format!("{ATTACHMENTS_DIR}/ab/19.pdf"),
+                    }),
+                    _ => valid_photo_att(id, Some(1_000)),
+                };
+                attachment_msg(1, id, &[att])
+            })
+            .collect();
+
+        run.handle(open(1));
+        let effects = run.answer(run.tag(1, false), json!({ "messages": messages }));
+        let jobs = convert_jobs(&effects);
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+        assert_eq!(jobs[0].message_id, 25);
+        assert_eq!(
+            jobs[0].dest,
+            PathBuf::from("/synthetic/cache/previews/M25-0.jpg")
+        );
+        assert_eq!(jobs[1].message_id, 24);
+        assert_eq!(
+            jobs[1].dest,
+            PathBuf::from("/synthetic/cache/previews/M24-0.jpg")
+        );
+
+        let view = conversation(&effects).unwrap();
+        for id in 1..=5 {
+            assert_eq!(*preview_of(&view, id, 0), PreviewState::None, "older {id}");
+        }
+        for id in [19, 20, 21, 22] {
+            assert_eq!(
+                *preview_of(&view, id, 0),
+                PreviewState::None,
+                "ineligible {id}"
+            );
+        }
+        for id in (6..=18).chain(23..=25) {
+            assert_eq!(
+                *preview_of(&view, id, 0),
+                PreviewState::Loading,
+                "eligible {id}"
+            );
+        }
+
+        // Finishing one starts the next eligible photo (23, skipping 22..=19).
+        let p25 = PathBuf::from("/synthetic/cache/previews/M25-0.jpg");
+        let effects = run.handle(preview_done(25, 0, Ok(p25.clone())));
+        assert_eq!(convert_ids(&effects), [23]);
+        assert_eq!(
+            *preview_of(&conversation(&effects).unwrap(), 25, 0),
+            PreviewState::Ready(p25)
+        );
+
+        let effects = run.handle(preview_done(
+            24,
+            0,
+            Ok(PathBuf::from("/synthetic/cache/previews/M24-0.jpg")),
+        ));
+        assert_eq!(convert_ids(&effects), [18]);
+
+        // Older pages never auto-prefetch.
+        run.handle(Input::Action(Action::LoadOlder));
+        let older_effects = run.answer(
+            run.tag(1, true),
+            json!({ "messages": [attachment_msg(1, 0, &[valid_photo_att(0, Some(1_000))])] }),
+        );
+        assert_eq!(convert_ids(&older_effects), NO_IDS);
+        assert_eq!(
+            *preview_of(&conversation(&older_effects).unwrap(), 0, 0),
+            PreviewState::None
+        );
+    }
+
+    #[test]
+    fn tie_breaking_and_unsent_live_preview_queue_order() {
+        // Same timestamp ties break by message_id descending, and attachments on one message
+        // order by index ascending; unsending a queued live arrival drops it.
+        let mut tied = ready_with_previews(false, 10_000);
+        let mut m101 = attachment_msg(1, 101, &[valid_photo_att(101, Some(500))]);
+        m101["created_at"] = json!(at(50));
+        let mut m102 = attachment_msg(
+            1,
+            102,
+            &[
+                valid_photo_att(102, Some(500)),
+                valid_photo_att(102, Some(500)),
+            ],
+        );
+        m102["created_at"] = json!(at(50));
+        tied.handle(open(1));
+        let effects = tied.answer(tied.tag(1, false), json!({ "messages": [m101, m102] }));
+        assert_eq!(convert_keys(&effects), [(102, 0), (102, 1)]);
+
+        // Live arrival newer than 101 inserts ahead of 101; another live arrival older than 101
+        // is unsent while queued and dropped, as is a queued live arrival in a closed chat.
+        let mut m103 = attachment_msg(1, 103, &[valid_photo_att(103, Some(500))]);
+        m103["created_at"] = json!(at(60));
+        tied.handle(live(m103));
+        let mut m100 = attachment_msg(1, 100, &[valid_photo_att(100, Some(500))]);
+        m100["created_at"] = json!(at(40));
+        tied.handle(live(m100));
+        let mut unsent_100 = attachment_msg(1, 100, &[]);
+        unsent_100["created_at"] = json!(at(40));
+        unsent_100["type"] = json!("unsent");
+        unsent_100["unsent_at"] = json!(at(70));
+        tied.handle(live(unsent_100));
+
+        let mut closed_99 = attachment_msg(2, 99, &[valid_photo_att(99, Some(500))]);
+        closed_99["created_at"] = json!(at(30));
+        tied.handle(live(closed_99));
+        let mut unsent_99 = attachment_msg(2, 99, &[]);
+        unsent_99["created_at"] = json!(at(30));
+        unsent_99["type"] = json!("unsent");
+        unsent_99["unsent_at"] = json!(at(71));
+        tied.handle(live(unsent_99));
+
+        let effects = tied.handle(preview_done(102, 0, Ok(PathBuf::from("/p/102-0.jpg"))));
+        assert_eq!(convert_keys(&effects), [(103, 0)]);
+        let effects = tied.handle(preview_done(102, 1, Ok(PathBuf::from("/p/102-1.jpg"))));
+        assert_eq!(convert_keys(&effects), [(101, 0)]);
+        let effects = tied.handle(preview_done(103, 0, Ok(PathBuf::from("/p/103-0.jpg"))));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+    }
+
+    #[test]
+    fn live_photo_in_other_chat_converts_without_emitting_and_is_ready_on_open() {
+        let mut run = ready_with_previews(false, 10_000);
+        opened(&mut run, 1, json!({ "messages": [row(1, "hello")] }));
+
+        let live_msg = attachment_msg(2, 500, &[valid_photo_att(500, Some(2_000))]);
+        let effects = run.handle(live(live_msg.clone()));
+        assert!(conversation(&effects).is_none(), "{effects:?}");
+        let jobs = convert_jobs(&effects);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].message_id, 500);
+        assert_eq!(
+            jobs[0].dest,
+            PathBuf::from("/synthetic/cache/previews/M500-0.jpg")
+        );
+
+        let p500 = PathBuf::from("/synthetic/cache/previews/M500-0.jpg");
+        let effects = run.handle(preview_done(500, 0, Ok(p500.clone())));
+        assert!(conversation(&effects).is_none(), "{effects:?}");
+        assert_eq!(convert_ids(&effects), NO_IDS);
+
+        run.handle(open(2));
+        let effects = run.answer(run.tag(2, false), json!({ "messages": [live_msg] }));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+        let view = conversation(&effects).unwrap();
+        assert_eq!(*preview_of(&view, 500, 0), PreviewState::Ready(p500));
+    }
+
+    #[test]
+    fn click_jumps_the_queue_and_ignores_size_cap() {
+        let mut run = ready_with_previews(false, 10 * 1024 * 1024);
+        let mut messages: Vec<Value> = vec![attachment_msg(
+            1,
+            1,
+            &[valid_photo_att(1, Some(14 * 1024 * 1024))],
+        )];
+        for id in 2..=5 {
+            messages.push(attachment_msg(1, id, &[valid_photo_att(id, Some(1_000))]));
+        }
+        run.handle(open(1));
+        let effects = run.answer(run.tag(1, false), json!({ "messages": messages }));
+        // 5 and 4 start; 3 and 2 are queued; 1 is > cap (None).
+        assert_eq!(convert_ids(&effects), [5, 4]);
+        assert_eq!(
+            *preview_of(&conversation(&effects).unwrap(), 1, 0),
+            PreviewState::None
+        );
+
+        // Clicking 1 (14 MB) puts it ahead of queued auto-prefetches 3 and 2.
+        let effects = run.handle(load_preview(1, 0));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+        assert_eq!(
+            *preview_of(&conversation(&effects).unwrap(), 1, 0),
+            PreviewState::Loading
+        );
+
+        // Clicking already-queued 2 moves it to the front ahead of 1 and 3.
+        let effects = run.handle(load_preview(2, 0));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+
+        let done = |id: i64| PathBuf::from(format!("/synthetic/cache/previews/M{id}-0.jpg"));
+        assert_eq!(
+            convert_ids(&run.handle(preview_done(5, 0, Ok(done(5))))),
+            [2]
+        );
+        assert_eq!(
+            convert_ids(&run.handle(preview_done(4, 0, Ok(done(4))))),
+            [1]
+        );
+        assert_eq!(
+            convert_ids(&run.handle(preview_done(2, 0, Ok(done(2))))),
+            [3]
+        );
+
+        // Clicking Ready (5), in-flight (1), out-of-range, or closed chat is a no-op.
+        assert_eq!(run.handle(load_preview(5, 0)), []);
+        assert_eq!(run.handle(load_preview(1, 0)), []);
+        assert_eq!(run.handle(load_preview(5, 9)), []);
+        assert_eq!(run.handle(load_preview(999, 0)), []);
+
+        // File and missing attachments stay PreviewState::None on LoadPreview.
+        let non_photos = vec![
+            attachment_msg(
+                2,
+                10,
+                &[json!({
+                    "transfer_name": "doc.pdf",
+                    "mime_type": "application/pdf",
+                    "total_bytes": 500,
+                    "missing": false,
+                    "original_path": format!("{ATTACHMENTS_DIR}/ab/10.pdf"),
+                })],
+            ),
+            attachment_msg(
+                2,
+                11,
+                &[photo_att(
+                    "gone.heic",
+                    Some(500),
+                    true,
+                    Some(&format!("{ATTACHMENTS_DIR}/ab/11.heic")),
+                )],
+            ),
+        ];
+        run.handle(open(2));
+        run.answer(run.tag(2, false), json!({ "messages": non_photos }));
+        assert_eq!(run.handle(load_preview(10, 0)), []);
+        assert_eq!(run.handle(load_preview(11, 0)), []);
+        run.handle(Input::Action(Action::CloseChat));
+        assert_eq!(run.handle(load_preview(10, 0)), []);
+    }
+
+    #[test]
+    fn preview_failure_and_validation_errors_report_reason() {
+        let mut run = ready_with_previews(false, 10_000);
+        let messages = vec![
+            attachment_msg(1, 1, &[photo_att("no_path.heic", Some(500), false, None)]),
+            attachment_msg(
+                1,
+                2,
+                &[photo_att(
+                    "escape.heic",
+                    Some(500),
+                    false,
+                    Some("/etc/passwd"),
+                )],
+            ),
+            attachment_msg(1, 3, &[valid_photo_att(3, Some(500))]),
+            attachment_msg(
+                1,
+                4,
+                &[photo_att("big_no_path.heic", Some(50_000), false, None)],
+            ),
+        ];
+        run.handle(open(1));
+        let effects = run.answer(run.tag(1, false), json!({ "messages": messages }));
+        assert_eq!(convert_ids(&effects), [3]);
+        let view = conversation(&effects).unwrap();
+        assert_eq!(
+            *preview_of(&view, 1, 0),
+            PreviewState::Failed(AttachError::Missing.to_string())
+        );
+        assert_eq!(
+            *preview_of(&view, 2, 0),
+            PreviewState::Failed(AttachError::OutsideMessages.to_string())
+        );
+
+        let effects = run.handle(preview_done(3, 0, Err("sips: bad file".to_owned())));
+        let view = conversation(&effects).unwrap();
+        assert_eq!(
+            *preview_of(&view, 3, 0),
+            PreviewState::Failed("sips: bad file".to_owned())
+        );
+
+        // Clicking an over-cap photo with missing original_path also sets Failed.
+        let effects = run.handle(load_preview(4, 0));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+        let view = conversation(&effects).unwrap();
+        assert_eq!(
+            *preview_of(&view, 4, 0),
+            PreviewState::Failed(AttachError::Missing.to_string())
+        );
+        // Clicking a transiently failed photo retries; permanently invalid ones remain Failed with
+        // no effects; spurious Input::Preview is a no-op.
+        let effects = run.handle(load_preview(3, 0));
+        assert_eq!(convert_ids(&effects), [3]);
+        assert_eq!(
+            *preview_of(&conversation(&effects).unwrap(), 3, 0),
+            PreviewState::Loading
+        );
+        assert_eq!(run.handle(load_preview(1, 0)), []);
+        assert_eq!(
+            run.handle(preview_done(999, 0, Ok(PathBuf::from("/x.jpg")))),
+            []
+        );
+
+        // Without database.path, no path is trusted.
+        let mut status = ready();
+        status["database"].as_object_mut().unwrap().remove("path");
+        let mut no_db = Run {
+            state: State::new(StateConfig {
+                timing: Timing::default(),
+                read_only: false,
+                remote: true,
+                cache_dir: PathBuf::from("/synthetic/cache"),
+                seen: SeenMap::default(),
+                previews: Some(PreviewSettings {
+                    prefetch_max_bytes: 10_000,
+                }),
+            }),
+            t0: Instant::now(),
+            at: Duration::ZERO,
+        };
+        no_db.connect(status);
+        no_db.answer(Tag::ChatsList, chats());
+        no_db.handle(open(1));
+        let effects = no_db.answer(
+            no_db.tag(1, false),
+            json!({ "messages": [attachment_msg(1, 1, &[valid_photo_att(1, Some(500))])] }),
+        );
+        assert_eq!(convert_ids(&effects), NO_IDS);
+        assert_eq!(
+            *preview_of(&conversation(&effects).unwrap(), 1, 0),
+            PreviewState::Failed(AttachError::OutsideMessages.to_string())
+        );
+    }
+
+    #[test]
+    fn previews_disabled_fetches_nothing() {
+        let mut run = ready_run();
+        let msg1 = attachment_msg(1, 1, &[valid_photo_att(1, Some(500))]);
+        run.handle(open(1));
+        let effects = run.answer(run.tag(1, false), json!({ "messages": [msg1] }));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+        assert_eq!(
+            *preview_of(&conversation(&effects).unwrap(), 1, 0),
+            PreviewState::None
+        );
+
+        let live_msg = attachment_msg(2, 2, &[valid_photo_att(2, Some(500))]);
+        let effects = run.handle(live(live_msg));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+
+        assert_eq!(run.handle(load_preview(1, 0)), []);
+    }
+
+    #[test]
+    fn previews_run_in_read_only_mode() {
+        let mut run = ready_with_previews(true, 10_000);
+        let messages = vec![
+            attachment_msg(1, 1, &[valid_photo_att(1, Some(500))]),
+            attachment_msg(1, 2, &[valid_photo_att(2, Some(50_000))]),
+        ];
+        run.handle(open(1));
+        let effects = run.answer(run.tag(1, false), json!({ "messages": messages }));
+        assert_eq!(convert_ids(&effects), [1]);
+        let effects = run.handle(load_preview(2, 0));
+        assert_eq!(convert_ids(&effects), [2]);
+    }
+
+    #[test]
+    fn switching_chats_drops_unstarted_open_chat_queue() {
+        let mut run = ready_with_previews(false, 10_000);
+        let messages: Vec<Value> = (11..=14)
+            .map(|id| attachment_msg(1, id, &[valid_photo_att(id, Some(500))]))
+            .collect();
+        run.handle(open(1));
+        let effects = run.answer(run.tag(1, false), json!({ "messages": messages }));
+        assert_eq!(convert_ids(&effects), [14, 13]);
+
+        // Live arrival in chat 3 is queued (with older timestamp so it stays behind 12/11 if not dropped).
+        let live_msg = attachment_msg(3, 5, &[valid_photo_att(5, Some(500))]);
+        let effects = run.handle(live(live_msg));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+
+        // Switching to chat 2 drops unstarted open-chat items (12, 11), keeping in-flight (14, 13)
+        // and live arrival (5).
+        run.handle(open(2));
+        run.answer(run.tag(2, false), json!({ "messages": [] }));
+
+        let p14 = PathBuf::from("/synthetic/cache/previews/M14-0.jpg");
+        let effects = run.handle(preview_done(14, 0, Ok(p14.clone())));
+        assert_eq!(convert_ids(&effects), [5]);
+        let p13 = PathBuf::from("/synthetic/cache/previews/M13-0.jpg");
+        let effects = run.handle(preview_done(13, 0, Ok(p13.clone())));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+        let effects = run.handle(preview_done(
+            5,
+            0,
+            Ok(PathBuf::from("/synthetic/cache/previews/M5-0.jpg")),
+        ));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+
+        // Reopening chat 1 shows 14 and 13 Ready immediately and re-queues 12 and 11.
+        run.handle(open(1));
+        let effects = run.answer(run.tag(1, false), json!({ "messages": messages }));
+        assert_eq!(convert_ids(&effects), [12, 11]);
+        let view = conversation(&effects).unwrap();
+        assert_eq!(*preview_of(&view, 14, 0), PreviewState::Ready(p14));
+        assert_eq!(*preview_of(&view, 13, 0), PreviewState::Ready(p13));
+        assert_eq!(*preview_of(&view, 12, 0), PreviewState::Loading);
+        assert_eq!(*preview_of(&view, 11, 0), PreviewState::Loading);
+
+        // CloseChat drops unstarted open-chat items (11) while leaving in-flight (12) alone;
+        // 13 and 14 are already Ready so only 12 finishes.
+        let mut extra = attachment_msg(1, 15, &[valid_photo_att(15, Some(500))]);
+        extra["created_at"] = json!(at(10));
+        let effects = run.handle(live(extra));
+        assert_eq!(convert_ids(&effects), NO_IDS);
+        run.handle(Input::Action(Action::CloseChat));
+        let p12 = PathBuf::from("/synthetic/cache/previews/M12-0.jpg");
+        let effects = run.handle(preview_done(12, 0, Ok(p12)));
+        assert_eq!(convert_ids(&effects), [15]);
     }
 }

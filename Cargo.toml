@@ -15,11 +15,14 @@ repository = "https://github.com/Davey-Hughes/tapback"
 authors = ["Davey Hughes"]
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
 jiff = { version = "1", features = ["serde"] }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+# tapback sets `core::Word::width`, public since 0.16.3, to the cells a word takes on screen.
+textwrap = "0.16.3"
 thiserror = "2"
 toml = "0.9"
 

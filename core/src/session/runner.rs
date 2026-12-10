@@ -18,20 +18,30 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use super::state::{Effect, Input, Now, State, StateConfig, Tag};
-use super::views::{FetchJob, FetchOutcome};
-use super::{Action, Event, SeenMap, Timing};
+use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome};
+use super::{Action, Event, PreviewSettings, SeenMap, Timing};
 use crate::attach::{AttachError, CommandOpener, Fetcher, Opener, SshFetcher, fetch_into};
-use crate::config::{Mode, Platform, UiConfig, default_open_command};
+use crate::cache;
+use crate::config::{CacheConfig, Config, Mode, Platform, UiConfig, default_open_command};
 use crate::dirs;
 use crate::imsg::child::{CommandSpawner, Spawner, imsg_rpc_remote, local_command, ssh_command};
 use crate::imsg::link::{Link, LinkError, LinkEvent, LinkExit};
 use crate::log::ProtocolLog;
+use crate::preview::{LocalPreviewConverter, PreviewConverter, SshPreviewConverter, preview_into};
 
 /// The file in the state directory that keeps which chats were seen.
 const SEEN_FILE: &str = "seen.toml";
 /// How often a copy reports its progress at most. A window redraws for each report, so a copy
 /// reporting every chunk would flood it.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// Inline photo preview conversion settings for a session.
+pub struct PreviewOptions {
+    /// Converts a photo into a cached JPEG preview.
+    pub converter: Arc<dyn PreviewConverter>,
+    /// Largest original photo size, in bytes, that auto-prefetches without a click.
+    pub prefetch_max_bytes: u64,
+}
 
 /// What a session runs with.
 pub struct SessionOptions {
@@ -44,12 +54,16 @@ pub struct SessionOptions {
     pub opener: Arc<dyn Opener>,
     /// Holds `seen.toml`.
     pub state_dir: PathBuf,
-    /// Holds attachments copied from the Mac.
+    /// Holds attachments and previews copied from the Mac.
     pub cache_dir: PathBuf,
     /// Never send, for dev runs against a real Mac.
     pub read_only: bool,
     pub log: Option<ProtocolLog>,
     pub timing: Timing,
+    /// Inline photo preview conversion options, or `None` when inline previews are disabled.
+    pub previews: Option<PreviewOptions>,
+    /// Age and size limits enforced when pruning the cache.
+    pub cache: CacheConfig,
 }
 
 impl SessionOptions {
@@ -60,21 +74,49 @@ impl SessionOptions {
     /// Fails when the state or cache directory cannot be found, as when `HOME` is unset.
     pub fn for_mode(
         mode: &Mode,
-        ui: &UiConfig,
+        config: &Config,
         platform: Platform,
         read_only: bool,
         log: Option<ProtocolLog>,
+        inline_photos: bool,
     ) -> io::Result<Self> {
         Ok(Self {
             spawner: Arc::new(spawner_for(mode)),
             fetcher: fetcher_for(mode).map(|fetcher| Arc::new(fetcher) as Arc<dyn Fetcher>),
-            opener: Arc::new(opener_for(ui, platform)),
+            opener: Arc::new(opener_for(&config.ui, platform)),
             state_dir: dirs::state_dir()?,
             cache_dir: dirs::cache_dir()?,
             read_only,
             log,
             timing: Timing::default(),
+            previews: inline_photos.then(|| PreviewOptions {
+                converter: converter_kind_for(mode).into_arc(),
+                prefetch_max_bytes: config.photos.prefetch_max_mb.saturating_mul(1024 * 1024),
+            }),
+            cache: config.cache.clone(),
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConverterKind {
+    Local(LocalPreviewConverter),
+    Ssh(SshPreviewConverter),
+}
+
+impl ConverterKind {
+    fn into_arc(self) -> Arc<dyn PreviewConverter> {
+        match self {
+            Self::Local(converter) => Arc::new(converter),
+            Self::Ssh(converter) => Arc::new(converter),
+        }
+    }
+}
+
+fn converter_kind_for(mode: &Mode) -> ConverterKind {
+    match mode {
+        Mode::Local { .. } => ConverterKind::Local(LocalPreviewConverter),
+        Mode::Ssh { host, .. } => ConverterKind::Ssh(SshPreviewConverter::new(host)),
     }
 }
 
@@ -192,6 +234,8 @@ enum Msg {
     },
     /// How a copy ended, from the copy's thread.
     Fetched(FetchOutcome),
+    /// How converting a photo preview ended, from the converter's thread.
+    Previewed(PreviewOutcome),
     Close,
 }
 
@@ -205,11 +249,27 @@ fn run(
 ) {
     let log = options.log.clone();
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-        // The ticker stops when this sender drops, on the way out or in an unwind.
-        let (_stop_ticker, stop) = mpsc::channel::<()>();
+        // The ticker and pruner stop when these senders drop, on the way out or in an unwind.
+        let (_stop_ticker, stop_ticker) = mpsc::channel::<()>();
         let tick = options.timing.tick;
         let ticks = inbox.clone();
-        thread::spawn(move || tick_every(tick, &ticks, &stop));
+        thread::spawn(move || tick_every(tick, &ticks, &stop_ticker));
+
+        let (_stop_pruner, stop_pruner) = mpsc::channel::<()>();
+        let prune_interval = options.timing.prune_interval;
+        let cache_dir = options.cache_dir.clone();
+        let cache_config = options.cache.clone();
+        let prune_log = log.clone();
+        thread::spawn(move || {
+            prune_every(
+                &cache_dir,
+                &cache_config,
+                prune_interval,
+                prune_log.as_ref(),
+                &stop_pruner,
+            );
+        });
+
         let mut core = Core::new(options, inbox, events.clone());
         core.start();
         while let Ok(msg) = inbox_rx.recv() {
@@ -254,6 +314,33 @@ fn tick_every(period: Duration, inbox: &Sender<Msg>, stop: &Receiver<()>) {
     }
 }
 
+/// Prunes the cache immediately at startup and then every `period` until the sender of `stop`
+/// drops.
+fn prune_every(
+    cache_dir: &Path,
+    config: &CacheConfig,
+    period: Duration,
+    log: Option<&ProtocolLog>,
+    stop: &Receiver<()>,
+) {
+    loop {
+        let report = cache::prune(cache_dir, config, SystemTime::now());
+        note(
+            log,
+            format_args!(
+                "cache pruned part={} expired={} evicted={} dirs={}",
+                report.part_removed,
+                report.expired_removed,
+                report.evicted_removed,
+                report.dirs_removed,
+            ),
+        );
+        if stop.recv_timeout(period) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+    }
+}
+
 fn now() -> Now {
     Now {
         mono: Instant::now(),
@@ -266,6 +353,7 @@ struct Core {
     state: State,
     spawner: Arc<dyn Spawner>,
     fetcher: Option<Arc<dyn Fetcher>>,
+    converter: Option<Arc<dyn PreviewConverter>>,
     opener: Arc<dyn Opener>,
     log: Option<ProtocolLog>,
     events: Sender<Event>,
@@ -295,7 +383,18 @@ impl Core {
             read_only,
             log,
             timing,
+            previews,
+            cache: _,
         } = options;
+        let (converter, preview_settings) = match previews {
+            Some(previews) => (
+                Some(previews.converter),
+                Some(PreviewSettings {
+                    prefetch_max_bytes: previews.prefetch_max_bytes,
+                }),
+            ),
+            None => (None, None),
+        };
         let seen_path = state_dir.join(SEEN_FILE);
         // Stamped before the read: a save in between then shows as a change and is read again.
         let seen_stamp = stamp(&seen_path);
@@ -306,11 +405,13 @@ impl Core {
             remote: fetcher.is_some(),
             cache_dir,
             seen,
+            previews: preview_settings,
         });
         Self {
             state,
             spawner,
             fetcher,
+            converter,
             opener,
             log,
             events,
@@ -362,6 +463,7 @@ impl Core {
                 done,
             }),
             Msg::Fetched(outcome) => self.feed(Input::Fetch(outcome)),
+            Msg::Previewed(outcome) => self.feed(Input::Preview(outcome)),
         }
         true
     }
@@ -400,6 +502,7 @@ impl Core {
                     index,
                     path,
                 } => self.open(message_id, index, &path),
+                Effect::ConvertPreview(job) => self.convert_preview(job),
             }
         }
     }
@@ -518,6 +621,7 @@ impl Core {
         // A copy is renamed into place only once whole, so a file there is one an earlier open
         // or another window finished.
         if dest.is_file() {
+            cache::touch(&dest);
             self.follow_ups.push_back(outcome(Ok(dest)));
             return;
         }
@@ -555,6 +659,56 @@ impl Core {
                 AttachError::Fetch(e.to_string())
             });
             let _ = inbox.send(Msg::Fetched(FetchOutcome {
+                message_id,
+                index,
+                result,
+            }));
+        });
+    }
+
+    /// Converts a photo preview on a thread of its own so `sips` or ssh never blocks the session.
+    /// Existing previews skip conversion and refresh their cache mtime in place.
+    fn convert_preview(&mut self, job: PreviewJob) {
+        let PreviewJob {
+            message_id,
+            index,
+            remote,
+            dest,
+        } = job;
+        let outcome = |result| {
+            Input::Preview(PreviewOutcome {
+                message_id,
+                index,
+                result,
+            })
+        };
+        // Previews are renamed into place only once whole, so an existing file is already whole.
+        if dest.is_file() {
+            cache::touch(&dest);
+            self.follow_ups.push_back(outcome(Ok(dest)));
+            return;
+        }
+        let Some(converter) = self.converter.clone() else {
+            self.follow_ups.push_back(outcome(Err(
+                "preview converter is not configured".to_owned()
+            )));
+            return;
+        };
+        let inbox = self.inbox.clone();
+        let log = self.log.clone();
+        thread::spawn(move || {
+            // A panicking converter still owes the state an outcome: without one the concurrency
+            // slot stays occupied for the rest of the session.
+            let saved = panic::catch_unwind(AssertUnwindSafe(|| {
+                preview_into(&*converter, &remote, &dest)
+            }))
+            .unwrap_or_else(|_| Err(io::Error::other("preview conversion panicked")));
+            let result = saved.map(|()| dest).map_err(|e| {
+                // By kind alone: the error's text can name the file.
+                note(log.as_ref(), format_args!("preview failed {:?}", e.kind()));
+                e.to_string()
+            });
+            let _ = inbox.send(Msg::Previewed(PreviewOutcome {
                 message_id,
                 index,
                 result,
@@ -723,6 +877,8 @@ mod tests {
                 backoff_start: Duration::ZERO,
                 ..Timing::default()
             },
+            previews: None,
+            cache: CacheConfig::default(),
         };
         let (inbox_tx, inbox) = mpsc::channel();
         let (events_tx, events) = mpsc::channel();
@@ -814,5 +970,136 @@ mod tests {
             .map(|ms| progress_due(&mut last, start + Duration::from_millis(ms)))
             .collect();
         assert_eq!(due, [false, false, false, true, false, false, true, true]);
+    }
+
+    #[test]
+    fn timing_default_prunes_every_24_hours() {
+        assert_eq!(Timing::default().prune_interval, Duration::from_hours(24));
+    }
+
+    #[test]
+    fn for_mode_configures_previews_and_cache() {
+        let mut config = crate::config::Config::default();
+        config.photos.prefetch_max_mb = 25;
+        config.cache = crate::config::CacheConfig {
+            max_age_days: 14,
+            max_mb: 512,
+        };
+        let ssh = Mode::Ssh {
+            host: "mac.example.com".to_owned(),
+            imsg_path: "/opt/imsg".to_owned(),
+        };
+        let local = Mode::Local {
+            imsg: PathBuf::from("/usr/local/bin/imsg"),
+        };
+
+        assert_eq!(
+            converter_kind_for(&ssh),
+            ConverterKind::Ssh(SshPreviewConverter::new("mac.example.com"))
+        );
+        assert_eq!(
+            converter_kind_for(&local),
+            ConverterKind::Local(LocalPreviewConverter)
+        );
+
+        let ssh_on =
+            SessionOptions::for_mode(&ssh, &config, Platform::Other, false, None, true).unwrap();
+        let previews = ssh_on.previews.expect("inline photos enabled");
+        assert_eq!(previews.prefetch_max_bytes, 25 * 1024 * 1024);
+        assert_eq!(ssh_on.cache, config.cache);
+
+        let local_off =
+            SessionOptions::for_mode(&local, &config, Platform::MacOs, false, None, false).unwrap();
+        assert!(local_off.previews.is_none());
+        assert_eq!(local_off.cache, config.cache);
+    }
+
+    #[test]
+    fn convert_preview_hits_cache_and_logs_failures_by_kind_only() {
+        use std::fs::File;
+
+        use crate::test_support::FakeConverter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("protocol.log");
+        let cached = dir.path().join("cache/previews/MSG-1-0.jpg");
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, b"cached preview").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(120);
+        File::open(&cached).unwrap().set_modified(old).unwrap();
+
+        let converter = FakeConverter::new().fail("secret /Users/example/secret.heic failure");
+        let options = SessionOptions {
+            spawner: Arc::new(FakeImsg::new()),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: Some(ProtocolLog::open(&log_path).unwrap()),
+            timing: Timing::default(),
+            previews: Some(PreviewOptions {
+                converter: Arc::new(converter.clone()),
+                prefetch_max_bytes: 1024,
+            }),
+            cache: crate::config::CacheConfig::default(),
+        };
+        let (inbox_tx, inbox) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        let mut core = Core::new(options, inbox_tx, events_tx);
+
+        core.convert_preview(PreviewJob {
+            message_id: 1,
+            index: 0,
+            remote: "/Users/example/Library/Messages/Attachments/ab/1.heic".to_owned(),
+            dest: cached.clone(),
+        });
+        assert_eq!(converter.calls(), 0);
+        assert!(fs::metadata(&cached).unwrap().modified().unwrap() > old);
+        assert_eq!(
+            core.follow_ups.pop_front(),
+            Some(Input::Preview(PreviewOutcome {
+                message_id: 1,
+                index: 0,
+                result: Ok(cached),
+            }))
+        );
+
+        let missing_dest = dir.path().join("cache/previews/MSG-2-0.jpg");
+        core.convert_preview(PreviewJob {
+            message_id: 2,
+            index: 0,
+            remote: "/Users/example/Library/Messages/Attachments/ab/2.heic".to_owned(),
+            dest: missing_dest,
+        });
+        let msg = inbox.recv_timeout(WAIT).expect("preview outcome");
+        assert!(matches!(
+            msg,
+            Msg::Previewed(PreviewOutcome {
+                message_id: 2,
+                index: 0,
+                result: Err(_),
+            })
+        ));
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains(" preview failed Other\n"), "{log_text}");
+        assert!(!log_text.contains("/Users/example"), "{log_text}");
+        assert!(!log_text.contains("secret"), "{log_text}");
+
+        core.converter = None;
+        core.convert_preview(PreviewJob {
+            message_id: 3,
+            index: 0,
+            remote: "/Users/example/Library/Messages/Attachments/ab/3.heic".to_owned(),
+            dest: dir.path().join("cache/previews/MSG-3-0.jpg"),
+        });
+        assert!(matches!(
+            core.follow_ups.pop_front(),
+            Some(Input::Preview(PreviewOutcome {
+                message_id: 3,
+                index: 0,
+                result: Err(_),
+            }))
+        ));
     }
 }

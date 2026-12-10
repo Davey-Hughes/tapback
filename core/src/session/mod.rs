@@ -12,11 +12,11 @@ mod views;
 
 use std::time::Duration;
 
-pub use runner::{Session, SessionOptions};
+pub use runner::{PreviewOptions, Session, SessionOptions};
 pub use seen::SeenMap;
 pub use views::{
     AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView, MessageKey,
-    MessageView, ReactionCount, ReplyView, SendState,
+    MessageView, PreviewState, ReactionCount, ReplyView, SendState,
 };
 
 /// What a window asks the session to do.
@@ -33,7 +33,9 @@ pub enum Action {
     Seen {
         chat_id: i64,
     },
-    /// Send to the open chat.
+    /// Send to the open chat. When the session cannot send now (the link is not connected, or imsg
+    /// said its send lane is blocked), the message shows in the chat as not sent and is never sent
+    /// later; in read-only mode it is dropped.
     SendText {
         text: String,
     },
@@ -42,8 +44,20 @@ pub enum Action {
         message_id: i64,
         index: usize,
     },
+    /// Load an inline preview for the photo attachment at `index` on a message.
+    LoadPreview {
+        message_id: i64,
+        index: usize,
+    },
     /// Start the link now: instead of waiting out the backoff, or again after it failed.
     Reconnect,
+}
+
+/// Settings governing automatic inline photo preview prefetching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSettings {
+    /// Largest original photo size, in bytes, that auto-prefetches without a click.
+    pub prefetch_max_bytes: u64,
 }
 
 /// What the session tells a window: view-ready data, never terminal types, so any front end can
@@ -105,7 +119,8 @@ pub enum FailReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
     /// The Mac's message database cannot be read, which usually means imsg lacks Full Disk
-    /// Access. Sent once until a request gets through again; meanwhile the session keeps asking.
+    /// Access. Sent once per streak of refusals, which ends when a request gets through, the link
+    /// connects or the link goes; meanwhile the session keeps asking.
     DatabaseUnavailable,
     /// imsg's send lane was blocked; the link restarts to clear it.
     SendBlocked,
@@ -132,6 +147,8 @@ pub struct Timing {
     pub backoff_max: Duration,
     /// How long a link must stay connected before the wait goes back to `backoff_start`.
     pub backoff_reset_after: Duration,
+    /// How often cached attachments and previews are pruned in the background.
+    pub prune_interval: Duration,
 }
 
 impl Default for Timing {
@@ -146,6 +163,7 @@ impl Default for Timing {
             backoff_start: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
             backoff_reset_after: Duration::from_secs(60),
+            prune_interval: Duration::from_hours(24),
         }
     }
 }

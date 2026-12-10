@@ -1,0 +1,123 @@
+{
+  "messages": [
+    {
+      "id": 101,
+      "chat_id": 1,
+      "guid": "MSG-P001",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "is_read": true,
+      "text": "",
+      "created_at": "2026-12-09T12:00:00.000Z",
+      "attachments": [
+        {
+          "filename": "~/Library/Messages/Attachments/ab/11/IMG_0001.heic",
+          "transfer_name": "IMG_0001.heic",
+          "uti": "public.heic",
+          "mime_type": "image/heic",
+          "total_bytes": 2048000,
+          "is_sticker": false,
+          "missing": false,
+          "original_path": "/Users/example/Library/Messages/Attachments/ab/11/IMG_0001.heic"
+        }
+      ],
+      "reactions": []
+    },
+    {
+      "id": 102,
+      "chat_id": 1,
+      "guid": "MSG-P002",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "is_read": true,
+      "text": "",
+      "created_at": "2026-12-09T12:05:00.000Z",
+      "attachments": [
+        {
+          "filename": "~/Library/Messages/Attachments/ab/12/IMG_0002.heic",
+          "transfer_name": "IMG_0002.heic",
+          "uti": "public.heic",
+          "mime_type": "image/heic",
+          "total_bytes": 14680064,
+          "is_sticker": false,
+          "missing": false,
+          "original_path": "/Users/example/Library/Messages/Attachments/ab/12/IMG_0002.heic"
+        }
+      ],
+      "reactions": []
+    },
+    {
+      "id": 103,
+      "chat_id": 1,
+      "guid": "MSG-P003",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "is_read": true,
+      "text": "",
+      "created_at": "2026-12-09T12:10:00.000Z",
+      "attachments": [
+        {
+          "filename": "~/Library/Messages/Attachments/ab/13/IMG_0003.jpg",
+          "transfer_name": "IMG_0003.jpg",
+          "uti": "public.jpeg",
+          "mime_type": "image/jpeg",
+          "is_sticker": false,
+          "missing": false,
+          "original_path": "/Users/example/Library/Messages/Attachments/ab/13/IMG_0003.jpg"
+        }
+      ],
+      "reactions": []
+    },
+    {
+      "id": 104,
+      "chat_id": 1,
+      "guid": "MSG-P004",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "is_read": true,
+      "text": "",
+      "created_at": "2026-12-09T12:15:00.000Z",
+      "attachments": [
+        {
+          "filename": "~/Library/Messages/Attachments/ab/14/IMG_0004.heic",
+          "transfer_name": "IMG_0004.heic",
+          "uti": "public.heic",
+          "mime_type": "image/heic",
+          "total_bytes": 1024000,
+          "is_sticker": false,
+          "missing": true,
+          "original_path": "/Users/example/Library/Messages/Attachments/ab/14/IMG_0004.heic"
+        }
+      ],
+      "reactions": []
+    },
+    {
+      "id": 105,
+      "chat_id": 1,
+      "guid": "MSG-P005",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "is_read": true,
+      "text": "Here is the menu",
+      "created_at": "2026-12-09T12:20:00.000Z",
+      "attachments": [
+        {
+          "filename": "~/Library/Messages/Attachments/ab/15/menu.pdf",
+          "transfer_name": "menu.pdf",
+          "uti": "com.adobe.pdf",
+          "mime_type": "application/pdf",
+          "total_bytes": 512000,
+          "is_sticker": false,
+          "missing": false,
+          "original_path": "/Users/example/Library/Messages/Attachments/ab/15/menu.pdf"
+        }
+      ],
+      "reactions": []
+    }
+  ]
+}

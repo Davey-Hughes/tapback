@@ -1,23 +1,25 @@
 //! The session runner against the scripted imsg: real threads and pipes, clocks in milliseconds.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use jiff::Timestamp;
 use serde_json::json;
 use tapback_core::attach::Fetcher;
+use tapback_core::config::CacheConfig;
 use tapback_core::imsg::child::{ChildIo, ExitKind, Spawner};
 use tapback_core::log::ProtocolLog;
 use tapback_core::session::{
     Action, AttachmentState, Body, ChatView, ConversationView, Event, FailReason, LinkState,
-    MessageKey, Notice, SeenMap, SendState, Session, SessionOptions, Timing,
+    MessageKey, Notice, PreviewOptions, PreviewState, SeenMap, SendState, Session, SessionOptions,
+    Timing,
 };
-use tapback_core::test_support::{FakeImsg, NoOpener, RecordingOpener, fixture};
+use tapback_core::test_support::{FakeConverter, FakeImsg, NoOpener, RecordingOpener, fixture};
 
 /// How long a test waits for an event before it fails. Far past what any step takes, so only a
 /// session that is stuck reaches it.
@@ -39,6 +41,7 @@ fn timing() -> Timing {
         backoff_start: ms(20),
         backoff_max: ms(200),
         backoff_reset_after: ms(1_000),
+        prune_interval: ms(600_000),
     }
 }
 
@@ -56,6 +59,8 @@ fn options(spawner: Arc<dyn Spawner>, state_dir: &Path) -> SessionOptions {
         read_only: false,
         log: None,
         timing: timing(),
+        previews: None,
+        cache: CacheConfig::default(),
     }
 }
 
@@ -771,14 +776,30 @@ fn fetch_then_open() {
     assert_eq!(names, [cached.file_name().unwrap().to_owned()]);
 }
 
+const CACHED_PHOTO_BYTES: &[u8] = b"synthetic earlier copy";
+
+/// Opens `photo_chat` with a pre-existing cached copy of message 103's photo, optionally backdated
+/// to `modified`.
+fn cached_photo_chat(
+    fetcher: &ChunkFetcher,
+    opener: &RecordingOpener,
+    modified: Option<SystemTime>,
+) -> (Run, PathBuf) {
+    let run = photo_chat(fetcher, opener);
+    let cached = photo_cached(&run);
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    fs::write(&cached, CACHED_PHOTO_BYTES).unwrap();
+    if let Some(time) = modified {
+        File::open(&cached).unwrap().set_modified(time).unwrap();
+    }
+    (run, cached)
+}
+
 #[test]
 fn cached_file_skips_fetch() {
     let fetcher = ChunkFetcher::default();
     let opener = RecordingOpener::default();
-    let run = photo_chat(&fetcher, &opener);
-    let cached = photo_cached(&run);
-    fs::create_dir_all(cached.parent().unwrap()).unwrap();
-    fs::write(&cached, b"synthetic earlier copy").unwrap();
+    let (run, cached) = cached_photo_chat(&fetcher, &opener, None);
 
     run.session.send(Action::OpenAttachment {
         message_id: 103,
@@ -788,5 +809,345 @@ fn cached_file_skips_fetch() {
     assert_eq!(photo_state(&run), AttachmentState::Opened);
     assert_eq!(opener.opened(), [cached.as_path()]);
     assert_eq!(fetcher.asked(), Vec::<String>::new());
-    assert_eq!(fs::read(&cached).unwrap(), b"synthetic earlier copy");
+    assert_eq!(fs::read(&cached).unwrap(), CACHED_PHOTO_BYTES);
+}
+
+fn preview_options(
+    spawner: Arc<dyn Spawner>,
+    state_dir: &Path,
+    cache_dir: PathBuf,
+    converter: &FakeConverter,
+) -> SessionOptions {
+    let mut opts = options(spawner, state_dir);
+    opts.cache_dir = cache_dir;
+    opts.previews = Some(PreviewOptions {
+        converter: Arc::new(converter.clone()),
+        prefetch_max_bytes: 10 * 1024 * 1024,
+    });
+    opts
+}
+
+fn find_preview(view: &ConversationView, message_id: i64, index: usize) -> Option<&PreviewState> {
+    view.messages
+        .iter()
+        .find(|m| m.key == MessageKey::Row(message_id))
+        .and_then(|m| m.attachments.get(index))
+        .map(|a| &a.preview)
+}
+
+fn preview_of(view: &ConversationView, message_id: i64, index: usize) -> &PreviewState {
+    find_preview(view, message_id, index)
+        .unwrap_or_else(|| panic!("message {message_id} attachment {index} missing"))
+}
+
+fn wait_until_file(path: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while !path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "file not created: {}",
+            path.display()
+        );
+        thread::sleep(ms(5));
+    }
+}
+
+fn wait_until_removed(path: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "file still exists: {}",
+            path.display()
+        );
+        thread::sleep(ms(5));
+    }
+}
+
+#[test]
+fn prefetches_recent_photos_and_hits_cache_without_converting() {
+    let shared_cache = tempfile::tempdir().unwrap();
+    let cache_dir = shared_cache.path().join("cache");
+    let small_dest = cache_dir.join("previews/MSG-P001-0.jpg");
+    let large_dest = cache_dir.join("previews/MSG-P002-0.jpg");
+
+    let first_converter = FakeConverter::new().bytes(b"synthetic preview jpeg".to_vec());
+    let fake1 = ready_fake().reply("messages.history", fixture("history-photos.json"));
+    let dir1 = tempfile::tempdir().unwrap();
+    let opts1 = preview_options(
+        Arc::new(fake1),
+        dir1.path(),
+        cache_dir.clone(),
+        &first_converter,
+    );
+    let run1 = Run::open_with(dir1, opts1);
+    run1.chats();
+    run1.session.send(Action::OpenChat { chat_id: 1 });
+
+    let view = run1.conversation_where("small photo preview ready", |view| {
+        find_preview(view, 101, 0) == Some(&PreviewState::Ready(small_dest.clone()))
+    });
+    assert_eq!(fs::read(&small_dest).unwrap(), b"synthetic preview jpeg");
+    assert_eq!(first_converter.calls(), 1);
+    for id in [102, 103, 104, 105] {
+        assert_eq!(*preview_of(&view, id, 0), PreviewState::None, "msg {id}");
+    }
+
+    run1.session.send(Action::LoadPreview {
+        message_id: 102,
+        index: 0,
+    });
+    run1.conversation_where("large photo preview ready", |view| {
+        find_preview(view, 102, 0) == Some(&PreviewState::Ready(large_dest.clone()))
+    });
+    assert!(large_dest.is_file());
+    assert_eq!(first_converter.calls(), 2);
+    drop(run1);
+
+    let old = SystemTime::now() - Duration::from_secs(120);
+    File::open(&small_dest).unwrap().set_modified(old).unwrap();
+
+    let second_converter = FakeConverter::new();
+    let fake2 = ready_fake().reply("messages.history", fixture("history-photos.json"));
+    let dir2 = tempfile::tempdir().unwrap();
+    let opts2 = preview_options(Arc::new(fake2), dir2.path(), cache_dir, &second_converter);
+    let run2 = Run::open_with(dir2, opts2);
+    run2.chats();
+    run2.session.send(Action::OpenChat { chat_id: 1 });
+    run2.conversation_where("reopened small photo hits cache", |view| {
+        find_preview(view, 101, 0) == Some(&PreviewState::Ready(small_dest.clone()))
+    });
+    assert_eq!(second_converter.calls(), 0);
+    assert!(fs::metadata(&small_dest).unwrap().modified().unwrap() > old);
+
+    run2.session.send(Action::LoadPreview {
+        message_id: 102,
+        index: 0,
+    });
+    run2.conversation_where("clicked large photo hits cache", |view| {
+        find_preview(view, 102, 0) == Some(&PreviewState::Ready(large_dest.clone()))
+    });
+    assert_eq!(second_converter.calls(), 0);
+}
+
+#[test]
+fn live_photo_in_other_chat_is_ready_when_opened() {
+    let text_msg = fixture("history-direct.json")["messages"][0].clone();
+    let live_msg = fixture("notify-photo.json")["params"]["message"].clone();
+    let fake = ready_fake()
+        .reply_once("messages.history", json!({"messages": [text_msg]}))
+        .reply_once("messages.history", json!({"messages": [live_msg]}));
+    let converter = FakeConverter::new();
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let opts = preview_options(
+        Arc::new(fake.clone()),
+        dir.path(),
+        cache_dir.clone(),
+        &converter,
+    );
+    let run = Run::open_with(dir, opts);
+    run.chats();
+    run.session.send(Action::OpenChat { chat_id: 1 });
+    run.conversation_where("chat 1 loaded", |view| {
+        view.chat_id == 1 && view.messages.len() == 1
+    });
+
+    fake.push(&fixture("notify-photo.json"));
+    run.chats();
+    let dest = cache_dir.join("previews/MSG-P201-0.jpg");
+    wait_until_file(&dest);
+    assert_eq!(converter.calls(), 1);
+
+    run.session.send(Action::OpenChat { chat_id: 2 });
+    let chat2 = run.conversation_where("chat 2 photo ready", |view| {
+        view.chat_id == 2 && find_preview(view, 302, 0) == Some(&PreviewState::Ready(dest.clone()))
+    });
+    assert_eq!(*preview_of(&chat2, 302, 0), PreviewState::Ready(dest));
+    assert_eq!(converter.calls(), 1);
+    assert_eq!(
+        converter.asked(),
+        ["/Users/example/Library/Messages/Attachments/cd/21/IMG_0201.heic"]
+    );
+}
+
+fn small_photo_msg(guid_prefix: &str, id: i64) -> serde_json::Value {
+    json!({
+        "id": id,
+        "chat_id": 1,
+        "guid": format!("{guid_prefix}-{id}"),
+        "sender": "+15555550101",
+        "is_from_me": false,
+        "text": "",
+        "created_at": format!("2026-12-09T12:0{id}:00.000Z"),
+        "attachments": [{
+            "transfer_name": format!("IMG_{id}.heic"),
+            "mime_type": "image/heic",
+            "total_bytes": 1000,
+            "missing": false,
+            "original_path": format!("/Users/example/Library/Messages/Attachments/ab/{id}.heic"),
+        }],
+        "reactions": [],
+    })
+}
+
+#[test]
+fn panicking_converter_reports_preview_failure() {
+    let history = json!({
+        "messages": [
+            small_photo_msg("MSG-PANIC", 1),
+            small_photo_msg("MSG-PANIC", 2),
+            small_photo_msg("MSG-PANIC", 3),
+        ]
+    });
+    let fake = ready_fake().reply("messages.history", history);
+    let converter = FakeConverter::new()
+        .panic_once_for(
+            "/Users/example/Library/Messages/Attachments/ab/3.heic",
+            "synthetic panic slot 1",
+        )
+        .panic_once_for(
+            "/Users/example/Library/Messages/Attachments/ab/2.heic",
+            "synthetic panic slot 2",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("protocol.log");
+    let mut opts = preview_options(
+        Arc::new(fake),
+        dir.path(),
+        dir.path().join("cache"),
+        &converter,
+    );
+    opts.log = Some(ProtocolLog::open(&log_path).unwrap());
+    let run = Run::open_with(dir, opts);
+    run.chats();
+    run.session.send(Action::OpenChat { chat_id: 1 });
+
+    let dest1 = run.dir.path().join("cache/previews/MSG-PANIC-1-0.jpg");
+    let view = run.conversation_where("slots recover after panics", |view| {
+        matches!(find_preview(view, 3, 0), Some(PreviewState::Failed(_)))
+            && matches!(find_preview(view, 2, 0), Some(PreviewState::Failed(_)))
+            && find_preview(view, 1, 0) == Some(&PreviewState::Ready(dest1.clone()))
+    });
+    assert!(matches!(preview_of(&view, 3, 0), PreviewState::Failed(_)));
+    assert!(matches!(preview_of(&view, 2, 0), PreviewState::Failed(_)));
+
+    let text = wait_for_line(&log_path, " preview failed Other\n");
+    assert!(!text.contains("IMG_3.heic"), "{text}");
+    assert!(!text.contains("synthetic panic"), "{text}");
+
+    let dest3 = run.dir.path().join("cache/previews/MSG-PANIC-3-0.jpg");
+    run.session.send(Action::LoadPreview {
+        message_id: 3,
+        index: 0,
+    });
+    run.conversation_where("retried photo after panic succeeds", |view| {
+        find_preview(view, 3, 0) == Some(&PreviewState::Ready(dest3.clone()))
+    });
+}
+
+#[test]
+fn session_prunes_cache_on_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_preview = dir.path().join("cache/previews/MSG-OLD-0.jpg");
+    fs::create_dir_all(old_preview.parent().unwrap()).unwrap();
+    fs::write(&old_preview, b"stale preview").unwrap();
+    let expired = SystemTime::now() - Duration::from_hours(24 * 31);
+    File::open(&old_preview)
+        .unwrap()
+        .set_modified(expired)
+        .unwrap();
+
+    let log_path = dir.path().join("protocol.log");
+    let mut opts = options(Arc::new(ready_fake()), dir.path());
+    opts.log = Some(ProtocolLog::open(&log_path).unwrap());
+    let run = Run::open_with(dir, opts);
+    run.chats();
+
+    let text = wait_for_line(
+        &log_path,
+        " cache pruned part=0 expired=1 evicted=0 dirs=0\n",
+    );
+    wait_until_removed(&old_preview);
+    assert!(!text.contains("MSG-OLD-0.jpg"), "{text}");
+    assert!(!text.contains("previews"), "{text}");
+}
+
+#[test]
+fn session_prunes_cache_periodically() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("protocol.log");
+    let mut opts = options(Arc::new(ready_fake()), dir.path());
+    opts.timing.prune_interval = ms(20);
+    opts.log = Some(ProtocolLog::open(&log_path).unwrap());
+    let run = Run::open_with(dir, opts);
+    run.chats();
+    wait_for_line(
+        &log_path,
+        " cache pruned part=0 expired=0 evicted=0 dirs=0\n",
+    );
+
+    let late_preview = run.dir.path().join("cache/previews/MSG-LATE-0.jpg");
+    fs::create_dir_all(late_preview.parent().unwrap()).unwrap();
+    fs::write(&late_preview, b"expired later").unwrap();
+    let expired = SystemTime::now() - Duration::from_hours(24 * 31);
+    File::open(&late_preview)
+        .unwrap()
+        .set_modified(expired)
+        .unwrap();
+
+    wait_for_line(
+        &log_path,
+        " cache pruned part=0 expired=1 evicted=0 dirs=0\n",
+    );
+    wait_until_removed(&late_preview);
+}
+
+#[test]
+fn preview_runner_converts_two_in_parallel() {
+    let fake = ready_fake().reply(
+        "messages.history",
+        json!({
+            "messages": [
+                small_photo_msg("MSG-PAR", 1),
+                small_photo_msg("MSG-PAR", 2),
+            ]
+        }),
+    );
+    let converter = FakeConverter::new().barrier(Arc::new(Barrier::new(2)));
+    let dir = tempfile::tempdir().unwrap();
+    let opts = preview_options(
+        Arc::new(fake),
+        dir.path(),
+        dir.path().join("cache"),
+        &converter,
+    );
+    let run = Run::open_with(dir, opts);
+    run.chats();
+    run.session.send(Action::OpenChat { chat_id: 1 });
+    let dest1 = run.dir.path().join("cache/previews/MSG-PAR-1-0.jpg");
+    let dest2 = run.dir.path().join("cache/previews/MSG-PAR-2-0.jpg");
+    run.conversation_where("both previews finish concurrently", |view| {
+        find_preview(view, 1, 0) == Some(&PreviewState::Ready(dest1.clone()))
+            && find_preview(view, 2, 0) == Some(&PreviewState::Ready(dest2.clone()))
+    });
+    assert_eq!(converter.max_in_flight(), 2);
+}
+
+#[test]
+fn cached_original_open_refreshes_mtime() {
+    let fetcher = ChunkFetcher::default();
+    let opener = RecordingOpener::default();
+    let old = SystemTime::now() - Duration::from_secs(120);
+    let (run, cached) = cached_photo_chat(&fetcher, &opener, Some(old));
+
+    run.session.send(Action::OpenAttachment {
+        message_id: 103,
+        index: 0,
+    });
+    assert_eq!(photo_state(&run), COPYING);
+    assert_eq!(photo_state(&run), AttachmentState::Opened);
+    assert_eq!(opener.opened(), [cached.as_path()]);
+    assert_eq!(fetcher.asked(), Vec::<String>::new());
+    assert!(fs::metadata(&cached).unwrap().modified().unwrap() > old);
 }

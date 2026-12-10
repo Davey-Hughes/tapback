@@ -3,10 +3,12 @@
 //! `tapback` crate.
 
 pub mod attach;
+pub mod cache;
 pub mod config;
 pub mod dirs;
 pub mod imsg;
 pub mod log;
+pub mod preview;
 pub mod session;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

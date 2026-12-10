@@ -12,6 +12,8 @@ const DEFAULT_IMSG_PATH: &str = "/opt/homebrew/bin/imsg";
 pub struct Config {
     pub ssh: Option<SshConfig>,
     pub ui: UiConfig,
+    pub photos: PhotosConfig,
+    pub cache: CacheConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -45,6 +47,38 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PhotosConfig {
+    pub inline: bool,
+    pub prefetch_max_mb: u64,
+}
+
+impl Default for PhotosConfig {
+    fn default() -> Self {
+        Self {
+            inline: true,
+            prefetch_max_mb: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CacheConfig {
+    pub max_age_days: u64,
+    pub max_mb: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            max_age_days: 30,
+            max_mb: 1024,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read the config file {}: {source}", path.display())]
@@ -59,12 +93,21 @@ pub enum ConfigError {
         config_path.display()
     )]
     NoHost { config_path: PathBuf },
-    #[error("the ssh host is not usable: {0}")]
-    BadHost(String),
+    /// `origin` is where the host was set, `--host` or the config file's `[ssh].host`, so the
+    /// message names the one to fix.
+    #[error("the ssh host from {origin} is not usable: {why}")]
+    BadHost { origin: String, why: &'static str },
+    /// `local_flag`: `--local` asked for this machine, which sets any host aside, so the advice
+    /// is to leave the flag out rather than to set a host.
     #[error(
-        "imsg was not found on PATH or at {DEFAULT_IMSG_PATH}. Install it, or set [ssh].host to run it on another machine"
+        "imsg was not found on PATH or at {DEFAULT_IMSG_PATH}. Install it, or {}",
+        if *.local_flag {
+            "leave out --local to run it over ssh"
+        } else {
+            "set [ssh].host to run it on another machine"
+        }
     )]
-    ImsgNotFound,
+    ImsgNotFound { local_flag: bool },
 }
 
 /// A missing file is the default config; any other read failure is an error.
@@ -127,8 +170,8 @@ pub enum Mode {
     Ssh { host: String, imsg_path: String },
 }
 
-/// Decides where imsg runs. `find` looks a program up on `PATH`; `config_path` is only named in
-/// the error that tells the user where to set a host.
+/// Decides where imsg runs. `find` looks a program up as a shell would: a bare name on `PATH`,
+/// a path where it is. `config_path` is only named in errors, to say where a host is set.
 ///
 /// # Errors
 /// `NoHost` on a non-Mac with nothing to connect to; `BadHost` for a host ssh could take for an
@@ -142,12 +185,16 @@ pub fn resolve_mode(
 ) -> Result<Mode, ConfigError> {
     // `--local` wins over everything so one flag always gets the user back to this machine.
     if !overrides.local {
-        let host = overrides
-            .host
-            .as_deref()
-            .or(config.ssh.as_ref().map(|s| s.host.as_str()));
-        if let Some(host) = host {
-            check_host(host)?;
+        let host = match (&overrides.host, &config.ssh) {
+            (Some(host), _) => Some((host, "--host".to_owned())),
+            (None, Some(ssh)) => Some((
+                &ssh.host,
+                format!("[ssh].host in {}", config_path.display()),
+            )),
+            (None, None) => None,
+        };
+        if let Some((host, origin)) = host {
+            check_host(host).map_err(|why| ConfigError::BadHost { origin, why })?;
             let imsg_path = config
                 .ssh
                 .as_ref()
@@ -163,25 +210,26 @@ pub fn resolve_mode(
             });
         }
     }
-    let fallback = PathBuf::from(DEFAULT_IMSG_PATH);
     find("imsg")
-        .or_else(|| fallback.exists().then_some(fallback))
+        .or_else(|| find(DEFAULT_IMSG_PATH))
         .map(|imsg| Mode::Local { imsg })
-        .ok_or(ConfigError::ImsgNotFound)
+        .ok_or(ConfigError::ImsgNotFound {
+            local_flag: overrides.local,
+        })
 }
 
 /// The host becomes an ssh argument: a leading `-` would be read as an option (`-oProxyCommand=…`
-/// runs a command), and whitespace or control characters never belong in a host name.
-fn check_host(host: &str) -> Result<(), ConfigError> {
-    let bad = |why: &str| Err(ConfigError::BadHost(why.to_owned()));
+/// runs a command), and whitespace or control characters never belong in a host name. The error
+/// says why.
+fn check_host(host: &str) -> Result<(), &'static str> {
     if host.is_empty() {
-        return bad("it is empty");
+        return Err("it is empty");
     }
     if host.starts_with('-') {
-        return bad("it starts with `-`, which ssh would read as an option");
+        return Err("it starts with `-`, which ssh would read as an option");
     }
     if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return bad("it contains whitespace or a control character");
+        return Err("it contains whitespace or a control character");
     }
     Ok(())
 }
@@ -313,7 +361,12 @@ open_command = "xdg-open"
             };
             let err = resolve_mode(&Config::default(), path(), &o, Platform::Other, &no_imsg)
                 .unwrap_err();
-            assert!(matches!(err, ConfigError::BadHost(_)), "{bad:?}");
+            assert!(matches!(err, ConfigError::BadHost { .. }), "{bad:?}");
+            let text = err.to_string();
+            assert!(
+                text.contains("--host") && !text.contains("[ssh].host"),
+                "{text}"
+            );
         }
     }
 
@@ -329,8 +382,68 @@ open_command = "xdg-open"
                 &no_imsg,
             )
             .unwrap_err();
-            assert!(matches!(err, ConfigError::BadHost(_)), "{bad:?}");
+            assert!(matches!(err, ConfigError::BadHost { .. }), "{bad:?}");
+            let text = err.to_string();
+            assert!(
+                text.contains("[ssh].host in /c/tapback/config.toml"),
+                "{text}"
+            );
         }
+    }
+
+    #[test]
+    fn a_mac_without_imsg_suggests_a_host() {
+        let err = resolve_mode(
+            &Config::default(),
+            path(),
+            &Overrides::default(),
+            Platform::MacOs,
+            &no_imsg,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::ImsgNotFound { .. }));
+        let text = err.to_string();
+        assert!(
+            text.contains("/opt/homebrew/bin/imsg") && text.contains("[ssh].host"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn local_without_imsg_does_not_suggest_a_host() {
+        // --local set the file's host aside, so pointing back at it would not help.
+        let config = parse(FULL).unwrap();
+        let local = Overrides {
+            host: None,
+            local: true,
+        };
+        let err = resolve_mode(&config, path(), &local, Platform::Other, &no_imsg).unwrap_err();
+        assert!(matches!(err, ConfigError::ImsgNotFound { .. }));
+        let text = err.to_string();
+        assert!(
+            text.contains("--local") && !text.contains("[ssh]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn local_mode_falls_back_to_the_homebrew_path() {
+        let find =
+            |program: &str| (program == "/opt/homebrew/bin/imsg").then(|| PathBuf::from(program));
+        let mode = resolve_mode(
+            &Config::default(),
+            path(),
+            &Overrides::default(),
+            Platform::MacOs,
+            &find,
+        )
+        .unwrap();
+        assert_eq!(
+            mode,
+            Mode::Local {
+                imsg: "/opt/homebrew/bin/imsg".into()
+            }
+        );
     }
 
     #[test]
@@ -354,5 +467,67 @@ open_command = "xdg-open"
     fn defaults() {
         assert_eq!(default_open_command(Platform::MacOs), "open");
         assert_eq!(default_open_command(Platform::Other), "xdg-open");
+    }
+
+    #[test]
+    fn photo_and_cache_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = load(&dir.path().join("none.toml")).unwrap();
+        let v1_only = parse(FULL).unwrap();
+
+        for config in [missing, v1_only] {
+            assert_eq!(
+                config.photos,
+                PhotosConfig {
+                    inline: true,
+                    prefetch_max_mb: 10,
+                }
+            );
+            assert_eq!(
+                config.cache,
+                CacheConfig {
+                    max_age_days: 30,
+                    max_mb: 1024,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn parses_photos_and_cache_sections() {
+        let config = parse(
+            r"
+[photos]
+inline = false
+prefetch_max_mb = 25
+
+[cache]
+max_age_days = 14
+max_mb = 512
+",
+        )
+        .unwrap();
+        assert_eq!(
+            config.photos,
+            PhotosConfig {
+                inline: false,
+                prefetch_max_mb: 25,
+            }
+        );
+        assert_eq!(
+            config.cache,
+            CacheConfig {
+                max_age_days: 14,
+                max_mb: 512,
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_key_in_photos_or_cache_is_an_error() {
+        for bad in ["[photos]\nqual = 80\n", "[cache]\nmax_gb = 2\n"] {
+            let err = parse(bad).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse { .. }), "{bad:?}");
+        }
     }
 }

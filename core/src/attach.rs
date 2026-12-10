@@ -17,10 +17,10 @@ const STDERR_TAIL: usize = 4096;
 static COPIES: AtomicU64 = AtomicU64::new(0);
 
 /// The longest file name, in bytes, that the file systems a cache sits on take.
-const NAME_MAX: usize = 255;
+pub(crate) const NAME_MAX: usize = 255;
 /// The longest `.<pid>.<n>.part` a copy adds to the name it is kept under: both numbers at their
 /// widest.
-const PART_SUFFIX_MAX: usize = ".4294967295.18446744073709551615.part".len();
+pub(crate) const PART_SUFFIX_MAX: usize = ".4294967295.18446744073709551615.part".len();
 
 /// Why an attachment did not open.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,7 +137,7 @@ fn fetch_command(host: &str, remote: &str) -> CommandSpawner {
 
 /// Runs `command` and copies its stdout into `dest`. A failed exit is reported with the last line
 /// of its stderr, which says why.
-fn copy_from(
+pub(crate) fn copy_from(
     command: &mut Command,
     dest: &mut dyn Write,
     progress: &mut dyn FnMut(u64),
@@ -163,6 +163,11 @@ fn copy_from(
     // A reader that panicked leaves only the exit to go on.
     let detail = errors.join().ok().flatten();
     copied?;
+    check_exit(status, detail)
+}
+
+/// Turns a child's non-zero exit into an error carrying the last stderr line when present.
+pub(crate) fn check_exit(status: process::ExitStatus, detail: Option<String>) -> io::Result<()> {
     if status.success() {
         return Ok(());
     }
@@ -198,7 +203,7 @@ fn copy_counting(
 }
 
 /// The last line of `stderr` with anything on it, read to the end.
-fn last_line(mut stderr: impl Read) -> Option<String> {
+pub(crate) fn last_line(mut stderr: impl Read) -> Option<String> {
     let mut tail = Vec::new();
     let mut chunk = [0; 1024];
     loop {
@@ -273,7 +278,7 @@ pub fn cache_path(
 /// `name` cut, at a char, so that `<name>.<pid>.<n>.part` fits in a file name: a copy is written
 /// under that name first, and one the file system refuses fails every copy of the attachment. The
 /// extension stays, since a viewer goes by it.
-fn fitted(name: &str) -> String {
+pub(crate) fn fitted(name: &str) -> String {
     let room = NAME_MAX - PART_SUFFIX_MAX;
     if name.len() <= room {
         return name.to_owned();
@@ -288,12 +293,20 @@ fn fitted(name: &str) -> String {
 }
 
 /// `name` as one plain file name, or `fallback` when nothing of it is left.
-fn plain_name(name: &str, fallback: &str) -> String {
+pub(crate) fn plain_name(name: &str, fallback: &str) -> String {
     let joined: String = name.chars().filter(|c| !matches!(c, '/' | '\\')).collect();
     match joined.trim_start_matches('.') {
         "" => fallback.to_owned(),
         plain => plain.to_owned(),
     }
+}
+
+/// Allocates a unique part-file path beside `dest`: `<dest>.<pid>.<n>.part`.
+pub(crate) fn unique_part_path(dest: &Path) -> PathBuf {
+    let mut part = dest.as_os_str().to_owned();
+    let n = COPIES.fetch_add(1, Ordering::Relaxed);
+    part.push(format!(".{}.{n}.part", process::id()));
+    PathBuf::from(part)
 }
 
 /// Copies `remote` to `dest` with `fetcher`: into `<dest>.<pid>.<n>.part`, renamed to `dest` once
@@ -313,10 +326,7 @@ pub(crate) fn fetch_into(
     if let Some(folder) = dest.parent() {
         create_private(folder)?;
     }
-    let mut part = dest.as_os_str().to_owned();
-    let n = COPIES.fetch_add(1, Ordering::Relaxed);
-    part.push(format!(".{}.{n}.part", process::id()));
-    let part = PathBuf::from(part);
+    let part = unique_part_path(dest);
     let copied = File::create(&part)
         .and_then(|mut file| {
             fetcher.fetch(remote, &mut file, progress)?;
@@ -333,7 +343,7 @@ pub(crate) fn fetch_into(
 
 /// Creates `folder` and every missing folder above it, on unix for the user alone: a copy can be
 /// any photo or file sent to the user, and other local users can reach the cache.
-fn create_private(folder: &Path) -> io::Result<()> {
+pub(crate) fn create_private(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -347,7 +357,7 @@ fn create_private(folder: &Path) -> io::Result<()> {
 /// Renames the whole copy at `part` to `dest`. A file already at `dest` is another copy of the
 /// same attachment that finished first, as whole as this one, so it stands and counts as this
 /// copy's success.
-fn put_in_place(part: &Path, dest: &Path) -> io::Result<()> {
+pub(crate) fn put_in_place(part: &Path, dest: &Path) -> io::Result<()> {
     if dest.is_file() {
         return Ok(());
     }

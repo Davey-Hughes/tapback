@@ -12,7 +12,16 @@ keywords = ["imessage", "tui", "ratatui", "ssh", "terminal"]
 categories = ["command-line-utilities"]
 
 [dependencies]
+clap.workspace = true
+jiff.workspace = true
 ratatui.workspace = true
+tapback-core = { path = "../core" }
+textwrap.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tapback-core = { path = "../core", features = ["test-support"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true
