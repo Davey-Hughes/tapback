@@ -54,6 +54,14 @@ imsg_path = "/opt/homebrew/bin/imsg"  # the default
 [ui]
 mouse = true                          # the default
 open_command = "feh --scale-down"     # default: open on macOS, xdg-open elsewhere
+
+[photos]
+inline = true                         # the default
+prefetch_max_mb = 10                  # the default
+
+[cache]
+max_age_days = 30                     # the default
+max_mb = 1024                         # the default
 ```
 
 | Key | Default | Meaning |
@@ -62,6 +70,10 @@ open_command = "feh --scale-down"     # default: open on macOS, xdg-open elsewhe
 | `ssh.imsg_path` | `/opt/homebrew/bin/imsg` | Where imsg is on that Mac. |
 | `ui.mouse` | `true` | Capture the mouse. `false` leaves it to the terminal. |
 | `ui.open_command` | `open` on macOS, `xdg-open` elsewhere | Program that opens an attachment. |
+| `photos.inline` | `true` | Probe the terminal and show photos inline when supported. `false` skips probing and leaves placeholders only. |
+| `photos.prefetch_max_mb` | `10` | Largest photo (in MB) that auto-loads in new or opened chats. |
+| `cache.max_age_days` | `30` | Remove cached attachments and previews unused for longer than this many days. |
+| `cache.max_mb` | `1024` | Maximum total size (in MB) across cached attachments and previews before oldest files are evicted. |
 
 `ui.open_command` is split on whitespace and run without a shell, with the file's path added last,
 for example `open -a Preview` or `feh --scale-down`. A viewer whose own path contains a space needs
@@ -89,14 +101,15 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | Up, Down, k, j | list | Move the chat selection. |
 | Enter | list | Open the chat. Focus goes to compose if you can send, otherwise to the messages. |
 | Up, Down, k, j | messages | Move the message selection. |
-| Enter | messages | Open the selected message's first attachment. |
-| 1 to 9 | messages | Open that attachment of the selected message. |
+| Enter | messages | Load the selected message's first photo preview if unloaded, or open its first attachment in your viewer. |
+| 1 to 9 | messages | Load that photo preview if unloaded, or open that attachment of the selected message in your viewer. |
 | e | messages | On a message that was not sent, copy its text into the compose line, on a new line after anything typed there. |
 | Enter | compose | Send. A blank line sends nothing. Shift-Enter sends too. |
 | Alt-Enter, Ctrl-J | compose | Start a new line. |
 | Left, Right, Home, End, Backspace, Delete | compose | Edit the draft. |
 | Esc | compose | Move focus to the messages. |
 | PageUp, PageDown | anywhere | Scroll the conversation by a page, even while typing. |
+| Ctrl-L | anywhere | Clear and redraw the screen, reloading inline photos. |
 | r | outside compose | Reconnect now. |
 | q | outside compose | Quit. |
 | Ctrl-C | anywhere | Quit. |
@@ -113,12 +126,40 @@ every terminal.
 | Click a chat | Open it. |
 | Click the compose box | Focus it. |
 | Click a message | Select it. |
-| Click an attachment placeholder | Open the attachment. |
+| Click a `click to load` photo caption | Load and display its inline photo preview. |
+| Click an inline photo, loaded/failed caption, or file placeholder | Open the original attachment in your viewer. |
 | Wheel over the messages | Scroll the conversation. |
 | Wheel over the chat list | Scroll the list and move the selection with it. |
 
 While mouse capture is on, most terminals still select text with Shift-drag. Set `ui.mouse = false`
 to turn capture off.
+
+## Inline photos
+
+Supported terminals draw photo attachments inline under their caption line (`[photo name · 2.1 MB]`),
+keeping scrolled-up views anchored while photos above or below load.
+
+- **Auto-loading and on-demand loading.** Opening a chat automatically loads photos in its newest
+  20 messages up to `photos.prefetch_max_mb` (10 MB by default), newest first; live incoming photos
+  within that limit also auto-load. Older pages, larger photos, and photos without a reported size
+  stay as `click to load` placeholders (showing `loading…` while converting). Click the caption, or
+  select the message and press `Enter` or `1`–`9`, to load an inline preview. Clicking a drawn
+  photo, clicking a loaded or failed (`couldn't load`) caption, or pressing `Enter` or `1`–`9` once
+  loaded or failed opens the original attachment in `ui.open_command`.
+- **Mac preview conversion.** tapback uses macOS's built-in `sips` tool on the Mac (nothing extra
+  to install) to convert photos such as HEIC into resized JPEG previews (up to 1024 px on the
+  longest side) before transferring or displaying them.
+- **Terminals and fallbacks.** Terminals that support the Kitty graphics protocol (directly or
+  through tmux), or Sixel or iTerm2 graphics outside tmux, draw photos inline. Terminals without
+  graphics support — such as `mosh`, `screen`, or plain text terminals — as well as Sixel and
+  iTerm2 terminals inside tmux fall back to placeholder lines and open attachments in your external
+  viewer.
+- **tmux.** At startup inside tmux, tapback temporarily sets `allow-passthrough` on its own pane
+  only, probes the outer terminal, and restores that pane's previous setting on exit (including on
+  panic). Set `photos.inline = false` in `config.toml` to avoid touching tmux at all. Because
+  switching tmux panes or windows can clear drawn graphics without resizing the pane, add
+  `set -s focus-events on` to `~/.tmux.conf` so returning to tapback's pane redraws inline photos;
+  press `Ctrl-L` anywhere to clear the screen and redraw them at any time.
 
 ## Sending
 
@@ -147,7 +188,6 @@ nothing queues for later.
 
 ## What v1 does not do
 
-- Show photos inline. An attachment appears as a placeholder, and opening it runs your viewer.
 - Send reactions, or edit or unsend messages.
 - Send files or photos.
 - Start a new chat.
@@ -163,12 +203,15 @@ nothing queues for later.
 |---|---|
 | Config | `$XDG_CONFIG_HOME/tapback/config.toml`, default `~/.config/tapback/config.toml` |
 | Attachment copies (SSH mode) | `$XDG_CACHE_HOME/tapback/attachments`, default `~/.cache/tapback/attachments` |
+| Inline photo previews | `$XDG_CACHE_HOME/tapback/previews`, default `~/.cache/tapback/previews` |
 | `seen.toml` | `$XDG_STATE_HOME/tapback/`, default `~/.local/state/tapback/` |
 | Log | none, unless you pass `--log` |
 
-In SSH mode, opening an attachment first copies it from the Mac into the cache. tapback never prunes
-the cache. Delete the directory by hand to reclaim space. Quitting in the middle of a copy leaves a
-`.part` file there, which is safe to delete.
+In SSH mode, opening an attachment copies it from the Mac into `attachments`. Inline photo previews
+are cached as JPEGs in `previews` in both local and SSH modes. tapback prunes both cache folders
+automatically at startup and every 24 hours using `[cache]` (`max_age_days` and `max_mb`, evicting
+oldest-used files first), plus interrupted `.part` files older than a day. You can still delete
+either cache directory by hand at any time to reclaim space.
 
 ## Development
 

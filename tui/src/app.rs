@@ -6,10 +6,12 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::layout::Rect;
 use tapback_core::session::{
-    AttachmentState, ChatView, ConversationView, Event, LinkState, MessageKey, Notice,
+    AttachmentKind, AttachmentState, AttachmentView, ChatView, ConversationView, Event, LinkState,
+    MessageKey, Notice, PreviewState,
 };
 
 use crate::compose::Draft;
+use crate::images::{DecodeJob, DecodeResult, ImageStore};
 
 /// The pane that keys go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,9 @@ pub struct Areas {
     pub chat_rows: Vec<(Rect, i64)>,
     /// Each attachment placeholder on screen, with its message's id and its index on the message.
     pub placeholders: Vec<(Rect, i64, usize)>,
+    /// Each visible inline photo slot on screen (including reserved pre-decode slots), with its
+    /// message's id and its index on the message.
+    pub photos: Vec<(Rect, i64, usize)>,
     /// The rows of each message on screen, as much of it as shows, with its index in the
     /// conversation.
     pub message_rows: Vec<(Rect, usize)>,
@@ -42,14 +47,21 @@ pub struct Areas {
     pub oldest_on_screen: bool,
 }
 
-/// How opening one attachment is going, for the status line.
+/// Status-line activity for opening an attachment or a failed inline preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityState {
+    Attachment(AttachmentState),
+    PreviewFailed(String),
+}
+
+/// How opening one attachment or loading a preview is going, for the status line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Activity {
     pub message_id: i64,
     pub index: usize,
     /// The attachment's name, kept from its first event: the chat can close before it opens.
     pub name: String,
-    pub state: AttachmentState,
+    pub state: ActivityState,
 }
 
 /// The window's state.
@@ -66,14 +78,16 @@ pub struct App {
     pub message_cursor: Option<usize>,
     /// How far the conversation is scrolled up, in rows from its newest row.
     pub scroll_from_bottom: u16,
-    /// The newest message of the conversation the last frame laid out. The rows after it in the
-    /// next frame came meanwhile.
-    pub(crate) newest_drawn: Option<MessageKey>,
+    /// Top visible message and offset `(top as isize - span.start as isize)` when scrolled up,
+    /// keeping on-screen text stationary as messages or inline photos load above or below.
+    pub(crate) scroll_anchor: Option<(MessageKey, isize)>,
     /// Each chat's unsent text, by chat id.
     pub drafts: HashMap<i64, Draft>,
     pub areas: Areas,
     /// The next frame scrolls the selected message fully on screen, then clears this.
     pub(crate) reveal_cursor: bool,
+    /// The next loop iteration clears and redraws the full terminal (set by Ctrl-L).
+    pub(crate) clear_screen: bool,
     /// The first chat on screen.
     pub(crate) list_offset: usize,
     /// Newest first.
@@ -102,21 +116,30 @@ pub struct App {
     pub(crate) seen_newest: Option<MessageKey>,
     /// The oldest message `LoadOlder` was sent for, kept while it stays on screen.
     pub(crate) older_asked: Option<MessageKey>,
+    /// Per-conversation decoded image store, `None` when inline photos are disabled or unsupported.
+    pub(crate) images: Option<ImageStore>,
     pub(crate) quit: bool,
 }
 
 impl App {
+    #[cfg(test)]
     #[must_use]
     pub fn new(read_only: bool, mouse: bool) -> App {
+        Self::with_images(read_only, mouse, None)
+    }
+
+    #[must_use]
+    pub fn with_images(read_only: bool, mouse: bool, images: Option<ImageStore>) -> App {
         App {
             focus: Focus::List,
             chat_cursor: 0,
             message_cursor: None,
             scroll_from_bottom: 0,
-            newest_drawn: None,
+            scroll_anchor: None,
             drafts: HashMap::new(),
             areas: Areas::default(),
             reveal_cursor: false,
+            clear_screen: false,
             list_offset: 0,
             chats: Vec::new(),
             conversation: None,
@@ -132,7 +155,51 @@ impl App {
             opened: None,
             seen_newest: None,
             older_asked: None,
+            images,
             quit: false,
+        }
+    }
+
+    #[must_use]
+    pub fn images_enabled(&self) -> bool {
+        self.images.is_some()
+    }
+
+    pub fn on_image_decoded(&mut self, result: DecodeResult) {
+        let failed = self
+            .images
+            .as_mut()
+            .and_then(|images| images.on_decoded(result));
+        if let Some(((message_id, index), reason)) = failed {
+            self.set_preview_failed(message_id, index, reason);
+        }
+    }
+
+    pub fn retransmit_images(&mut self) {
+        if let Some(images) = &mut self.images {
+            images.retransmit();
+        }
+    }
+
+    pub fn take_decode_jobs(&mut self) -> Vec<DecodeJob> {
+        self.images
+            .as_mut()
+            .map_or_else(Vec::new, ImageStore::take_jobs)
+    }
+
+    pub fn take_kitty_deletes(&mut self) -> Option<String> {
+        self.images
+            .as_mut()
+            .and_then(ImageStore::take_delete_escape)
+    }
+
+    pub fn take_clear_screen(&mut self) -> bool {
+        std::mem::take(&mut self.clear_screen)
+    }
+
+    pub fn close_images(&mut self) {
+        if let Some(images) = &mut self.images {
+            images.clear();
         }
     }
 
@@ -203,9 +270,84 @@ impl App {
             _ => {
                 self.message_cursor = None;
                 self.scroll_from_bottom = 0;
+                self.scroll_anchor = None;
             }
         }
         self.conversation = next;
+        if self.images_enabled() {
+            self.record_preview_failures(previous.as_ref());
+        }
+        if let Some(images) = &mut self.images {
+            let failures = images.sync_conversation(self.conversation.as_ref());
+            for ((message_id, index), reason) in failures {
+                self.set_preview_failed(message_id, index, reason);
+            }
+        }
+    }
+
+    fn record_preview_failures(&mut self, previous: Option<&ConversationView>) {
+        let Some(new) = &self.conversation else {
+            return;
+        };
+        let old_by_id: HashMap<i64, &[AttachmentView]> = previous
+            .filter(|old| old.chat_id == new.chat_id)
+            .map_or_default(|old| {
+                old.messages
+                    .iter()
+                    .filter_map(|message| match message.key {
+                        MessageKey::Row(id) => Some((id, message.attachments.as_slice())),
+                        MessageKey::Local(_) => None,
+                    })
+                    .collect()
+            });
+
+        let mut failures = Vec::new();
+        for message in &new.messages {
+            let MessageKey::Row(message_id) = message.key else {
+                continue;
+            };
+            let old_atts = old_by_id.get(&message_id).copied().unwrap_or(&[]);
+            for (index, att) in message.attachments.iter().enumerate() {
+                if att.kind == AttachmentKind::Photo
+                    && let PreviewState::Failed(reason) = &att.preview
+                    && old_atts.get(index).is_none_or(|prev| {
+                        prev.kind != AttachmentKind::Photo || prev.preview != att.preview
+                    })
+                {
+                    failures.push((message_id, index, att.name.clone(), reason.clone()));
+                }
+            }
+        }
+        for (message_id, index, name, reason) in failures {
+            self.activity = Some(Activity {
+                message_id,
+                index,
+                name,
+                state: ActivityState::PreviewFailed(reason),
+            });
+        }
+    }
+
+    fn attachment_name(&self, message_id: i64, index: usize) -> String {
+        self.conversation
+            .iter()
+            .flat_map(|conversation| &conversation.messages)
+            .find(|message| message.key == MessageKey::Row(message_id))
+            .and_then(|message| message.attachments.get(index))
+            .map_or_else(
+                || "attachment".to_owned(),
+                |attachment| attachment.name.clone(),
+            )
+    }
+
+    fn set_preview_failed(&mut self, message_id: i64, index: usize, reason: String) {
+        let name = self.attachment_name(message_id, index);
+        self.activity = Some(Activity {
+            message_id,
+            index,
+            name,
+            state: ActivityState::PreviewFailed(reason),
+        });
     }
 
     fn attachment(&mut self, message_id: i64, index: usize, state: AttachmentState) {
@@ -213,28 +355,20 @@ impl App {
             Some(activity) if activity.message_id == message_id && activity.index == index => {
                 activity.name
             }
-            _ => self
-                .conversation
-                .iter()
-                .flat_map(|conversation| &conversation.messages)
-                .find(|message| message.key == MessageKey::Row(message_id))
-                .and_then(|message| message.attachments.get(index))
-                .map_or_else(
-                    || "attachment".to_owned(),
-                    |attachment| attachment.name.clone(),
-                ),
+            _ => self.attachment_name(message_id, index),
         };
         self.activity = Some(Activity {
             message_id,
             index,
             name,
-            state,
+            state: ActivityState::Attachment(state),
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use tapback_core::session::{
@@ -242,8 +376,10 @@ mod tests {
         PreviewState,
     };
 
-    use super::{App, Focus};
-    use crate::test_support::{app, at, chat, conversation, message, mine, now};
+    use super::{ActivityState, App, Focus};
+    use crate::test_support::{
+        app, app_with_images, at, chat, conversation, finish_decodes, message, mine, now, photo,
+    };
 
     fn chats(app: &mut App, ids: &[i64]) {
         let chats = ids
@@ -358,11 +494,20 @@ mod tests {
             total: Some(100),
         };
         app.on_session(attachment(10, 0, started.clone()));
-        assert_eq!(shown(&app), Some(("a.jpg".to_owned(), started.clone())));
+        assert_eq!(
+            shown(&app),
+            Some((
+                "a.jpg".to_owned(),
+                ActivityState::Attachment(started.clone())
+            ))
+        );
         app.on_session(attachment(10, 1, AttachmentState::Opened));
         assert_eq!(
             shown(&app),
-            Some(("b.pdf".to_owned(), AttachmentState::Opened))
+            Some((
+                "b.pdf".to_owned(),
+                ActivityState::Attachment(AttachmentState::Opened)
+            ))
         );
         app.on_session(attachment(10, 0, started));
         // Closing the chat does not lose the name of an attachment still opening.
@@ -370,12 +515,18 @@ mod tests {
         app.on_session(attachment(10, 0, AttachmentState::Opened));
         assert_eq!(
             shown(&app),
-            Some(("a.jpg".to_owned(), AttachmentState::Opened))
+            Some((
+                "a.jpg".to_owned(),
+                ActivityState::Attachment(AttachmentState::Opened)
+            ))
         );
         app.on_session(attachment(99, 0, AttachmentState::Opened));
         assert_eq!(
             shown(&app),
-            Some(("attachment".to_owned(), AttachmentState::Opened))
+            Some((
+                "attachment".to_owned(),
+                ActivityState::Attachment(AttachmentState::Opened)
+            ))
         );
     }
 
@@ -442,5 +593,108 @@ mod tests {
         let mut app = App::new(false, true);
         app.on_session(Event::Ended { fatal: None });
         assert!(app.should_quit());
+    }
+
+    #[test]
+    fn images_lifecycle_and_preview_failure_activity() {
+        let mut plain = App::new(false, true);
+        assert!(!plain.images_enabled());
+        assert_eq!(plain.take_decode_jobs(), []);
+        assert_eq!(plain.take_kitty_deletes(), None);
+        assert!(!plain.take_clear_screen());
+        plain.retransmit_images();
+        plain.close_images();
+
+        let mut failed_msg = message(1, "");
+        let mut failed_photo = photo("ignored.jpg");
+        failed_photo.preview = PreviewState::Failed("sips failed".to_owned());
+        failed_msg.attachments.push(failed_photo);
+        plain.on_session(Event::Conversation(Some(conversation(1, vec![failed_msg]))));
+        assert_eq!(plain.activity, None);
+
+        let (mut app, backend) = app_with_images();
+        assert!(app.images_enabled());
+
+        let ok_path = PathBuf::from("/tmp/ok.jpg");
+        let bad_header = PathBuf::from("/tmp/bad_header.jpg");
+        backend.set_dimensions(&bad_header, Err("truncated header"));
+        let bad_decode = PathBuf::from("/tmp/bad_decode.jpg");
+        backend.set_prepare_error(&bad_decode, "corrupt scan");
+
+        let mut msg1 = message(10, "photos");
+        let mut p0 = photo("ok.jpg");
+        p0.preview = PreviewState::Ready(ok_path);
+        let mut p1 = photo("loading.jpg");
+        p1.preview = PreviewState::Loading;
+        msg1.attachments = vec![p0, p1];
+
+        app.on_session(Event::Conversation(Some(conversation(1, vec![msg1]))));
+        assert_eq!(app.take_decode_jobs().len(), 1);
+        assert_eq!(app.activity, None);
+
+        // Preview transitioning to Failed sets activity, and repeated sync does not overwrite
+        // newer activity.
+        let mut msg1_fail = message(10, "photos");
+        let mut p0 = photo("ok.jpg");
+        p0.preview = PreviewState::Ready(PathBuf::from("/tmp/ok.jpg"));
+        let mut p1_fail = photo("loading.jpg");
+        p1_fail.preview = PreviewState::Failed("sips failed".to_owned());
+        msg1_fail.attachments = vec![p0, p1_fail];
+        app.scroll_anchor = Some((MessageKey::Row(10), 0));
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![msg1_fail.clone()],
+        ))));
+        assert_eq!(app.scroll_anchor, Some((MessageKey::Row(10), 0)));
+        assert_eq!(
+            app.activity.as_ref().map(|a| (&a.name, &a.state)),
+            Some((
+                &"loading.jpg".to_owned(),
+                &ActivityState::PreviewFailed("sips failed".to_owned())
+            ))
+        );
+
+        app.on_session(attachment(10, 1, AttachmentState::Opened));
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![msg1_fail, message(11, "later")],
+        ))));
+        assert_eq!(
+            app.activity.as_ref().map(|a| &a.state),
+            Some(&ActivityState::Attachment(AttachmentState::Opened))
+        );
+
+        // Local header failure in sync_conversation sets PreviewFailed activity.
+        let mut msg2 = message(12, "");
+        let mut p_hdr = photo("hdr.jpg");
+        p_hdr.preview = PreviewState::Ready(bad_header);
+        let mut p_dec = photo("dec.jpg");
+        p_dec.preview = PreviewState::Ready(bad_decode);
+        msg2.attachments = vec![p_hdr, p_dec];
+        app.on_session(Event::Conversation(Some(conversation(2, vec![msg2]))));
+        assert_eq!(app.scroll_anchor, None);
+        assert_eq!(
+            app.activity.as_ref().map(|a| (&a.name, &a.state)),
+            Some((
+                &"hdr.jpg".to_owned(),
+                &ActivityState::PreviewFailed("truncated header".to_owned())
+            ))
+        );
+
+        // Background decode failure in on_image_decoded sets PreviewFailed activity.
+        finish_decodes(&mut app, &backend);
+        assert_eq!(
+            app.activity.as_ref().map(|a| (&a.name, &a.state)),
+            Some((
+                &"dec.jpg".to_owned(),
+                &ActivityState::PreviewFailed("corrupt scan".to_owned())
+            ))
+        );
+
+        // Closing chat / images clears scroll_anchor and store.
+        app.scroll_anchor = Some((MessageKey::Row(12), 1));
+        app.on_session(Event::Conversation(None));
+        assert_eq!(app.scroll_anchor, None);
+        app.close_images();
     }
 }

@@ -2,19 +2,22 @@
 
 mod app;
 mod compose;
+mod images;
 mod input;
 #[cfg(test)]
 mod test_support;
+mod tmux;
 mod ui;
 mod wrap;
 
 use std::ffi::OsStr;
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::iter;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -22,17 +25,21 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::{
-    self as terminal_event, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
-    EnableMouseCapture, Event as TermEvent,
+    self as terminal_event, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
+    EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event as TermEvent,
 };
 use ratatui::crossterm::execute;
 use ratatui::{DefaultTerminal, Terminal};
+use ratatui_image::picker::Picker;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use tapback_core::config::{self, Mode, Overrides, Platform};
 use tapback_core::dirs;
 use tapback_core::log::ProtocolLog;
 use tapback_core::session::{Event, Session, SessionOptions};
 
 use crate::app::App;
+use crate::images::{DecodeJob, DecodeResult, ImageBackend, ImageStore, RatatuiBackend};
+use crate::tmux::{CommandTmux, QUERY_TIMEOUT_MS, TmuxEnv, TmuxGuard, accepts_protocol};
 
 /// The config file's name in the config directory.
 const CONFIG_FILE: &str = "config.toml";
@@ -69,10 +76,12 @@ struct Cli {
     log: Option<PathBuf>,
 }
 
-/// What the flags and the config decided, before the terminal is touched.
+/// What the flags and the config decided, before the terminal is taken over.
 struct Start {
     options: SessionOptions,
     app: App,
+    image_backend: Option<Arc<dyn ImageBackend>>,
+    tmux_guard: TmuxGuard,
 }
 
 /// What reaches the window's loop, in the order it happened.
@@ -82,6 +91,7 @@ enum Input {
     /// The terminal can no longer be read, and why. In raw mode Ctrl-C is a key, so without a
     /// reader nothing could quit.
     TerminalEnded(String),
+    ImageDecoded(DecodeResult),
 }
 
 /// Why the loop stopped.
@@ -99,26 +109,59 @@ fn main() -> ExitCode {
     let find = |program: &str| find_program(path_var.as_deref(), program);
     let started = dirs::config_dir()
         .map_err(|e| format!("cannot find the config directory: {e}"))
-        .and_then(|dir| startup(&cli, &dir.join(CONFIG_FILE), Platform::current(), &find));
-    let Start { options, mut app } = match started {
+        .and_then(|dir| {
+            startup(
+                &cli,
+                &dir.join(CONFIG_FILE),
+                Platform::current(),
+                &find,
+                &probe_terminal,
+            )
+        });
+    let Start {
+        options,
+        mut app,
+        image_backend,
+        tmux_guard,
+    } = match started {
         Ok(start) => start,
         Err(error) => return fail(&error, 2),
     };
     let session = Arc::new(Session::open(options));
-    let mut terminal = match open_terminal(app.mouse) {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            close_terminal();
-            session.close();
-            return fail(&format!("cannot open the terminal: {error}"), 1);
-        }
-    };
+    let mut terminal =
+        match open_terminal(app.mouse, app.images_enabled(), tmux_guard.restore_handle()) {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                close_terminal();
+                drop(tmux_guard);
+                session.close();
+                return fail(&format!("cannot open the terminal: {error}"), 1);
+            }
+        };
     let (to_window, inputs) = mpsc::channel();
     spawn_forwarders(&session, &to_window);
-    // The forwarders hold the only senders, so the loop hears when both have gone.
+    let image_jobs = image_backend.map(|backend| {
+        let generation = app
+            .images
+            .as_ref()
+            .expect("image backend implies ImageStore")
+            .generation_counter();
+        spawn_image_worker(backend, generation, &to_window)
+    });
+    // The forwarders signal exit via `Event::Ended` or `Input::TerminalEnded`; `main` holds
+    // `image_jobs` until `run` returns so the decode worker stays alive across the loop.
     drop(to_window);
-    let ran = run(&mut terminal, &mut app, &inputs, &session);
+    let ran = run(
+        &mut terminal,
+        &mut app,
+        &inputs,
+        &session,
+        image_jobs.as_ref(),
+        &mut stdout(),
+    );
+    drop(image_jobs);
     close_terminal();
+    drop(tmux_guard);
     match ran {
         Ok(None) => ExitCode::SUCCESS,
         Ok(Some(reason)) => fail(&reason, 1),
@@ -131,13 +174,44 @@ fn fail(message: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Reads the config, settles where imsg runs, and builds what the session and the window start
-/// with. Every error is one for the user to fix, so main reports it before the terminal changes.
+/// Queries the terminal once before entering raw mode to decide whether inline photos are
+/// supported.
+fn probe_terminal(inline: bool) -> (Option<Arc<dyn ImageBackend>>, TmuxGuard) {
+    if !inline {
+        return (None, TmuxGuard::noop());
+    }
+    let env = TmuxEnv::from_env();
+    let (probe_result, guard) = tmux::probe_with_passthrough(Arc::new(CommandTmux), &env, || {
+        Picker::from_query_stdio_with_options(QueryStdioOptions {
+            timeout_ms: QUERY_TIMEOUT_MS,
+            ..Default::default()
+        })
+    });
+    match probe_result {
+        Ok(picker)
+            if accepts_protocol(
+                picker.protocol_type(),
+                env.in_tmux || picker.tmux_detected(),
+            ) =>
+        {
+            (Some(Arc::new(RatatuiBackend::new(picker))), guard)
+        }
+        _ => {
+            drop(guard);
+            (None, TmuxGuard::noop())
+        }
+    }
+}
+
+/// Reads the config, settles where imsg runs, probes inline photo support when enabled, and builds
+/// what the session and the window start with. Every error is one for the user to fix, so main
+/// reports it before the terminal changes.
 fn startup(
     cli: &Cli,
     config_path: &Path,
     platform: Platform,
     find: &dyn Fn(&str) -> Option<PathBuf>,
+    probe_images: &dyn Fn(bool) -> (Option<Arc<dyn ImageBackend>>, TmuxGuard),
 ) -> Result<Start, String> {
     let config = config::load(config_path).map_err(|e| e.to_string())?;
     let overrides = Overrides {
@@ -154,11 +228,29 @@ fn startup(
                 .map_err(|e| format!("cannot open the log file {}: {e}", path.display()))
         })
         .transpose()?;
-    let options = SessionOptions::for_mode(&mode, &config, platform, cli.read_only, log, false)
-        .map_err(|e| format!("cannot find the state and cache directories: {e}"))?;
-    let mut app = App::new(cli.read_only, config.ui.mouse);
+    let (image_backend, tmux_guard) = if config.photos.inline {
+        probe_images(true)
+    } else {
+        (None, TmuxGuard::noop())
+    };
+    let options = SessionOptions::for_mode(
+        &mode,
+        &config,
+        platform,
+        cli.read_only,
+        log,
+        image_backend.is_some(),
+    )
+    .map_err(|e| format!("cannot find the state and cache directories: {e}"))?;
+    let images = image_backend.clone().map(ImageStore::new);
+    let mut app = App::with_images(cli.read_only, config.ui.mouse, images);
     app.imsg_location = Some(imsg_location(&mode));
-    Ok(Start { options, app })
+    Ok(Start {
+        options,
+        app,
+        image_backend,
+        tmux_guard,
+    })
 }
 
 /// Where imsg is run from, as "imsg not found" names it.
@@ -198,21 +290,29 @@ fn runnable(path: &Path) -> bool {
     metadata.is_file()
 }
 
-/// Takes the terminal over: raw mode and the alternate screen, then bracketed paste always, and
-/// mouse reports when the config asks for them. Without bracketed paste a pasted line break
-/// arrives as Enter, which sends.
-fn open_terminal(mouse: bool) -> io::Result<DefaultTerminal> {
+/// Takes the terminal over: raw mode and the alternate screen, then bracketed paste always,
+/// mouse reports when the config asks for them, and focus events when inline photos need
+/// retransmission on focus gain. Without bracketed paste a pasted line break arrives as Enter,
+/// which sends.
+fn open_terminal(
+    mouse: bool,
+    focus_events: bool,
+    restore_tmux: Arc<dyn Fn() + Send + Sync>,
+) -> io::Result<DefaultTerminal> {
     let terminal = ratatui::try_init()?;
-    hook_panics();
+    hook_panics(restore_tmux);
     execute!(stdout(), EnableBracketedPaste)?;
     if mouse {
         execute!(stdout(), EnableMouseCapture)?;
     }
+    if focus_events {
+        execute!(stdout(), EnableFocusChange)?;
+    }
     Ok(terminal)
 }
 
-/// Gives the terminal back. Mouse reports and bracketed paste are turned off first: a shell left
-/// with them on prints escape codes for every click and paste.
+/// Gives the terminal back. Focus, mouse reports and bracketed paste are turned off first: a
+/// shell left with them on prints escape codes for every focus change, click and paste.
 fn close_terminal() {
     release_input();
     ratatui::restore();
@@ -221,21 +321,28 @@ fn close_terminal() {
 fn release_input() {
     // Turning off what was never turned on does no harm. A failure means the terminal is gone,
     // and there is nothing better to do on the way out.
-    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    let _ = execute!(
+        stdout(),
+        DisableFocusChange,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
 }
 
-/// For a panic on the window's thread, which ends tapback, the hook releases mouse and paste and
-/// then runs the one `try_init` installed, which restores the screen and prints the panic. A
-/// panic on any other thread prints nothing, since that would draw over the window. Of those, the
-/// session's thread and the attachment copier catch their panics and report them, as the end of
-/// the session and a failed attachment, and the terminal's reader reports its own end to the
-/// loop; any other thread's panic shows only through the channels it leaves behind.
-fn hook_panics() {
+/// For a panic on the window's thread, which ends tapback, the hook releases input reporting,
+/// restores tmux `allow-passthrough` if modified, and then runs the hook `try_init` installed,
+/// which restores the screen and prints the panic. A panic on any other thread prints nothing,
+/// since that would draw over the window. Of those, the session's thread, attachment copier,
+/// preview converter, and image decoder catch their panics and report them, and the terminal's
+/// reader reports its own end to the loop; any other thread's panic shows only through the
+/// channels it leaves behind.
+fn hook_panics(restore_tmux: Arc<dyn Fn() + Send + Sync>) {
     let restore = panic::take_hook();
     let window = thread::current().id();
     panic::set_hook(Box::new(move |info| {
         on_window_thread(window, || {
             release_input();
+            restore_tmux();
             restore(info);
         });
     }));
@@ -292,9 +399,46 @@ fn forward_terminal(mut read: impl FnMut() -> io::Result<TermEvent>, to_window: 
     let _ = to_window.send(Input::TerminalEnded(why));
 }
 
+/// Starts the background thread that decodes inline photo previews into terminal protocols.
+fn spawn_image_worker(
+    backend: Arc<dyn ImageBackend>,
+    current_generation: Arc<AtomicU64>,
+    to_window: &Sender<Input>,
+) -> Sender<DecodeJob> {
+    let (to_worker, jobs) = mpsc::channel();
+    let to_loop = to_window.clone();
+    thread::spawn(move || image_worker(backend.as_ref(), &current_generation, &jobs, &to_loop));
+    to_worker
+}
+
+fn image_worker(
+    backend: &dyn ImageBackend,
+    current_generation: &AtomicU64,
+    jobs: &Receiver<DecodeJob>,
+    to_window: &Sender<Input>,
+) {
+    while let Ok(job) = jobs.recv() {
+        if job.generation != current_generation.load(Ordering::Acquire) {
+            continue;
+        }
+        let prepared =
+            panic::catch_unwind(AssertUnwindSafe(|| backend.prepare(&job.path, job.target)))
+                .unwrap_or_else(|_| Err(io::Error::other("image decoder panicked")));
+        let outcome = DecodeResult {
+            generation: job.generation,
+            key: job.key,
+            result: prepared,
+        };
+        if to_window.send(Input::ImageDecoded(outcome)).is_err() {
+            return;
+        }
+    }
+}
+
 /// Runs the window until the user quits, the session ends or the terminal can no longer be read,
-/// then closes the session. Returns why tapback ends with an error: the reason the session gave
-/// when it ended on its own, or why the terminal cannot be read.
+/// then closes the session and flushes final Kitty image deletions. Returns why tapback ends with
+/// an error: the reason the session gave when it ended on its own, or why the terminal cannot be
+/// read.
 ///
 /// # Errors
 /// A frame that could not be drawn. The session is closed by then too.
@@ -303,9 +447,13 @@ fn run<B: Backend>(
     app: &mut App,
     inputs: &Receiver<Input>,
     session: &Session,
+    image_jobs: Option<&Sender<DecodeJob>>,
+    delete_writer: &mut impl Write,
 ) -> Result<Option<String>, B::Error> {
-    let stopped = window(terminal, app, inputs, session);
+    let stopped = window(terminal, app, inputs, session, image_jobs, delete_writer);
     session.close();
+    app.close_images();
+    flush_kitty_deletes(app, delete_writer);
     Ok(match stopped? {
         Stop::Ended(fatal) => fatal,
         Stop::Quit => wait_for_end(inputs),
@@ -318,9 +466,21 @@ fn window<B: Backend>(
     app: &mut App,
     inputs: &Receiver<Input>,
     session: &Session,
+    image_jobs: Option<&Sender<DecodeJob>>,
+    delete_writer: &mut impl Write,
 ) -> Result<Stop, B::Error> {
     loop {
+        flush_kitty_deletes(app, delete_writer);
+        if app.take_clear_screen() {
+            terminal.clear()?;
+        }
         terminal.draw(|frame| ui::render(app, frame))?;
+        flush_kitty_deletes(app, delete_writer);
+        if let Some(worker) = image_jobs {
+            for job in app.take_decode_jobs() {
+                let _ = worker.send(job);
+            }
+        }
         // `Seen` and `LoadOlder` depend on what the frame showed, so they follow every draw.
         for action in app.after_draw() {
             session.send(action);
@@ -337,6 +497,13 @@ fn window<B: Backend>(
     }
 }
 
+fn flush_kitty_deletes(app: &mut App, writer: &mut impl Write) {
+    if let Some(seq) = app.take_kitty_deletes() {
+        let _ = writer.write_all(seq.as_bytes());
+        let _ = writer.flush();
+    }
+}
+
 /// Hands one input to the window, and what it asks for to the session. Says why to stop, once
 /// the loop should.
 fn feed(app: &mut App, input: Input, session: &Session) -> Option<Stop> {
@@ -349,6 +516,7 @@ fn feed(app: &mut App, input: Input, session: &Session) -> Option<Stop> {
             }
         }
         Input::TerminalEnded(why) => return Some(Stop::Ended(Some(why))),
+        Input::ImageDecoded(result) => app.on_image_decoded(result),
     }
     app.should_quit().then_some(Stop::Quit)
 }
@@ -369,24 +537,31 @@ fn wait_for_end(inputs: &Receiver<Input>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::fs;
+    use std::io::Write;
     use std::iter;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
 
     use clap::CommandFactory;
     use clap::error::ErrorKind;
-    use ratatui::backend::TestBackend;
+    use ratatui::backend::{ClearType, TestBackend, WindowSize};
+    use ratatui::buffer::Cell;
     use ratatui::crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+    use ratatui::layout::{Position, Size};
     use serde_json::json;
     use tapback_core::config::CacheConfig;
     use tapback_core::imsg::child::{ChildIo, Spawner};
-    use tapback_core::session::{MessageKey, Timing};
-    use tapback_core::test_support::{FakeImsg, NoOpener, fixture};
+    use tapback_core::session::{MessageKey, PreviewOptions, Timing};
+    use tapback_core::test_support::{FakeConverter, FakeImsg, NoOpener, fixture};
 
     use super::*;
-    use crate::test_support::{app, screen, text_in};
+    use crate::images::{PreparedImage, kitty_delete_sequence};
+    use crate::test_support::{FakeImageBackend, app, screen, text_in};
 
     /// How long a test waits for the session to end before it fails. Far past what any step
     /// takes, so only a session or a window that is stuck reaches it.
@@ -456,7 +631,7 @@ mod tests {
             }
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let fatal = run(&mut terminal, app, &inputs, session).unwrap();
+        let fatal = run(&mut terminal, app, &inputs, session, None, &mut io::sink()).unwrap();
         relay.join().expect("the session ended in time");
         forwarder.join().unwrap();
         (fatal, terminal)
@@ -559,7 +734,15 @@ mod tests {
         let (to_window, inputs) = mpsc::channel();
         drop(to_window);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let fatal = run(&mut terminal, &mut app(), &inputs, &session).unwrap();
+        let fatal = run(
+            &mut terminal,
+            &mut app(),
+            &inputs,
+            &session,
+            None,
+            &mut io::sink(),
+        )
+        .unwrap();
         assert_eq!(fatal, None);
         // The loop closed the session on its way out, so its events have come to their end.
         let last = iter::from_fn(|| session.next_event()).last();
@@ -709,7 +892,15 @@ mod tests {
         // below rather than hang.
         drop(to_window);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let fatal = run(&mut terminal, &mut app(), &inputs, &session).unwrap();
+        let fatal = run(
+            &mut terminal,
+            &mut app(),
+            &inputs,
+            &session,
+            None,
+            &mut io::sink(),
+        )
+        .unwrap();
         assert_eq!(
             fatal.as_deref(),
             Some("cannot read the terminal: synthetic read failure")
@@ -769,12 +960,25 @@ mod tests {
         platform: Platform,
         find: &dyn Fn(&str) -> Option<PathBuf>,
     ) -> Result<Start, String> {
+        start_with_probe(dir, args, config, platform, find, &|_| {
+            (None, TmuxGuard::noop())
+        })
+    }
+
+    fn start_with_probe(
+        dir: &Path,
+        args: &[&str],
+        config: Option<&str>,
+        platform: Platform,
+        find: &dyn Fn(&str) -> Option<PathBuf>,
+        probe_images: &dyn Fn(bool) -> (Option<Arc<dyn ImageBackend>>, TmuxGuard),
+    ) -> Result<Start, String> {
         let path = dir.join("config.toml");
         if let Some(text) = config {
             fs::write(&path, text).unwrap();
         }
         let cli = Cli::try_parse_from(iter::once("tapback").chain(args.iter().copied())).unwrap();
-        startup(&cli, &path, platform, find)
+        startup(&cli, &path, platform, find, probe_images)
     }
 
     #[test]
@@ -844,7 +1048,7 @@ mod tests {
             log.to_str().unwrap(),
         ];
         let config = Some("[ui]\nmouse = false\n");
-        let Start { options, app } =
+        let Start { options, app, .. } =
             start(dir.path(), &args, config, Platform::Other, &nowhere).unwrap();
         assert_eq!(
             app.imsg_location.as_deref(),
@@ -860,7 +1064,7 @@ mod tests {
     fn local_mode_names_the_imsg_it_found() {
         let dir = tempfile::tempdir().unwrap();
         let find = |program: &str| (program == "imsg").then(|| PathBuf::from("/x/bin/imsg"));
-        let Start { options, app } =
+        let Start { options, app, .. } =
             start(dir.path(), &["--local"], None, Platform::Other, &find).unwrap();
         assert_eq!(app.imsg_location.as_deref(), Some("/x/bin/imsg"));
         assert!(!app.read_only && !options.read_only);
@@ -898,5 +1102,520 @@ mod tests {
             find_program(Some(&path), not_runnable.to_str().unwrap()),
             None
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedWriter {
+        state: Arc<Mutex<WriterState>>,
+    }
+
+    #[derive(Default)]
+    struct WriterState {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl SharedWriter {
+        fn snapshot(&self) -> (String, usize) {
+            let state = self.state.lock().unwrap();
+            (
+                String::from_utf8_lossy(&state.bytes).into_owned(),
+                state.flushes,
+            )
+        }
+    }
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.state.lock().unwrap().bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.state.lock().unwrap().flushes += 1;
+            Ok(())
+        }
+    }
+
+    struct ObservedBackend {
+        inner: TestBackend,
+        clears: usize,
+        on_flush: Sender<(Vec<String>, usize)>,
+        target_size: Option<Arc<Mutex<Size>>>,
+    }
+
+    impl ObservedBackend {
+        fn snapshot(&self) -> Vec<String> {
+            let area = *self.inner.buffer().area();
+            (area.top()..area.bottom())
+                .map(|y| {
+                    (area.left()..area.right())
+                        .map(|x| self.inner.buffer()[(x, y)].symbol())
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    impl Backend for ObservedBackend {
+        type Error = Infallible;
+
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(
+            &mut self,
+            position: P,
+        ) -> Result<(), Self::Error> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            if let Some(target_size) = &self.target_size {
+                let target = *target_size.lock().unwrap();
+                if self.inner.size()? != target {
+                    self.inner.resize(target.width, target.height);
+                }
+            }
+            self.inner.clear()
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+            if clear_type == ClearType::All {
+                self.clears += 1;
+            }
+            self.inner.clear_region(clear_type)
+        }
+
+        fn append_lines(&mut self, line_count: u16) -> Result<(), Self::Error> {
+            self.inner.append_lines(line_count)
+        }
+
+        fn size(&self) -> Result<Size, Self::Error> {
+            self.target_size
+                .as_ref()
+                .map_or_else(|| self.inner.size(), |target| Ok(*target.lock().unwrap()))
+        }
+
+        fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.inner.flush()?;
+            let _ = self.on_flush.send((self.snapshot(), self.clears));
+            Ok(())
+        }
+    }
+
+    struct PanickingImageBackend {
+        inner: FakeImageBackend,
+        panic_path: PathBuf,
+    }
+
+    impl ImageBackend for PanickingImageBackend {
+        fn font_size(&self) -> (u16, u16) {
+            self.inner.font_size()
+        }
+
+        fn dimensions(&self, path: &Path) -> io::Result<(u32, u32)> {
+            self.inner.dimensions(path)
+        }
+
+        fn prepare(&self, path: &Path, target: Size) -> io::Result<Box<dyn PreparedImage>> {
+            assert!(path != self.panic_path, "synthetic image decode panic");
+            self.inner.prepare(path, target)
+        }
+    }
+
+    fn wait_draw(
+        draws: &Receiver<(Vec<String>, usize)>,
+        what: &str,
+        mut check: impl FnMut(&[String], usize) -> bool,
+    ) -> (Vec<String>, usize) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match draws.recv_timeout(left) {
+                Ok((lines, clears)) => {
+                    if check(&lines, clears) {
+                        return (lines, clears);
+                    }
+                }
+                Err(err) => panic!("{what}: did not observe draw within {WAIT:?}: {err}"),
+            }
+        }
+    }
+
+    fn drive_photo_scenario(
+        draw_rx: &Receiver<(Vec<String>, usize)>,
+        to_window: &Sender<Input>,
+        observed_backend: &FakeImageBackend,
+        observed_deletes: &SharedWriter,
+    ) {
+        wait_draw(draw_rx, "chat list drawn", |lines, _| {
+            lines.iter().any(|row| row.contains("Alex Example"))
+        });
+        to_window
+            .send(Input::Terminal(TermEvent::Key(press(KeyCode::Enter))))
+            .unwrap();
+
+        let (initial_screen, _) = wait_draw(draw_rx, "initial photo drawn", |lines, _| {
+            lines.iter().any(|row| row.contains('▓')) && observed_backend.prepare_calls().len() == 1
+        });
+        let joined = initial_screen.join("\n");
+        assert!(joined.contains("[photo IMG_0001.heic"), "{joined}");
+        assert!(
+            joined.contains("[photo IMG_0002.heic · 14.7 MB · click to load]"),
+            "{joined}"
+        );
+        assert!(joined.contains("[attachment missing]"), "{joined}");
+        assert!(joined.contains("Here is the menu"), "{joined}");
+        assert_eq!(observed_deletes.snapshot().0, "");
+
+        to_window
+            .send(Input::Terminal(TermEvent::FocusGained))
+            .unwrap();
+        wait_draw(draw_rx, "focus gained retransmit", |lines, _| {
+            lines.iter().any(|row| row.contains('▓')) && observed_backend.prepare_calls().len() == 2
+        });
+        let (after_focus, focus_flushes) = observed_deletes.snapshot();
+        assert_eq!(after_focus, kitty_delete_sequence(&[1], false).unwrap());
+        assert!(focus_flushes >= 1);
+
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        to_window
+            .send(Input::Terminal(TermEvent::Key(ctrl_l)))
+            .unwrap();
+        wait_draw(draw_rx, "ctrl-l retransmit and clear", |lines, clears| {
+            clears == 1
+                && lines.iter().any(|row| row.contains('▓'))
+                && observed_backend.prepare_calls().len() == 3
+        });
+        let (after_ctrl_l, ctrl_l_flushes) = observed_deletes.snapshot();
+        assert_eq!(after_ctrl_l, kitty_delete_sequence(&[1, 2], false).unwrap());
+        assert!(ctrl_l_flushes >= 2);
+
+        to_window
+            .send(Input::Terminal(TermEvent::Key(ctrl_c())))
+            .unwrap();
+    }
+
+    #[test]
+    fn end_to_end_inline_photo_loads_draws_retransmits_and_cleans_up() {
+        let fake = FakeImsg::new()
+            .reply("status", fixture("status-ready.json"))
+            .reply("watch.subscribe", json!({"subscription": 1}))
+            .reply("chats.list", fixture("chats.json"))
+            .reply("messages.history", fixture("history-photos.json"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options(Arc::new(fake), dir.path());
+        opts.previews = Some(PreviewOptions {
+            converter: Arc::new(FakeConverter::new().bytes(b"synthetic preview jpeg".to_vec())),
+            prefetch_max_bytes: 10 * 1024 * 1024,
+        });
+        let session = Arc::new(Session::open(opts));
+
+        let backend = Arc::new(FakeImageBackend::new());
+        let store = ImageStore::new(backend.clone());
+        let generation = store.generation_counter();
+        let mut app = App::with_images(false, true, Some(store));
+        app.tz = jiff::tz::TimeZone::UTC;
+        app.clock = crate::test_support::now;
+
+        let (to_window, inputs) = mpsc::channel();
+        let forwarder = {
+            let session = Arc::clone(&session);
+            let to_window = to_window.clone();
+            thread::spawn(move || forward_session(&session, &to_window))
+        };
+        let image_jobs = spawn_image_worker(backend.clone(), generation, &to_window);
+
+        let (draw_tx, draw_rx) = mpsc::channel();
+        let mut delete_sink = SharedWriter::default();
+        let observed_deletes = delete_sink.clone();
+        let observed_backend = backend.clone();
+        let driver = {
+            let to_window = to_window.clone();
+            thread::spawn(move || {
+                drive_photo_scenario(&draw_rx, &to_window, &observed_backend, &observed_deletes);
+            })
+        };
+        drop(to_window);
+
+        let mut terminal = Terminal::new(ObservedBackend {
+            inner: TestBackend::new(100, 30),
+            clears: 0,
+            on_flush: draw_tx,
+            target_size: None,
+        })
+        .unwrap();
+        let fatal = run(
+            &mut terminal,
+            &mut app,
+            &inputs,
+            &session,
+            Some(&image_jobs),
+            &mut delete_sink,
+        )
+        .unwrap();
+        drop(image_jobs);
+        driver.join().unwrap();
+        forwarder.join().unwrap();
+
+        assert_eq!(fatal, None);
+        let (final_deletes, final_flushes) = delete_sink.snapshot();
+        assert_eq!(
+            final_deletes,
+            kitty_delete_sequence(&[1, 2, 3], false).unwrap()
+        );
+        assert!(!final_deletes.contains("d=a") && !final_deletes.contains("d=A"));
+        assert!(final_flushes >= 3);
+    }
+
+    #[test]
+    fn startup_with_inline_false_skips_image_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let probed = AtomicBool::new(false);
+        let find = |program: &str| (program == "imsg").then(|| PathBuf::from("/x/bin/imsg"));
+        let started = start_with_probe(
+            dir.path(),
+            &["--local"],
+            Some("[photos]\ninline = false\n"),
+            Platform::Other,
+            &find,
+            &|_| {
+                probed.store(true, Ordering::SeqCst);
+                (Some(Arc::new(FakeImageBackend::new())), TmuxGuard::noop())
+            },
+        )
+        .unwrap();
+        assert!(!probed.load(Ordering::SeqCst));
+        assert!(!started.app.images_enabled());
+        assert!(started.options.previews.is_none());
+    }
+
+    #[test]
+    fn startup_with_inline_true_invokes_probe_and_configures_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let find = |program: &str| (program == "imsg").then(|| PathBuf::from("/x/bin/imsg"));
+
+        let seen_inline = Mutex::new(None);
+        let enabled = start_with_probe(
+            dir.path(),
+            &["--local"],
+            None,
+            Platform::Other,
+            &find,
+            &|inline| {
+                *seen_inline.lock().unwrap() = Some(inline);
+                (Some(Arc::new(FakeImageBackend::new())), TmuxGuard::noop())
+            },
+        )
+        .unwrap();
+        assert_eq!(*seen_inline.lock().unwrap(), Some(true));
+        assert!(enabled.app.images_enabled());
+        assert!(enabled.options.previews.is_some());
+
+        let unsupported = start_with_probe(
+            dir.path(),
+            &["--local"],
+            None,
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert!(!unsupported.app.images_enabled());
+        assert!(unsupported.options.previews.is_none());
+    }
+
+    #[test]
+    fn probe_terminal_with_inline_false_returns_noop() {
+        let (backend, guard) = probe_terminal(false);
+        assert!(backend.is_none());
+        drop(guard);
+    }
+
+    #[test]
+    fn image_worker_skips_stale_generations_and_catches_panics() {
+        let panic_path = PathBuf::from("/tmp/panic.jpg");
+        let ok_path = PathBuf::from("/tmp/ok.jpg");
+        let backend = PanickingImageBackend {
+            inner: FakeImageBackend::new(),
+            panic_path: panic_path.clone(),
+        };
+        let generation = AtomicU64::new(2);
+        let (to_worker, jobs) = mpsc::channel();
+        let (to_window, results) = mpsc::channel();
+
+        to_worker
+            .send(DecodeJob {
+                generation: 1,
+                key: (10, 0),
+                path: ok_path.clone(),
+                target: Size::new(10, 5),
+            })
+            .unwrap();
+        to_worker
+            .send(DecodeJob {
+                generation: 2,
+                key: (11, 0),
+                path: panic_path,
+                target: Size::new(10, 5),
+            })
+            .unwrap();
+        to_worker
+            .send(DecodeJob {
+                generation: 2,
+                key: (12, 0),
+                path: ok_path,
+                target: Size::new(10, 5),
+            })
+            .unwrap();
+        drop(to_worker);
+
+        image_worker(&backend, &generation, &jobs, &to_window);
+        drop(to_window);
+
+        let delivered: Vec<_> = results.iter().collect();
+        assert_eq!(delivered.len(), 2);
+        assert!(matches!(
+            &delivered[0],
+            Input::ImageDecoded(DecodeResult {
+                generation: 2,
+                key: (11, 0),
+                result: Err(err),
+            }) if err.to_string() == "image decoder panicked"
+        ));
+        assert!(matches!(
+            &delivered[1],
+            Input::ImageDecoded(DecodeResult {
+                generation: 2,
+                key: (12, 0),
+                result: Ok(_),
+            })
+        ));
+        assert_eq!(backend.inner.prepare_calls().len(), 1);
+
+        // Exits cleanly when the receiver is already gone.
+        let (to_worker, jobs) = mpsc::channel();
+        let (to_window, results) = mpsc::channel();
+        drop(results);
+        to_worker
+            .send(DecodeJob {
+                generation: 2,
+                key: (13, 0),
+                path: PathBuf::from("/tmp/gone.jpg"),
+                target: Size::new(4, 2),
+            })
+            .unwrap();
+        drop(to_worker);
+        image_worker(&backend, &generation, &jobs, &to_window);
+    }
+
+    #[test]
+    fn narrowing_resize_flushes_kitty_deletes_on_same_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::open(options(Arc::new(FakeImsg::new()), dir.path()));
+
+        let backend = Arc::new(FakeImageBackend::new());
+        let mut app = App::with_images(false, true, Some(ImageStore::new(backend.clone())));
+        app.tz = jiff::tz::TimeZone::UTC;
+        app.clock = crate::test_support::now;
+
+        let (to_window, inputs) = mpsc::channel();
+        let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
+        let (draw_tx, draw_rx) = mpsc::channel();
+        let size = Arc::new(Mutex::new(Size::new(100, 30)));
+        let mut delete_sink = SharedWriter::default();
+        let observed_deletes = delete_sink.clone();
+
+        let driver = {
+            let size = Arc::clone(&size);
+            let backend = Arc::clone(&backend);
+            thread::spawn(move || {
+                wait_draw(&draw_rx, "initial empty frame", |_, _| true);
+
+                let mut att = crate::test_support::photo("resize.jpg");
+                att.preview = tapback_core::session::PreviewState::Ready(PathBuf::from(
+                    "/tmp/resize-photo.jpg",
+                ));
+                let mut msg = crate::test_support::message(10, "hi");
+                msg.attachments.push(att);
+                let conv = crate::test_support::conversation(1, vec![msg]);
+                to_window
+                    .send(Input::Session(Event::Conversation(Some(conv))))
+                    .unwrap();
+
+                let job1 = job_rx.recv_timeout(WAIT).expect("initial decode job");
+                let prepared = backend.prepare(&job1.path, job1.target).unwrap();
+                to_window
+                    .send(Input::ImageDecoded(DecodeResult {
+                        generation: job1.generation,
+                        key: job1.key,
+                        result: Ok(prepared),
+                    }))
+                    .unwrap();
+
+                wait_draw(&draw_rx, "decoded photo rendered", |lines, _| {
+                    lines.iter().any(|row| row.contains('▓'))
+                });
+                assert_eq!(observed_deletes.snapshot().0, "");
+
+                // Narrow without TermEvent::Resize so retransmit_images does not pre-queue deletes:
+                // ensure_max_cols during draw must flush the Kitty delete on that same frame.
+                *size.lock().unwrap() = Size::new(40, 30);
+                to_window
+                    .send(Input::Terminal(TermEvent::FocusLost))
+                    .unwrap();
+
+                let job2 = job_rx.recv_timeout(WAIT).expect("resize decode job");
+                assert!(job2.target.width < job1.target.width);
+                assert_eq!(
+                    observed_deletes.snapshot().0,
+                    kitty_delete_sequence(&[1], false).unwrap()
+                );
+
+                to_window
+                    .send(Input::Session(Event::Ended { fatal: None }))
+                    .unwrap();
+            })
+        };
+
+        let mut terminal = Terminal::new(ObservedBackend {
+            inner: TestBackend::new(100, 30),
+            clears: 0,
+            on_flush: draw_tx,
+            target_size: Some(size),
+        })
+        .unwrap();
+        let fatal = run(
+            &mut terminal,
+            &mut app,
+            &inputs,
+            &session,
+            Some(&job_tx),
+            &mut delete_sink,
+        )
+        .unwrap();
+        driver.join().unwrap();
+        assert_eq!(fatal, None);
     }
 }

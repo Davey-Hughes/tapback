@@ -7,7 +7,8 @@ use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use tapback_core::session::{
-    AttachmentKind, AttachmentView, Body, MessageView, ReactionCount, ReplyView, SendState,
+    AttachmentKind, AttachmentView, Body, MessageView, PreviewState, ReactionCount, ReplyView,
+    SendState,
 };
 use textwrap::WordSeparator;
 use textwrap::core::Word;
@@ -29,6 +30,18 @@ const EDITED: &str = "(edited)";
 /// right-aligned, to sit under the right edge of the message.
 #[must_use]
 pub fn wrap_message(view: &MessageView, width: u16, group: bool) -> Vec<Line<'static>> {
+    wrap_message_with(view, width, group, false, |_| false)
+}
+
+/// Like [`wrap_message`], with inline photo captions reflecting preview state and any local decode
+/// failure reported by `decode_failed`.
+pub(crate) fn wrap_message_with(
+    view: &MessageView,
+    width: u16,
+    group: bool,
+    inline: bool,
+    decode_failed: impl Fn(usize) -> bool,
+) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
     if let Some(name) = shown_sender(view, group) {
@@ -54,7 +67,10 @@ pub fn wrap_message(view: &MessageView, width: u16, group: bool) -> Vec<Line<'st
     lines.extend(
         view.attachments
             .iter()
-            .map(|attachment| Line::styled(placeholder(attachment, width), PLACEHOLDER)),
+            .enumerate()
+            .map(|(index, attachment)| {
+                caption_line(attachment, width, inline, decode_failed(index))
+            }),
     );
     lines.extend(body);
     let mut under = reaction_lines(&view.reactions, width);
@@ -165,24 +181,50 @@ fn split(line: &str, width: usize) -> Vec<String> {
     pieces
 }
 
-/// The placeholder line of an attachment. A name too long for the line is cut so that the size
-/// still shows.
-fn placeholder(attachment: &AttachmentView, width: usize) -> String {
+/// One attachment's caption line at `width` cells. When `inline` is true, photos show their
+/// preview status after the size; a name too long for the line is cut before the size and status
+/// suffix.
+#[must_use]
+pub fn caption_line(
+    attachment: &AttachmentView,
+    width: usize,
+    inline: bool,
+    decode_failed: bool,
+) -> Line<'static> {
     let kind = match attachment.kind {
-        AttachmentKind::Missing => return cut("[attachment missing]", width),
+        AttachmentKind::Missing => {
+            return Line::styled(cut("[attachment missing]", width), PLACEHOLDER);
+        }
         AttachmentKind::Photo => "photo",
         AttachmentKind::File => "file",
     };
+    let status = if inline && attachment.kind == AttachmentKind::Photo {
+        if decode_failed {
+            " · couldn't load"
+        } else {
+            match attachment.preview {
+                PreviewState::None => " · click to load",
+                PreviewState::Loading => " · loading…",
+                PreviewState::Ready(_) => "",
+                PreviewState::Failed(_) => " · couldn't load",
+            }
+        }
+    } else {
+        ""
+    };
     let name = one_line(&attachment.name);
     let head = format!("[{kind} ");
-    let tail = attachment
-        .bytes
-        .map_or_else(|| "]".to_owned(), |bytes| format!(" · {}]", size(bytes)));
+    let tail = match attachment.bytes {
+        Some(bytes) => format!(" · {}{status}]", size(bytes)),
+        None => format!("{status}]"),
+    };
     let room = width.saturating_sub(cells(&head) + cells(&tail));
-    if room == 0 {
-        return cut(&format!("{head}{name}{tail}"), width);
-    }
-    format!("{head}{}{tail}", cut(&name, room))
+    let text = if room == 0 {
+        cut(&format!("{head}{name}{tail}"), width)
+    } else {
+        format!("{head}{}{tail}", cut(&name, room))
+    };
+    Line::styled(text, PLACEHOLDER)
 }
 
 /// Reactions as emoji with counts, two spaces apart, a reaction never split across lines.
@@ -327,6 +369,8 @@ fn clean(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use ratatui::layout::Alignment;
     use ratatui::style::Modifier;
     use ratatui::text::Line;
@@ -334,7 +378,7 @@ mod tests {
         AttachmentKind, AttachmentView, Body, PreviewState, ReactionCount, ReplyView, SendState,
     };
 
-    use super::{cells, cut, line_cells, placeholder_lines, size, wrap_message};
+    use super::{caption_line, cells, cut, line_cells, placeholder_lines, size, wrap_message};
     use crate::test_support::{message, mine};
 
     fn text(lines: &[Line]) -> Vec<String> {
@@ -593,5 +637,107 @@ mod tests {
             text(&wrap_message(&view, 40, true)),
             ["Avery Example", "tab here", "next [1m"]
         );
+    }
+
+    #[test]
+    fn captions_reflect_inline_preview_states() {
+        let mut photo = attachment(AttachmentKind::Photo, "IMG_0001.HEIC", Some(2_100_000));
+        let line_text = |att: &AttachmentView, width, inline, decode_failed| {
+            text(&[caption_line(att, width, inline, decode_failed)])
+                .into_iter()
+                .next()
+                .unwrap()
+        };
+
+        assert_eq!(
+            line_text(&photo, 60, true, false),
+            "[photo IMG_0001.HEIC · 2.1 MB · click to load]"
+        );
+
+        photo.preview = PreviewState::Loading;
+        assert_eq!(
+            line_text(&photo, 60, true, false),
+            "[photo IMG_0001.HEIC · 2.1 MB · loading…]"
+        );
+
+        photo.preview = PreviewState::Ready(PathBuf::from("/tmp/p.jpg"));
+        assert_eq!(
+            line_text(&photo, 60, true, false),
+            "[photo IMG_0001.HEIC · 2.1 MB]"
+        );
+        assert_eq!(
+            line_text(&photo, 60, true, true),
+            "[photo IMG_0001.HEIC · 2.1 MB · couldn't load]"
+        );
+
+        photo.preview = PreviewState::Failed("sips failed".to_owned());
+        assert_eq!(
+            line_text(&photo, 60, true, false),
+            "[photo IMG_0001.HEIC · 2.1 MB · couldn't load]"
+        );
+
+        // Without size.
+        let mut no_size = attachment(AttachmentKind::Photo, "pic.jpg", None);
+        assert_eq!(
+            line_text(&no_size, 40, true, false),
+            "[photo pic.jpg · click to load]"
+        );
+        no_size.preview = PreviewState::Loading;
+        assert_eq!(
+            line_text(&no_size, 40, true, false),
+            "[photo pic.jpg · loading…]"
+        );
+        no_size.preview = PreviewState::Ready(PathBuf::from("/tmp/u.jpg"));
+        assert_eq!(line_text(&no_size, 40, true, false), "[photo pic.jpg]");
+        assert_eq!(
+            line_text(&no_size, 40, true, true),
+            "[photo pic.jpg · couldn't load]"
+        );
+
+        // Long names truncate before size and suffix.
+        let mut long = attachment(
+            AttachmentKind::Photo,
+            &format!("{}.jpg", "a".repeat(40)),
+            Some(2_100_000),
+        );
+        assert_eq!(
+            line_text(&long, 38, true, false),
+            "[photo aaaa… · 2.1 MB · click to load]"
+        );
+        long.preview = PreviewState::Loading;
+        assert_eq!(
+            line_text(&long, 34, true, false),
+            "[photo aaaaa… · 2.1 MB · loading…]"
+        );
+        long.preview = PreviewState::Failed("err".to_owned());
+        assert_eq!(
+            line_text(&long, 40, true, false),
+            "[photo aaaaaa… · 2.1 MB · couldn't load]"
+        );
+
+        // inline = false and non-photo attachments keep exact v1 placeholders.
+        for preview in [
+            PreviewState::None,
+            PreviewState::Loading,
+            PreviewState::Ready(PathBuf::from("/tmp/p.jpg")),
+            PreviewState::Failed("err".to_owned()),
+        ] {
+            photo.preview = preview;
+            assert_eq!(
+                line_text(&photo, 60, false, false),
+                "[photo IMG_0001.HEIC · 2.1 MB]"
+            );
+            assert_eq!(
+                line_text(&photo, 60, false, true),
+                "[photo IMG_0001.HEIC · 2.1 MB]"
+            );
+        }
+        let file = attachment(AttachmentKind::File, "notes.pdf", Some(120_000));
+        assert_eq!(
+            line_text(&file, 60, true, true),
+            "[file notes.pdf · 120 KB]"
+        );
+        let missing = attachment(AttachmentKind::Missing, "gone.png", Some(5));
+        assert_eq!(line_text(&missing, 60, true, true), "[attachment missing]");
     }
 }

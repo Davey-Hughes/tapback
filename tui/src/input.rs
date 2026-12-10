@@ -5,7 +5,9 @@ use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
-use tapback_core::session::{Action, Body, LinkState, MessageKey, MessageView, SendState};
+use tapback_core::session::{
+    Action, AttachmentKind, Body, LinkState, MessageKey, MessageView, PreviewState, SendState,
+};
 
 use crate::app::{App, Focus};
 use crate::compose::Draft;
@@ -31,6 +33,10 @@ impl App {
             Event::Mouse(mouse) => self.on_mouse(*mouse),
             Event::Paste(text) => {
                 self.paste(text);
+                Vec::new()
+            }
+            Event::FocusGained | Event::Resize(..) => {
+                self.retransmit_images();
                 Vec::new()
             }
             _ => Vec::new(),
@@ -82,6 +88,10 @@ impl App {
         match (key.code, self.focus) {
             (KeyCode::Char('c'), _) if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.quit = true;
+            }
+            (KeyCode::Char('l'), _) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.retransmit_images();
+                self.clear_screen = true;
             }
             (KeyCode::Tab, _) => self.focus = self.focus.next(),
             (KeyCode::BackTab, _) => self.focus = self.focus.previous(),
@@ -188,6 +198,7 @@ impl App {
         let text = draft.take();
         // The message shows at once at the bottom, as sending.
         self.scroll_from_bottom = 0;
+        self.scroll_anchor = None;
         vec![Action::SendText { text }]
     }
 
@@ -236,6 +247,7 @@ impl App {
             (Some(cursor), Toward::Bottom) => (cursor + 1).min(last),
         });
         self.reveal_cursor = true;
+        self.scroll_anchor = None;
     }
 
     fn selected(&self) -> Option<&MessageView> {
@@ -245,6 +257,37 @@ impl App {
             .get(self.message_cursor?)
     }
 
+    /// Chooses whether activating attachment `index` on `message_id` fetches an inline preview or
+    /// opens the original attachment in the external viewer.
+    #[must_use]
+    pub fn activate_attachment(&self, message_id: i64, index: usize) -> Vec<Action> {
+        let attachment = self
+            .conversation
+            .as_ref()
+            .and_then(|conversation| {
+                conversation
+                    .messages
+                    .iter()
+                    .find(|message| message.key == MessageKey::Row(message_id))
+            })
+            .and_then(|message| message.attachments.get(index));
+        let action = match attachment {
+            Some(att)
+                if self.images_enabled()
+                    && att.kind == AttachmentKind::Photo
+                    && !self
+                        .images
+                        .as_ref()
+                        .is_some_and(|images| images.failed((message_id, index)))
+                    && matches!(att.preview, PreviewState::None | PreviewState::Loading) =>
+            {
+                Action::LoadPreview { message_id, index }
+            }
+            _ => Action::OpenAttachment { message_id, index },
+        };
+        vec![action]
+    }
+
     fn open_attachment(&self, index: usize) -> Vec<Action> {
         match self.selected() {
             // Only a row imsg stored has attachments; a send still on its way has none.
@@ -252,10 +295,7 @@ impl App {
                 key: MessageKey::Row(message_id),
                 attachments,
                 ..
-            }) if index < attachments.len() => vec![Action::OpenAttachment {
-                message_id: *message_id,
-                index,
-            }],
+            }) if index < attachments.len() => self.activate_attachment(*message_id, index),
             _ => Vec::new(),
         }
     }
@@ -304,6 +344,7 @@ impl App {
     }
 
     fn scroll_messages(&mut self, toward: Toward, rows: u16) {
+        self.scroll_anchor = None;
         // Drawing clamps the scroll to the conversation's height.
         self.scroll_from_bottom = match toward {
             Toward::Top => self.scroll_from_bottom.saturating_add(rows),
@@ -363,12 +404,16 @@ impl App {
             self.message_cursor = Some(index);
             self.focus = Focus::Messages;
         }
+        if let Some(&(_, message_id, index)) = self.areas.photos.iter().find(|(rect, ..)| hit(rect))
+        {
+            return vec![Action::OpenAttachment { message_id, index }];
+        }
         self.areas
             .placeholders
             .iter()
             .find(|(rect, ..)| hit(rect))
             .map_or_else(Vec::new, |&(_, message_id, index)| {
-                vec![Action::OpenAttachment { message_id, index }]
+                self.activate_attachment(message_id, index)
             })
     }
 }
@@ -419,6 +464,7 @@ pub fn acts_on(event: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use std::ops::RangeInclusive;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use ratatui::crossterm::event::{
@@ -427,14 +473,17 @@ mod tests {
     };
     use ratatui::layout::Rect;
     use tapback_core::session::{
-        Action, ConversationView, Event as SessionEvent, FailReason, LinkState, MessageKey,
-        MessageView, SendState,
+        Action, AttachmentKind, AttachmentView, ConversationView, Event as SessionEvent,
+        FailReason, LinkState, MessageKey, MessageView, PreviewState, SendState,
     };
 
     use super::acts_on;
     use crate::app::{App, Focus};
     use crate::compose::Draft;
-    use crate::test_support::{app, chat, conversation, draw, message, mine, photo, screen};
+    use crate::test_support::{
+        app, app_with_images, chat, conversation, draw, finish_decodes, finish_jobs, message, mine,
+        photo, screen,
+    };
 
     fn key(code: KeyCode) -> Event {
         with(code, KeyModifiers::NONE)
@@ -1310,5 +1359,244 @@ mod tests {
         assert_eq!(shown(&mut app, &view), [Action::Seen { chat_id: 1 }]);
         presses(&mut app, KeyCode::Up, 40);
         assert_eq!(shown(&mut app, &view), []);
+    }
+
+    fn placeholder_for(app: &App, msg_id: i64, idx: usize) -> Rect {
+        app.areas
+            .placeholders
+            .iter()
+            .find(|&&(_, id, i)| id == msg_id && i == idx)
+            .map_or_else(
+                || panic!("missing placeholder ({msg_id}, {idx})"),
+                |&(rect, ..)| rect,
+            )
+    }
+
+    #[test]
+    fn click_and_keys_load_or_open_by_preview_state() {
+        let ready_path = PathBuf::from("/tmp/ready.jpg");
+        let decode_bad = PathBuf::from("/tmp/decode_bad.jpg");
+
+        let mut p_none = photo("none.jpg");
+        p_none.preview = PreviewState::None;
+        let mut p_loading = photo("loading.jpg");
+        p_loading.preview = PreviewState::Loading;
+        let mut p_ready = photo("ready.jpg");
+        p_ready.preview = PreviewState::Ready(ready_path);
+        let mut p_failed = photo("failed.jpg");
+        p_failed.preview = PreviewState::Failed("sips failed".to_owned());
+        let mut p_decode_err = photo("decode_err.jpg");
+        p_decode_err.preview = PreviewState::Ready(decode_bad.clone());
+
+        let mut m10 = message(10, "pair one");
+        m10.attachments = vec![p_none, p_loading];
+        let mut m11 = message(11, "pair two");
+        m11.attachments = vec![p_ready, p_failed];
+        let mut m12 = message(12, "decode error");
+        m12.attachments = vec![p_decode_err];
+
+        let (mut app, backend) = app_with_images();
+        backend.set_prepare_error(&decode_bad, "bad scan");
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        app.on_session(SessionEvent::Chats(vec![chat(1, "Avery Example")]));
+        open(&mut app, 1, vec![m10, m11, m12]);
+        finish_decodes(&mut app, &backend);
+        draw(&mut app, 100, 40);
+
+        let load = |message_id, index| [Action::LoadPreview { message_id, index }];
+        let open_att = |message_id, index| [Action::OpenAttachment { message_id, index }];
+
+        // None -> LoadPreview; Loading -> LoadPreview; Ready -> OpenAttachment; Failed -> OpenAttachment.
+        assert_eq!(
+            app.on_input(&click(placeholder_for(&app, 10, 0))),
+            load(10, 0)
+        );
+        assert_eq!(
+            app.on_input(&click(placeholder_for(&app, 10, 1))),
+            load(10, 1)
+        );
+        assert_eq!(
+            app.on_input(&click(placeholder_for(&app, 11, 0))),
+            open_att(11, 0)
+        );
+        assert_eq!(
+            app.on_input(&click(placeholder_for(&app, 11, 1))),
+            open_att(11, 1)
+        );
+        assert_eq!(
+            app.on_input(&click(placeholder_for(&app, 12, 0))),
+            open_att(12, 0)
+        );
+
+        let photo_rect = app
+            .areas
+            .photos
+            .iter()
+            .find(|&&(_, id, i)| id == 11 && i == 0)
+            .map_or_else(|| panic!("ready photo hit area"), |&(rect, ..)| rect);
+        assert_eq!(app.on_input(&click(photo_rect)), open_att(11, 0));
+
+        app.focus = Focus::Messages;
+        for (cursor, code, expected) in [
+            (0, KeyCode::Enter, load(10, 0)),
+            (0, KeyCode::Char('1'), load(10, 0)),
+            (0, KeyCode::Char('2'), load(10, 1)),
+            (1, KeyCode::Enter, open_att(11, 0)),
+            (1, KeyCode::Char('1'), open_att(11, 0)),
+            (1, KeyCode::Char('2'), open_att(11, 1)),
+            (2, KeyCode::Enter, open_att(12, 0)),
+            (2, KeyCode::Char('1'), open_att(12, 0)),
+        ] {
+            app.message_cursor = Some(cursor);
+            assert_eq!(press(&mut app, code), expected, "{cursor} {code:?}");
+        }
+    }
+
+    #[test]
+    fn non_photo_and_disabled_images_always_open_attachment() {
+        let mut p_none = photo("none.jpg");
+        p_none.preview = PreviewState::None;
+        let mut p_loading = photo("loading.jpg");
+        p_loading.preview = PreviewState::Loading;
+        let file = AttachmentView {
+            kind: AttachmentKind::File,
+            name: "doc.pdf".to_owned(),
+            bytes: Some(100),
+            preview: PreviewState::None,
+        };
+        let missing = AttachmentView {
+            kind: AttachmentKind::Missing,
+            name: "gone.jpg".to_owned(),
+            bytes: None,
+            preview: PreviewState::None,
+        };
+        let mut m10 = message(10, "mixed");
+        m10.attachments = vec![p_none, p_loading, file, missing];
+
+        let (mut app, _) = app_with_images();
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        app.on_session(SessionEvent::Chats(vec![chat(1, "Avery Example")]));
+        open(&mut app, 1, vec![m10.clone()]);
+        draw(&mut app, 100, 30);
+
+        let open_att = |index| {
+            [Action::OpenAttachment {
+                message_id: 10,
+                index,
+            }]
+        };
+        assert_eq!(
+            app.on_input(&click(placeholder_for(&app, 10, 2))),
+            open_att(2)
+        );
+        assert_eq!(
+            app.on_input(&click(placeholder_for(&app, 10, 3))),
+            open_att(3)
+        );
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(0);
+        assert_eq!(press(&mut app, KeyCode::Char('3')), open_att(2));
+        assert_eq!(press(&mut app, KeyCode::Char('4')), open_att(3));
+
+        // With images disabled (`images = None`), None / Loading photos open the original directly.
+        let mut plain = connected();
+        open(&mut plain, 1, vec![m10]);
+        draw(&mut plain, 100, 20);
+        assert_eq!(
+            plain.on_input(&click(placeholder_for(&plain, 10, 0))),
+            open_att(0)
+        );
+        assert_eq!(
+            plain.on_input(&click(placeholder_for(&plain, 10, 1))),
+            open_att(1)
+        );
+        plain.focus = Focus::Messages;
+        plain.message_cursor = Some(0);
+        assert_eq!(press(&mut plain, KeyCode::Enter), open_att(0));
+        assert_eq!(press(&mut plain, KeyCode::Char('2')), open_att(1));
+    }
+
+    #[test]
+    fn focus_gain_resize_and_ctrl_l_retransmit_images() {
+        let (mut app, backend) = app_with_images();
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        app.on_session(SessionEvent::Chats(vec![chat(1, "Avery Example")]));
+        let mut msg = message(10, "photo");
+        let mut att = photo("a.jpg");
+        att.preview = PreviewState::Ready(PathBuf::from("/tmp/a.jpg"));
+        msg.attachments = vec![att];
+        open(&mut app, 1, vec![msg]);
+
+        // Decode and draw once so the image has been transmitted.
+        finish_decodes(&mut app, &backend);
+        draw(&mut app, 100, 25);
+        assert_eq!(app.take_decode_jobs(), []);
+        assert_eq!(app.take_kitty_deletes(), None);
+        assert!(!app.take_clear_screen());
+
+        // FocusGained retransmits and emits kitty deletes.
+        assert_eq!(app.on_input(&Event::FocusGained), []);
+        let jobs = app.take_decode_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert!(app.take_kitty_deletes().is_some());
+        assert!(!app.take_clear_screen());
+
+        // Re-decode & draw, then Resize retransmits and emits kitty deletes.
+        finish_jobs(&mut app, &backend, jobs);
+        draw(&mut app, 100, 25);
+        assert_eq!(app.on_input(&Event::Resize(100, 26)), []);
+        assert_eq!(app.take_decode_jobs().len(), 1);
+        assert!(app.take_kitty_deletes().is_some());
+        assert!(!app.take_clear_screen());
+
+        // Ctrl-L retransmits, emits kitty deletes, and sets clear_screen in every focus.
+        let ctrl_l = with(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        for focus in [Focus::List, Focus::Messages, Focus::Compose] {
+            app.focus = focus;
+            if focus == Focus::Compose {
+                typed(&mut app, "hi");
+            }
+            // Queue a decode and draw before Ctrl-L so a transmitted kitty ID exists.
+            app.retransmit_images();
+            finish_decodes(&mut app, &backend);
+            draw(&mut app, 100, 25);
+            let _ = app.take_kitty_deletes();
+
+            assert_eq!(app.on_input(&ctrl_l), [], "{focus:?}");
+            assert_eq!(app.take_decode_jobs().len(), 1, "{focus:?}");
+            assert!(app.take_kitty_deletes().is_some(), "{focus:?}");
+            assert!(app.take_clear_screen(), "{focus:?}");
+            assert!(!app.take_clear_screen(), "{focus:?}");
+            if focus == Focus::Compose {
+                assert_eq!(draft(&app, 1), "hi");
+            }
+        }
+    }
+
+    #[test]
+    fn user_scroll_cursor_and_send_clear_scroll_anchor() {
+        let mut app = connected();
+        open(&mut app, 1, lines(1..=30));
+        draw(&mut app, 80, 20);
+
+        app.scroll_anchor = Some((MessageKey::Row(15), 0));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.scroll_anchor, None);
+
+        app.scroll_anchor = Some((MessageKey::Row(15), 0));
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.scroll_anchor, None);
+
+        app.scroll_anchor = Some((MessageKey::Row(15), 0));
+        app.focus = Focus::Compose;
+        typed(&mut app, "hello");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendText {
+                text: "hello".to_owned()
+            }]
+        );
+        assert_eq!(app.scroll_anchor, None);
     }
 }

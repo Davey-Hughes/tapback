@@ -7,17 +7,20 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use tapback_core::session::{
-    AttachmentState, ChatView, ConversationView, FailReason, LinkState, MessageKey, Notice,
+    AttachmentKind, AttachmentState, Body, ChatView, ConversationView, FailReason, LinkState,
+    MessageKey, Notice,
 };
 
-use crate::app::{Activity, App, Areas, Focus};
+use crate::app::{Activity, ActivityState, App, Areas, Focus};
+use crate::images::{ImageStore, MAX_IMAGE_COLS, PhotoKey, visible_image_rect};
 use crate::wrap::{
     cells, cut, graphemes, line_cells, one_line, placeholder_lines, size, wrap_message,
+    wrap_message_with,
 };
 
 /// The most rows the compose box grows to; a longer draft scrolls inside it.
@@ -178,6 +181,8 @@ struct Row {
     width: u16,
     /// The attachment a placeholder row opens: its message's id and its index on the message.
     opens: Option<(i64, usize)>,
+    /// Reserved blank row belonging to an inline photo (never reversed by `SELECTED`).
+    is_image: bool,
 }
 
 impl Row {
@@ -187,15 +192,24 @@ impl Row {
             x: 0,
             width,
             opens: None,
+            is_image: false,
         }
     }
+}
+
+/// A laid-out inline photo slot and the row range it occupies beneath its caption.
+struct PhotoSlot {
+    key: PhotoKey,
+    rows: Range<usize>,
+    x: u16,
+    size: Size,
 }
 
 fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     let reveal = std::mem::take(&mut app.reveal_cursor);
     let focused = app.focus == Focus::Messages;
     let Some(conversation) = &app.conversation else {
-        app.newest_drawn = None;
+        app.scroll_anchor = None;
         frame.render_widget(pane(None, focused), area);
         return;
     };
@@ -208,27 +222,18 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let (rows, spans) = conversation_rows(conversation, inner.width, &app.tz);
+    if let Some(images) = &mut app.images {
+        images.ensure_max_cols(MAX_IMAGE_COLS.min(inner.width));
+    }
+    let (rows, spans, photos) =
+        conversation_rows(conversation, inner.width, &app.tz, app.images.as_ref());
     let height = usize::from(inner.height);
     let total = rows.len();
-    // The scroll counts rows up from the newest, so rows that came in below would push a view
-    // scrolled up away from what is being read: it moves up by them instead. A view at the
-    // bottom follows new messages.
-    let arrived = app
-        .newest_drawn
-        .filter(|_| app.scroll_from_bottom > 0)
-        .and_then(|key| conversation.messages.iter().position(|m| m.key == key))
-        .and_then(|index| spans.get(index))
-        .map_or(0, |span| total - span.end);
-    app.newest_drawn = conversation.messages.last().map(|message| message.key);
-    let mut scroll =
-        (usize::from(app.scroll_from_bottom) + arrived).min(total.saturating_sub(height));
-    if reveal && let Some(span) = app.message_cursor.and_then(|index| spans.get(index)) {
-        scroll = revealing(span, total, height, scroll);
-    }
+    let scroll = compute_scroll(app, conversation, &spans, total, height, reveal);
     app.scroll_from_bottom = to_u16(scroll);
     let bottom = total - scroll;
     let top = bottom.saturating_sub(height);
+    app.scroll_anchor = top_scroll_anchor(conversation, &spans, top, scroll);
     // Bottom-anchored: a conversation shorter than the pane sits on its lower edge.
     let first_y = inner.bottom() - to_u16(bottom - top);
     let selected = app
@@ -243,7 +248,7 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
             1,
         );
         frame.render_widget(&row.line, rect);
-        if selected.is_some_and(|span| span.contains(&index)) {
+        if !row.is_image && selected.is_some_and(|span| span.contains(&index)) {
             frame.buffer_mut().set_style(rect, SELECTED);
         }
         if let Some((message_id, attachment)) = row.opens {
@@ -254,6 +259,7 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
             app.areas.placeholders.push((hit, message_id, attachment));
         }
     }
+    draw_photos(app, frame, inner, first_y, top, bottom, &photos);
     for (index, span) in spans.iter().enumerate() {
         let (from, to) = (span.start.max(top), span.end.min(bottom));
         if from < to {
@@ -270,6 +276,87 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         .is_some_and(|span| span.start >= top && span.start < bottom);
 }
 
+fn compute_scroll(
+    app: &App,
+    conversation: &ConversationView,
+    spans: &[Range<usize>],
+    total: usize,
+    height: usize,
+    reveal: bool,
+) -> usize {
+    // When scrolled up, preserve the anchored top message's screen row across photo loads and
+    // arrivals above or below; at the bottom (`scroll_from_bottom == 0`), follow new messages.
+    let mut scroll = if app.scroll_from_bottom > 0
+        && let Some((key, delta)) = app.scroll_anchor
+        && let Some(index) = conversation.messages.iter().position(|m| m.key == key)
+        && let Some(span) = spans.get(index)
+    {
+        let start = isize::try_from(span.start).unwrap_or(isize::MAX);
+        let anchored_top = usize::try_from(start.saturating_add(delta)).unwrap_or(0);
+        total.saturating_sub(anchored_top.saturating_add(height))
+    } else {
+        usize::from(app.scroll_from_bottom)
+    }
+    .min(total.saturating_sub(height));
+    if reveal && let Some(span) = app.message_cursor.and_then(|index| spans.get(index)) {
+        scroll = revealing(span, total, height, scroll);
+    }
+    scroll
+}
+
+fn top_scroll_anchor(
+    conversation: &ConversationView,
+    spans: &[Range<usize>],
+    top: usize,
+    scroll: usize,
+) -> Option<(MessageKey, isize)> {
+    if scroll == 0 {
+        return None;
+    }
+    let (index, span) = spans.iter().enumerate().find(|(_, span)| span.end > top)?;
+    let key = conversation.messages.get(index)?.key;
+    let top = isize::try_from(top).ok()?;
+    let start = isize::try_from(span.start).ok()?;
+    Some((key, top - start))
+}
+
+fn draw_photos(
+    app: &mut App,
+    frame: &mut Frame,
+    inner: Rect,
+    first_y: u16,
+    top: usize,
+    bottom: usize,
+    photos: &[PhotoSlot],
+) {
+    let Some(images) = &mut app.images else {
+        return;
+    };
+    let buf_area = *frame.buffer_mut().area();
+    let Ok(top_offset) = isize::try_from(first_y.saturating_sub(inner.y)) else {
+        return;
+    };
+    for slot in photos {
+        if slot.rows.end <= top || slot.rows.start >= bottom {
+            continue;
+        }
+        let Some(rel_y) = isize::try_from(slot.rows.start)
+            .ok()
+            .zip(isize::try_from(top).ok())
+            .and_then(|(start, top)| i16::try_from(top_offset + (start - top)).ok())
+        else {
+            continue;
+        };
+        let Ok(x) = i16::try_from(slot.x) else {
+            continue;
+        };
+        if let Some(rect) = visible_image_rect(inner, (x, rel_y), slot.size, buf_area) {
+            images.render(slot.key, inner, (x, rel_y), frame.buffer_mut());
+            app.areas.photos.push((rect, slot.key.0, slot.key.1));
+        }
+    }
+}
+
 /// The scroll that puts the rows `span` on screen, or its first rows when it is taller than the
 /// pane, moving the view no further than that takes.
 fn revealing(span: &Range<usize>, total: usize, height: usize, scroll: usize) -> usize {
@@ -284,14 +371,17 @@ fn revealing(span: &Range<usize>, total: usize, height: usize, scroll: usize) ->
     }
 }
 
-/// The conversation's rows at `width` cells, oldest first, and the rows each message takes.
+/// The conversation's rows at `width` cells, oldest first, and the rows each message and inline
+/// photo take.
 fn conversation_rows(
     conversation: &ConversationView,
     width: u16,
     tz: &TimeZone,
-) -> (Vec<Row>, Vec<Range<usize>>) {
+    images: Option<&ImageStore>,
+) -> (Vec<Row>, Vec<Range<usize>>, Vec<PhotoSlot>) {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(conversation.messages.len());
+    let mut photos = Vec::new();
     if conversation.loading_older {
         let loading = cut("loading older messages…", usize::from(width));
         rows.push(Row::across(Line::styled(loading, HINT).centered(), width));
@@ -309,48 +399,116 @@ fn conversation_rows(
             rows.push(Row::across(separator(day, width), width));
             last_day = Some(day);
         }
-        let mut lines = wrap_message(message, wrap_width, conversation.is_group);
-        // A message always has a row, so a cursor on it has somewhere to be.
-        if lines.is_empty() {
-            lines.push(Line::default());
+        let span = push_message_rows(
+            message,
+            width,
+            wrap_width,
+            conversation.is_group,
+            images,
+            &mut rows,
+            &mut photos,
+        );
+        spans.push(span);
+    }
+    (rows, spans, photos)
+}
+
+fn push_message_rows(
+    message: &tapback_core::session::MessageView,
+    width: u16,
+    wrap_width: u16,
+    is_group: bool,
+    images: Option<&ImageStore>,
+    rows: &mut Vec<Row>,
+    photos: &mut Vec<PhotoSlot>,
+) -> Range<usize> {
+    let message_id = match message.key {
+        MessageKey::Row(id) => Some(id),
+        MessageKey::Local(_) => None,
+    };
+    let mut lines = if let Some(store) = images {
+        wrap_message_with(message, wrap_width, is_group, true, |idx| {
+            message_id.is_some_and(|id| store.failed((id, idx)))
+        })
+    } else {
+        wrap_message(message, wrap_width, is_group)
+    };
+    // A message always has a row, so a cursor on it has somewhere to be.
+    if lines.is_empty() {
+        lines.push(Line::default());
+    }
+    let placeholders = placeholder_lines(message, is_group);
+    let right_aligned = |line: &Line| line.alignment == Some(Alignment::Right);
+    let text_max = lines
+        .iter()
+        .filter(|line| !right_aligned(line))
+        .map(line_cells)
+        .max()
+        .unwrap_or(0);
+    let photo_size = |index: usize| -> Option<Size> {
+        let id = message_id?;
+        let att = message.attachments.get(index)?;
+        if att.kind != AttachmentKind::Photo {
+            return None;
         }
-        let placeholders = placeholder_lines(message, conversation.is_group);
-        let right_aligned = |line: &Line| line.alignment == Some(Alignment::Right);
-        let block = lines
-            .iter()
-            .filter(|line| !right_aligned(line))
-            .map(line_cells)
+        let size = images?.reserved_size((id, index))?;
+        (size.width > 0 && size.height > 0).then_some(size)
+    };
+    let image_max = if message.body == Body::Unsent {
+        0
+    } else {
+        (0..message.attachments.len())
+            .filter_map(photo_size)
+            .map(|size| usize::from(size.width))
             .max()
-            .unwrap_or(0);
-        let block_x = if message.from_me {
-            usize::from(width).saturating_sub(block)
+            .unwrap_or(0)
+    };
+    let block = text_max.max(image_max).min(usize::from(width));
+    let block_x = if message.from_me {
+        usize::from(width).saturating_sub(block)
+    } else {
+        0
+    };
+    let start = rows.len();
+    for (number, line) in lines.into_iter().enumerate() {
+        let (x, line_width) = if right_aligned(&line) {
+            let wide = line_cells(&line);
+            (usize::from(width).saturating_sub(wide), wide)
         } else {
-            0
+            (block_x, block)
         };
-        let start = rows.len();
-        for (number, line) in lines.into_iter().enumerate() {
-            let (x, line_width) = if right_aligned(&line) {
-                let wide = line_cells(&line);
-                (usize::from(width).saturating_sub(wide), wide)
-            } else {
-                (block_x, block)
-            };
-            let opens = match message.key {
-                MessageKey::Row(id) if placeholders.contains(&number) => {
-                    Some((id, number - placeholders.start))
-                }
-                _ => None,
-            };
-            rows.push(Row {
-                line,
-                x: to_u16(x),
-                width: to_u16(line_width),
-                opens,
+        let opens = message_id
+            .filter(|_| placeholders.contains(&number))
+            .map(|id| (id, number - placeholders.start));
+        rows.push(Row {
+            line,
+            x: to_u16(x),
+            width: to_u16(line_width),
+            opens,
+            is_image: false,
+        });
+        if let Some((id, index)) = opens
+            && let Some(size) = photo_size(index)
+        {
+            let img_start = rows.len();
+            for _ in 0..size.height {
+                rows.push(Row {
+                    line: Line::default(),
+                    x: to_u16(block_x),
+                    width: to_u16(block),
+                    opens: None,
+                    is_image: true,
+                });
+            }
+            photos.push(PhotoSlot {
+                key: (id, index),
+                rows: img_start..rows.len(),
+                x: to_u16(block_x),
+                size,
             });
         }
-        spans.push(start..rows.len());
     }
-    (rows, spans)
+    start..rows.len()
 }
 
 fn separator(day: Date, width: u16) -> Line<'static> {
@@ -583,40 +741,51 @@ fn notice_text(notice: Notice) -> &'static str {
 fn activity_text(activity: &Activity) -> String {
     let name = one_line(&activity.name);
     match &activity.state {
-        AttachmentState::Fetching { done: 0, .. } => format!("opening {name}…"),
-        AttachmentState::Fetching {
+        ActivityState::Attachment(AttachmentState::Fetching { done: 0, .. }) => {
+            format!("opening {name}…")
+        }
+        ActivityState::Attachment(AttachmentState::Fetching {
             done,
             total: Some(total),
-        } if *total > 0 => {
+        }) if *total > 0 => {
             let percent = (done.saturating_mul(100) / total).min(100);
             format!("copying {name} {percent}%")
         }
-        AttachmentState::Fetching { done, .. } => format!("copying {name} {}", size(*done)),
-        AttachmentState::Opened => format!("opened {name}"),
-        AttachmentState::Failed(error) => format!("{name}: {error}"),
+        ActivityState::Attachment(AttachmentState::Fetching { done, .. }) => {
+            format!("copying {name} {}", size(*done))
+        }
+        ActivityState::Attachment(AttachmentState::Opened) => format!("opened {name}"),
+        ActivityState::Attachment(AttachmentState::Failed(error)) => format!("{name}: {error}"),
+        ActivityState::PreviewFailed(reason) => format!("{name}: {}", one_line(reason)),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use jiff::tz::{self, TimeZone};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{
+        Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    };
     use ratatui::layout::{Margin, Position, Rect};
     use ratatui::style::Modifier;
     use tapback_core::attach::AttachError;
     use tapback_core::session::{
-        AttachmentKind, AttachmentState, AttachmentView, Event, FailReason, LinkState, Notice,
-        PreviewState, ReactionCount, SendState,
+        Action, AttachmentKind, AttachmentState, AttachmentView, Event, FailReason, LinkState,
+        Notice, PreviewState, ReactionCount, SendState,
     };
 
     use super::{lay_out_draft, list_time, status_line};
     use crate::app::{App, Focus};
     use crate::compose::Draft;
     use crate::test_support::{
-        app, at, chat, conversation, draw, message, mine, now, photo, screen, text_in,
+        app, app_with_images, at, chat, conversation, draw, finish_decodes, message, mine, now,
+        photo, screen, text_in,
     };
     use crate::wrap::cells;
 
@@ -1345,5 +1514,312 @@ mod tests {
         assert!(!selected(&mut app));
         app.focus = Focus::Messages;
         assert!(selected(&mut app));
+    }
+
+    #[test]
+    fn draws_photo_under_caption_and_records_photo_hit_area() {
+        let (mut app, backend) = app_with_images();
+        let mut theirs = message(10, "look at this");
+        let mut p0 = photo("a.jpg");
+        p0.preview = PreviewState::Ready(PathBuf::from("/tmp/a.jpg"));
+        theirs.attachments = vec![p0];
+
+        let mut mine_msg = mine(11, "hi");
+        let mut p1 = photo("b.jpg");
+        p1.preview = PreviewState::Ready(PathBuf::from("/tmp/b.jpg"));
+        mine_msg.attachments = vec![p1];
+
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![theirs, mine_msg],
+        ))));
+        finish_decodes(&mut app, &backend);
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(0);
+
+        let terminal = draw(&mut app, 100, 30);
+        let buf = terminal.backend().buffer();
+
+        assert_eq!(app.areas.placeholders.len(), 2);
+        assert_eq!(app.areas.photos.len(), 2);
+
+        let (cap0, msg0, idx0) = app.areas.placeholders[0];
+        let (pic0, pmsg0, pidx0) = app.areas.photos[0];
+        assert_eq!((msg0, idx0), (10, 0));
+        assert_eq!((pmsg0, pidx0), (10, 0));
+        assert_eq!(pic0, Rect::new(cap0.x, cap0.y + 1, 20, 6));
+
+        let (cap1, msg1, idx1) = app.areas.placeholders[1];
+        let (pic1, pmsg1, pidx1) = app.areas.photos[1];
+        assert_eq!((msg1, idx1), (11, 0));
+        assert_eq!((pmsg1, pidx1), (11, 0));
+        assert_eq!(pic1, Rect::new(cap1.x, cap1.y + 1, 20, 6));
+        assert_eq!(
+            pic1.right(),
+            app.areas.messages.inner(Margin::new(1, 1)).right()
+        );
+
+        // Image cells carry the rendered picture and are not reversed by SELECTED.
+        assert!(
+            buf[cap0.as_position()]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        for rect in [pic0, pic1] {
+            for y in rect.top()..rect.bottom() {
+                for x in rect.left()..rect.right() {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.symbol(), "▓", "at ({x}, {y})");
+                    assert!(!cell.modifier.contains(Modifier::REVERSED), "at ({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(
+            text_in(&terminal, Rect::new(pic0.x, pic0.bottom(), 12, 1)),
+            ["look at this"]
+        );
+        assert_eq!(
+            text_in(&terminal, Rect::new(pic1.x, pic1.bottom(), 2, 1)),
+            ["hi"]
+        );
+    }
+
+    #[test]
+    fn clips_photo_partially_scrolled_off_top_and_bottom() {
+        let (mut app, backend) = app_with_images();
+        let mut messages: Vec<_> = (1..=5).map(|i| message(i, &format!("top {i}"))).collect();
+        let mut mid = message(6, "caption");
+        let mut att = photo("mid.jpg");
+        att.preview = PreviewState::Ready(PathBuf::from("/tmp/mid.jpg"));
+        mid.attachments = vec![att];
+        messages.push(mid);
+        messages.extend((7..=15).map(|i| message(i, &format!("bot {i}"))));
+
+        app.on_session(Event::Conversation(Some(conversation(1, messages))));
+        finish_decodes(&mut app, &backend);
+
+        // Draw at height 14 -> messages pane inner height = 8.
+        let mut terminal = draw(&mut app, 100, 14);
+        let inner = app.areas.messages.inner(Margin::new(1, 1));
+        assert_eq!(inner.height, 8);
+
+        // Scroll until photo 6 straddles the top edge of `inner`.
+        for scroll in 1..40u16 {
+            app.scroll_anchor = None;
+            app.scroll_from_bottom = scroll;
+            terminal = draw(&mut app, 100, 14);
+            if let Some(&(rect, 6, 0)) = app.areas.photos.first()
+                && rect.y == inner.y
+                && rect.height < 6
+            {
+                break;
+            }
+        }
+        let &(top_clip, 6, 0) = app.areas.photos.first().expect("top-clipped photo") else {
+            unreachable!();
+        };
+        assert!(top_clip.height > 0 && top_clip.height < 6, "{top_clip:?}");
+        assert_eq!(top_clip.y, inner.y);
+        assert!(
+            !text_in(&terminal, Rect::new(inner.x, inner.y - 1, inner.width, 1))[0].contains('▓')
+        );
+
+        // Scroll further up until photo 6 straddles the bottom edge of `inner`.
+        for scroll in (app.scroll_from_bottom + 1)..40 {
+            app.scroll_anchor = None;
+            app.scroll_from_bottom = scroll;
+            terminal = draw(&mut app, 100, 14);
+            if let Some(&(rect, 6, 0)) = app.areas.photos.first()
+                && rect.bottom() == inner.bottom()
+                && rect.height < 6
+            {
+                break;
+            }
+        }
+        let &(bot_clip, 6, 0) = app.areas.photos.first().expect("bottom-clipped photo") else {
+            unreachable!();
+        };
+        assert!(bot_clip.height > 0 && bot_clip.height < 6, "{bot_clip:?}");
+        assert_eq!(bot_clip.bottom(), inner.bottom());
+        assert!(
+            !text_in(
+                &terminal,
+                Rect::new(inner.x, inner.bottom(), inner.width, 1)
+            )[0]
+            .contains('▓')
+        );
+
+        // Scrolled completely off screen -> no photo hit area and no rendered photo cells.
+        app.scroll_anchor = None;
+        app.scroll_from_bottom = 0;
+        let terminal = draw(&mut app, 100, 14);
+        assert_eq!(app.areas.photos, []);
+        assert!(
+            !inside(&terminal, app.areas.messages)
+                .join("\n")
+                .contains('▓')
+        );
+    }
+
+    #[test]
+    fn scroll_stays_still_when_photo_loads_above_or_below() {
+        let (mut app, backend) = app_with_images();
+        let make_messages = |p3: PreviewState, p18: PreviewState| {
+            (1..=20)
+                .map(|id| {
+                    let mut m = message(id, &format!("message {id}"));
+                    if id == 3 {
+                        let mut a = photo("three.jpg");
+                        a.preview = p3.clone();
+                        m.attachments = vec![a];
+                    } else if id == 18 {
+                        let mut a = photo("eighteen.jpg");
+                        a.preview = p18.clone();
+                        m.attachments = vec![a];
+                    }
+                    m
+                })
+                .collect()
+        };
+
+        let row_of = |pane: &[String], needle: &str| {
+            pane.iter()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing from {pane:#?}"))
+        };
+
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            make_messages(PreviewState::Loading, PreviewState::Loading),
+        ))));
+        // Scroll up so message 10 is visible in the scrolled-up viewport.
+        app.scroll_from_bottom = 14;
+        let before = inside(&draw(&mut app, 100, 20), app.areas.messages);
+        let row_before = row_of(&before, "message 10");
+
+        // Photo in message 3 (above viewport) finishes loading.
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            make_messages(
+                PreviewState::Ready(PathBuf::from("/tmp/three.jpg")),
+                PreviewState::Loading,
+            ),
+        ))));
+        finish_decodes(&mut app, &backend);
+        let after_above = inside(&draw(&mut app, 100, 20), app.areas.messages);
+        assert_eq!(row_of(&after_above, "message 10"), row_before);
+        assert_eq!(after_above, before);
+
+        // Photo in message 18 (below viewport) finishes loading.
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            make_messages(
+                PreviewState::Ready(PathBuf::from("/tmp/three.jpg")),
+                PreviewState::Ready(PathBuf::from("/tmp/eighteen.jpg")),
+            ),
+        ))));
+        finish_decodes(&mut app, &backend);
+        let after_below = inside(&draw(&mut app, 100, 20), app.areas.messages);
+        assert_eq!(row_of(&after_below, "message 10"), row_before);
+        assert_eq!(after_below, before);
+    }
+
+    #[test]
+    fn failed_decode_shows_error_and_opens_original() {
+        let (mut app, backend) = app_with_images();
+        let corrupt = PathBuf::from("/tmp/corrupt.jpg");
+        backend.set_prepare_error(&corrupt, "corrupt scan data");
+        let pruned = PathBuf::from("/tmp/pruned.jpg");
+        backend.set_dimensions(&pruned, Err("no such file"));
+
+        let mut m0 = message(10, "");
+        let mut att0 = photo("corrupt.jpg");
+        att0.preview = PreviewState::Ready(corrupt);
+        m0.attachments = vec![att0];
+        let mut m1 = message(11, "after");
+        let mut att1 = photo("pruned.jpg");
+        att1.preview = PreviewState::Ready(pruned);
+        m1.attachments = vec![att1];
+
+        app.on_session(Event::Conversation(Some(conversation(1, vec![m0, m1]))));
+        // `pruned` fails header check immediately (0 rows); `corrupt` reserves 6 rows until decode fails.
+        draw(&mut app, 100, 20);
+        assert_eq!(app.areas.photos.len(), 1);
+        assert_eq!(app.areas.photos[0].1, 10);
+
+        finish_decodes(&mut app, &backend);
+        let terminal = draw(&mut app, 100, 20);
+        let pane = inside(&terminal, app.areas.messages);
+        let cap0 = pane
+            .iter()
+            .position(|row| row.contains("[photo corrupt.jpg · 1 KB · couldn't load]"))
+            .unwrap_or_else(|| panic!("couldn't load caption missing from {pane:#?}"));
+        // Zero reserved rows between caption and the separator before message 11.
+        assert_eq!(pane[cap0 + 1].trim(), "");
+        assert!(pane[cap0 + 2].contains("[photo pruned.jpg · 1 KB · couldn't load]"));
+        assert_eq!(pane[cap0 + 3].trim(), "after");
+        assert_eq!(app.areas.photos, []);
+
+        let status_row = &screen(&terminal)[19];
+        assert!(
+            status_row.contains("corrupt.jpg: corrupt scan data"),
+            "{status_row}"
+        );
+
+        for (placeholder_idx, message_id) in [(0, 10), (1, 11)] {
+            let (cap_rect, got_id, 0) = app.areas.placeholders[placeholder_idx] else {
+                panic!("expected placeholder rect {placeholder_idx}");
+            };
+            assert_eq!(got_id, message_id);
+            assert_eq!(
+                app.on_input(&TermEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: cap_rect.x,
+                    row: cap_rect.y,
+                    modifiers: KeyModifiers::NONE,
+                })),
+                [Action::OpenAttachment {
+                    message_id,
+                    index: 0,
+                }]
+            );
+            app.focus = Focus::Messages;
+            app.message_cursor = Some(placeholder_idx);
+            assert_eq!(
+                app.on_input(&TermEvent::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE
+                ))),
+                [Action::OpenAttachment {
+                    message_id,
+                    index: 0,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn renders_photos_in_tiny_and_narrow_terminals() {
+        let (mut app, backend) = app_with_images();
+        let mut theirs = message(10, "hi");
+        let mut p0 = photo("a.jpg");
+        p0.preview = PreviewState::Ready(PathBuf::from("/tmp/a.jpg"));
+        theirs.attachments = vec![p0];
+        let mut own = mine(11, "yo");
+        let mut p1 = photo("b.jpg");
+        p1.preview = PreviewState::Ready(PathBuf::from("/tmp/b.jpg"));
+        own.attachments = vec![p1];
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![theirs, own],
+        ))));
+
+        for width in 1..=40 {
+            for height in 1..=15 {
+                draw(&mut app, width, height);
+                finish_decodes(&mut app, &backend);
+                draw(&mut app, width, height);
+            }
+        }
     }
 }

@@ -13,8 +13,10 @@ categories = ["command-line-utilities"]
 
 [dependencies]
 clap.workspace = true
+image.workspace = true
 jiff.workspace = true
 ratatui.workspace = true
+ratatui-image.workspace = true
 tapback-core = { path = "../core" }
 textwrap.workspace = true
 
