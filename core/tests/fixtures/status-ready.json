@@ -25,6 +25,7 @@
     "chats.list",
     "chats.get",
     "messages.history",
+    "messages.search",
     "send"
   ],
   "supported_methods": [

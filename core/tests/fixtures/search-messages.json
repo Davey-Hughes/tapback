@@ -1,0 +1,32 @@
+{
+  "messages": [
+    {
+      "id": 501,
+      "chat_id": 1,
+      "guid": "MSG-0501",
+      "sender": "+15555550101",
+      "sender_name": "Alex Example",
+      "is_from_me": false,
+      "text": "Let us meet for dinner at seven",
+      "created_at": "2026-12-08T19:00:00.000Z"
+    },
+    {
+      "id": 502,
+      "chat_id": 9,
+      "guid": "MSG-0502",
+      "sender": "+15555550102",
+      "sender_name": "Jordan Example",
+      "is_from_me": false,
+      "text": "Dinner reservation confirmed",
+      "created_at": "2026-11-15T18:30:00.000Z"
+    },
+    {
+      "id": 503,
+      "chat_id": 12,
+      "guid": "MSG-0503",
+      "is_from_me": true,
+      "text": "Bringing dessert to dinner",
+      "created_at": "2026-10-02T17:45:00.000Z"
+    }
+  ]
+}

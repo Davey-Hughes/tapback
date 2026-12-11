@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -604,8 +604,22 @@ fn window<B: Backend>(
             session.send(action);
         }
         loop {
-            let Ok(first) = inputs.recv() else {
-                return Ok(Stop::Quit);
+            let first = match app.next_timeout() {
+                Some(wait) => match inputs.recv_timeout(wait) {
+                    Ok(input) => Some(input),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return Ok(Stop::Quit),
+                },
+                None => match inputs.recv() {
+                    Ok(input) => Some(input),
+                    Err(_) => return Ok(Stop::Quit),
+                },
+            };
+            let Some(first) = first else {
+                for action in app.on_tick() {
+                    session.send(action);
+                }
+                break;
             };
             // Whatever else is queued goes in before the next frame, so a burst draws once.
             let mut redraw = false;
@@ -615,6 +629,13 @@ fn window<B: Backend>(
                     Feed::Redraw => redraw = true,
                     Feed::NoRedraw => {}
                 }
+            }
+            let tick_actions = app.on_tick();
+            if !tick_actions.is_empty() {
+                for action in tick_actions {
+                    session.send(action);
+                }
+                redraw = true;
             }
             if redraw {
                 break;
@@ -705,7 +726,6 @@ mod tests {
     use std::iter;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::mpsc::RecvTimeoutError;
 
     use clap::CommandFactory;
     use clap::error::ErrorKind;
@@ -2105,7 +2125,14 @@ mod tests {
             lines.iter().any(|row| row.contains("msg 1"))
         });
         while draw_rx.try_recv().is_ok() {}
-        let scrolled_job = job_rx.recv_timeout(WAIT).expect("scrolled visible job");
+        // Intermediate frames during the PageUp burst may queue mid-scroll photos; pick msg 1,
+        // which the frame check above confirmed is on screen.
+        let scrolled_job = loop {
+            let job = job_rx.recv_timeout(WAIT).expect("scrolled visible job");
+            if job.key == (1, 0) {
+                break job;
+            }
+        };
 
         // Deliver a stale-generation decode AND the now-off-screen message 6 decode:
         // neither should trigger a redraw.
@@ -2319,5 +2346,44 @@ mod tests {
         drop(image_jobs);
         driver.join().unwrap();
         assert_eq!(fatal, None);
+    }
+
+    #[test]
+    fn unified_search_debounce_fires_in_window_loop_and_renders_results() {
+        let fake = FakeImsg::new()
+            .reply("status", fixture("status-ready.json"))
+            .reply("watch.subscribe", json!({"subscription": 1}))
+            .reply("chats.list", fixture("chats.json"))
+            .reply("messages.history", fixture("history-direct.json"))
+            .reply("messages.search", fixture("search-messages.json"));
+        let dir = tempfile::tempdir().unwrap();
+        let session = Arc::new(Session::open(options(Arc::new(fake), dir.path())));
+        let mut app = app();
+        let mut step = 0;
+        let (fatal, mut terminal) = drive(&session, &mut app, move |event| match (step, event) {
+            (0, Event::Chats(_)) => {
+                step = 1;
+                vec![
+                    press(KeyCode::Char('/')),
+                    press(KeyCode::Char('d')),
+                    press(KeyCode::Char('i')),
+                    press(KeyCode::Char('n')),
+                    press(KeyCode::Char('n')),
+                    press(KeyCode::Char('e')),
+                    press(KeyCode::Char('r')),
+                ]
+            }
+            (1, Event::SearchResults { results, .. }) if !results.is_empty() => {
+                step = 2;
+                vec![ctrl_c()]
+            }
+            _ => Vec::new(),
+        });
+        assert_eq!(fatal, None);
+        terminal.draw(|frame| ui::render(&mut app, frame)).unwrap();
+        let text = screen(&terminal).join("\n");
+        assert!(text.contains(" Search "), "{text}");
+        assert!(text.contains("MESSAGES"), "{text}");
+        assert_ne!(app.search.results.len(), 0);
     }
 }

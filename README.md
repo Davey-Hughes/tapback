@@ -103,10 +103,14 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 |---|---|---|
 | Tab, Shift-Tab | anywhere | Move focus forward or back through list, messages, compose. |
 | Ctrl-N, Ctrl-P | anywhere | Switch directly to the next or previous chat. |
-| Ctrl-K | anywhere | Open the quick-switcher popup to filter and jump to a chat (`Up`/`Down`/`Ctrl-N`/`Ctrl-P` select, `Enter` opens, `Esc` or `Ctrl-K` closes). |
-| Up, Down, k, j | list | Move the chat selection. |
-| Enter | list | Open the chat. Focus goes to compose if you can send, otherwise to the messages. |
+| Ctrl-F, Ctrl-K | anywhere | Open unified Search to filter chats live by name, phone, or email and search full message history (`Up`/`Down`/`Ctrl-N`/`Ctrl-P` select, `Enter` opens, `Esc` or `Ctrl-K` closes). |
+| / | outside compose | Open unified Search. |
+| Up, Down, k, j | list | Move the chat selection and show that chat on the right. |
+| Right, l | list | Move focus to messages. |
+| Enter | list | Open the selected chat and move focus to compose if you can send, otherwise to the messages. |
 | Up, Down, k, j | messages | Move the message selection. |
+| Left, h | messages | Move focus to the chat list. |
+| n, N | messages | Step forward or backward through highlighted matches after jumping from Search (`Esc` clears highlights). |
 | Enter | messages | Load the selected message's first photo preview if unloaded, or open its first attachment in your viewer. |
 | 1 to 9 | messages | Load that photo preview if unloaded, or open that attachment of the selected message in your viewer. |
 | e | messages | On a message that was not sent, copy its text into the compose line, on a new line after anything typed there. |
@@ -116,12 +120,13 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | Esc | compose | Move focus to the messages. |
 | PageUp, PageDown | anywhere | Scroll the conversation by a page, even while typing. |
 | Ctrl-L | anywhere | Clear and redraw the screen, reloading inline photos. |
+| f | outside compose | Toggle the known-contacts filter on the chat list (`Chats · known`). |
 | r | outside compose | Reconnect now. |
 | q | outside compose | Quit. |
 | Ctrl-C | anywhere | Quit. |
 
-Each chat keeps its own draft. Pasting inserts the text into the open chat's draft (or into the
-quick-switcher filter when it is open) and never sends.
+Each chat keeps its own draft. Pasting inserts text into the Search overlay when open, or otherwise
+into the open chat's draft, and never sends.
 
 ### Vim mode (`[ui].vim = true`)
 
@@ -132,7 +137,6 @@ the compose box (displaying `INSERT` or `NORMAL` in the compose border when focu
 |---|---|---|
 | `gg`, `G` | list, messages | Jump to the first/last chat or oldest/newest loaded message. |
 | `Ctrl-D`, `Ctrl-U` | list, messages | Scroll half a page down or up. |
-| `l` / `h` | list / messages | Move focus right to messages or left to the chat list. |
 | `i`, `a` | list, messages | Focus the compose box in Insert mode when the chat can send. |
 | `Esc` | compose (Insert) | Switch from Insert to Normal mode without leaving compose. |
 | `Esc` | compose (Normal) | Cancel a pending operator, or leave compose for messages. |
@@ -141,8 +145,8 @@ the compose box (displaying `INSERT` or `NORMAL` in the compose border when focu
 | `i`, `a`, `I`, `A`, `o`, `O` | compose (Normal) | Enter Insert mode before/after cursor, at line start/end, or on a new line below/above. |
 | `x`, `dd`, `D`, `C`, `dw`, `cw`, `cc`, `r<char>`, `u` | compose (Normal) | Delete, change, replace, and undo edits per draft. |
 
-Existing non-conflicting bindings (`1`–`9`, `e`, `r`, `q`, `Tab`, `Ctrl-J`, `Ctrl-L`, `Ctrl-C`,
-`Ctrl-N`, `Ctrl-P`, `Ctrl-K`) stay active in Vim mode.
+Existing non-conflicting bindings (`1`–`9`, `e`, `f`, `/`, `n`, `N`, `r`, `q`, `Tab`, `Ctrl-F`,
+`Ctrl-J`, `Ctrl-K`, `Ctrl-L`, `Ctrl-N`, `Ctrl-P`, `Ctrl-C`) stay active in Vim mode.
 
 On macOS, Option-Enter counts as Alt-Enter only when the terminal sends Option as Meta: "Use Option
 as Meta key" in Terminal.app, the Option key set to Esc+ in iTerm2, `macos-option-as-alt` in
@@ -220,7 +224,6 @@ nothing queues for later.
 - Send reactions, or edit or unsend messages.
 - Send files or photos.
 - Start a new chat.
-- Search.
 - Show typing indicators.
 - Send read receipts or mark chats read on the Mac. A chat you read in tapback stays unread on your
   phone. tapback only remembers what you have seen, for its own unread dots.

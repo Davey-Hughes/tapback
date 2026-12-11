@@ -14,14 +14,15 @@ use ratatui::widgets::{Block, Clear, Padding};
 use tapback_core::config::MessageStyle;
 use tapback_core::session::{
     AttachmentKind, AttachmentState, Body, ChatView, ConversationView, FailReason, LinkState,
-    MessageKey, MessageView, Notice,
+    MessageKey, MessageView, Notice, SearchHitView,
 };
 
-use crate::app::{Activity, ActivityState, App, Areas, Focus, VimMode};
+use crate::app::{Activity, ActivityState, App, Areas, Focus, SearchTarget, VimMode};
+use crate::compose::Draft;
 use crate::images::{ImageStore, MAX_IMAGE_COLS, PhotoKey, visible_image_rect};
 use crate::wrap::{
-    LineKind, META, WrappedLine, cells, cut, graphemes, header_line, line_cells, one_line, size,
-    wrap_message_with,
+    LineKind, META, WrappedLine, cells, cut, find_matches, graphemes, header_line, highlight_line,
+    line_cells, one_line, size, wrap_message_with,
 };
 
 /// The most rows the compose box grows to; a longer draft scrolls inside it.
@@ -36,6 +37,11 @@ const SELECTED_ELSEWHERE: Style = Style::new().bg(Color::DarkGray);
 const GOOD: Style = Style::new().fg(Color::Green);
 const WAITING: Style = Style::new().fg(Color::Yellow);
 const BAD: Style = Style::new().fg(Color::Red);
+const SEARCH_MATCH: Style = Style::new().bg(Color::Yellow).fg(Color::Black);
+const CURRENT_MATCH: Style = Style::new()
+    .bg(Color::LightYellow)
+    .fg(Color::Black)
+    .add_modifier(Modifier::BOLD);
 const GAP: &str = " · ";
 
 /// Draws the window, and records in `app.areas` where its parts landed.
@@ -61,9 +67,13 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     draw_conversation(app, frame, messages);
     draw_compose(app, frame, compose_area, compose);
     frame.render_widget(status_line(app, usize::from(status.width)), status);
-    if app.switcher.is_some() {
-        draw_switcher(app, frame);
+    if app.search.open {
+        draw_search(app, frame, frame.area());
     }
+}
+
+fn modal_open(app: &App) -> bool {
+    app.search.open
 }
 
 /// The chat list's width: three tenths of the window, at least 24 cells or half a narrow window,
@@ -95,28 +105,46 @@ fn to_u16(n: usize) -> u16 {
 }
 
 fn draw_list(app: &mut App, frame: &mut Frame, area: Rect) {
-    let focused = app.focus == Focus::List;
-    let block = pane(Some(" Chats ".to_owned()), focused);
+    let focused = app.focus == Focus::List && !modal_open(app);
+    let title = if app.known_only {
+        " Chats · known ".to_owned()
+    } else {
+        " Chats ".to_owned()
+    };
+    let block = pane(Some(title), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let rows = usize::from(inner.height);
-    if rows == 0 || inner.width == 0 {
+    if inner.height == 0 || inner.width == 0 {
         return;
     }
-    if app.chats.is_empty() {
-        frame.render_widget(Line::styled("no chats yet", HINT), row(inner, 0));
+    let rows = usize::from(inner.height);
+    let visible = app.visible_chats();
+    if visible.is_empty() {
+        let empty_text = if app.chats.is_empty() {
+            if app.known_only && app.contacts_loading {
+                "Loading contacts…"
+            } else {
+                "no chats yet"
+            }
+        } else if app.known_only && app.contacts_loading {
+            "Loading contacts…"
+        } else {
+            "No known contacts"
+        };
+        let msg = cut(empty_text, usize::from(inner.width));
+        frame.render_widget(Line::styled(msg, HINT), row(inner, 0));
         return;
     }
     // Scrolled no further than the list needs, and far enough to show the cursor.
-    let cursor = app.chat_cursor.min(app.chats.len() - 1);
+    let cursor = app.chat_cursor.min(visible.len() - 1);
     let offset = app
         .list_offset
-        .min(app.chats.len().saturating_sub(rows))
+        .min(visible.len().saturating_sub(rows))
         .min(cursor)
         .max((cursor + 1).saturating_sub(rows));
-    app.list_offset = offset;
     let now = (app.clock)();
-    for (index, chat) in app.chats.iter().enumerate().skip(offset).take(rows) {
+    let mut rendered_rows = Vec::new();
+    for (index, chat) in visible.iter().enumerate().skip(offset).take(rows) {
         let rect = row(inner, index - offset);
         frame.render_widget(
             chat_line(chat, usize::from(inner.width), now, &app.tz),
@@ -130,8 +158,10 @@ fn draw_list(app: &mut App, frame: &mut Frame, area: Rect) {
             };
             frame.buffer_mut().set_style(rect, style);
         }
-        app.areas.chat_rows.push((rect, chat.id));
+        rendered_rows.push((rect, chat.id));
     }
+    app.list_offset = offset;
+    app.areas.chat_rows = rendered_rows;
 }
 
 /// A chat's row: the unread dot, the title cut to fit, and the time of its last message at the
@@ -244,29 +274,54 @@ fn frame_chrome(style: MessageStyle, width: u16) -> u16 {
 
 fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     let reveal = std::mem::take(&mut app.reveal_cursor);
-    let focused = app.focus == Focus::Messages;
+    let focused = app.focus == Focus::Messages && !modal_open(app);
     let Some(conversation) = &app.conversation else {
         app.scroll_anchor = None;
         frame.render_widget(pane(None, focused), area);
         return;
     };
-    let block = pane(
-        Some(format!(" {} ", one_line(&conversation.title))),
-        focused,
-    );
+    let search_query = app
+        .active_message_search
+        .as_deref()
+        .map_or("", str::trim)
+        .to_owned();
+    let matches = if search_query.is_empty() {
+        Vec::new()
+    } else {
+        app.message_search_matches()
+    };
+    let current_match_msg = app
+        .message_search_match
+        .and_then(|pos| matches.get(pos).copied());
+    let title = if search_query.is_empty() {
+        format!(" {} ", one_line(&conversation.title))
+    } else {
+        let summary = if matches.is_empty() {
+            "no matches".to_owned()
+        } else {
+            match app.message_search_match {
+                Some(pos) => format!("{}/{}", pos + 1, matches.len()),
+                None if matches.len() == 1 => "1 match".to_owned(),
+                None => format!("{} matches", matches.len()),
+            }
+        };
+        format!(" {} · {summary} ", one_line(&conversation.title))
+    };
+    let block = pane(Some(title), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
-        if let Some(images) = &mut app.images {
-            images.set_visible(std::iter::empty());
-        }
+        clear_visible_photos(app);
         return;
     }
     let chrome = frame_chrome(app.message_style, inner.width);
     if let Some(images) = &mut app.images {
         images.ensure_max_cols(MAX_IMAGE_COLS.min(inner.width.saturating_sub(chrome)));
     }
+    let conversation = app.conversation.as_ref().expect("checked above");
     let now = (app.clock)();
+    let highlight =
+        (!search_query.is_empty()).then_some((search_query.as_str(), current_match_msg));
     let (rows, spans, photos) = conversation_rows(
         conversation,
         inner.width,
@@ -274,6 +329,7 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         &app.tz,
         app.message_style,
         app.images.as_ref(),
+        highlight,
     );
     let height = usize::from(inner.height);
     let total = rows.len();
@@ -288,6 +344,45 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         .message_cursor
         .filter(|_| focused)
         .and_then(|index| spans.get(index));
+    draw_visible_rows(app, frame, inner, first_y, &rows, top, height, selected);
+    if modal_open(app) {
+        clear_visible_photos(app);
+    } else {
+        draw_photos(app, frame, inner, first_y, top, bottom, &photos);
+    }
+    for (index, span) in spans.iter().enumerate() {
+        let (from, to) = (span.start.max(top), span.end.min(bottom));
+        if from < to {
+            let y = first_y + to_u16(from - top);
+            let rect = Rect::new(inner.x, y, inner.width, to_u16(to - from));
+            app.areas.message_rows.push((rect, index));
+        }
+    }
+    app.areas.newest_on_screen = spans
+        .last()
+        .is_some_and(|span| span.end > top && span.end <= bottom);
+    app.areas.oldest_on_screen = spans
+        .first()
+        .is_some_and(|span| span.start >= top && span.start < bottom);
+}
+
+fn clear_visible_photos(app: &mut App) {
+    if let Some(images) = &mut app.images {
+        images.set_visible(std::iter::empty());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_visible_rows(
+    app: &mut App,
+    frame: &mut Frame,
+    inner: Rect,
+    first_y: u16,
+    rows: &[Row],
+    top: usize,
+    height: usize,
+    selected: Option<&Range<usize>>,
+) {
     for (offset, (index, row)) in rows.iter().enumerate().skip(top).take(height).enumerate() {
         let y = first_y + to_u16(offset);
         let rect = Rect::new(
@@ -317,21 +412,6 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
             }
         }
     }
-    draw_photos(app, frame, inner, first_y, top, bottom, &photos);
-    for (index, span) in spans.iter().enumerate() {
-        let (from, to) = (span.start.max(top), span.end.min(bottom));
-        if from < to {
-            let y = first_y + to_u16(from - top);
-            let rect = Rect::new(inner.x, y, inner.width, to_u16(to - from));
-            app.areas.message_rows.push((rect, index));
-        }
-    }
-    app.areas.newest_on_screen = spans
-        .last()
-        .is_some_and(|span| span.end > top && span.end <= bottom);
-    app.areas.oldest_on_screen = spans
-        .first()
-        .is_some_and(|span| span.start >= top && span.start < bottom);
 }
 
 fn compute_scroll(
@@ -470,12 +550,16 @@ struct PreparedMessage {
 
 fn prepare_group_messages(
     group: &[MessageView],
+    start_index: usize,
     wrap_width: u16,
     images: Option<&ImageStore>,
+    highlight: Option<(&str, Option<usize>)>,
 ) -> Vec<PreparedMessage> {
     group
         .iter()
-        .map(|message| {
+        .enumerate()
+        .map(|(offset, message)| {
+            let msg_index = start_index + offset;
             let message_id = match message.key {
                 MessageKey::Row(id) => Some(id),
                 MessageKey::Local(_) => None,
@@ -488,6 +572,21 @@ fn prepare_group_messages(
             } else {
                 wrap_message_with(message, wrap_width, false, |_| false).lines
             };
+            if let Some((needle, current)) = highlight
+                && matches!(message.body, Body::Text(_))
+            {
+                let style = if current == Some(msg_index) {
+                    CURRENT_MATCH
+                } else {
+                    SEARCH_MATCH
+                };
+                for item in &mut lines {
+                    if is_framed(item.kind) {
+                        let line = std::mem::take(&mut item.line);
+                        item.line = highlight_line(line, needle, style);
+                    }
+                }
+            }
             // A message always has a row, so a cursor on it has somewhere to be.
             if lines.is_empty() {
                 lines.push(WrappedLine {
@@ -531,6 +630,7 @@ fn conversation_rows(
     tz: &TimeZone,
     style: MessageStyle,
     images: Option<&ImageStore>,
+    highlight: Option<(&str, Option<usize>)>,
 ) -> (Vec<Row>, Vec<Range<usize>>, Vec<PhotoSlot>) {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(conversation.messages.len());
@@ -569,7 +669,24 @@ fn conversation_rows(
             last_day = Some(day);
         }
         let time = tz.to_datetime(group[0].at).strftime("%H:%M").to_string();
-        let header = header_line(&group[0], max_block, conversation.is_group, &time);
+        let mut header = header_line(&group[0], max_block, conversation.is_group, &time);
+        if conversation.is_group
+            && !group[0].from_me
+            && group[0].sender.is_some()
+            && let Some((needle, current)) = highlight
+            && group.iter().any(|msg| matches!(msg.body, Body::Text(_)))
+        {
+            let style = if current.is_some_and(|idx| (start..end).contains(&idx)) {
+                CURRENT_MATCH
+            } else {
+                SEARCH_MATCH
+            };
+            if let Some(first) = header.spans.first().cloned() {
+                let mut highlighted = highlight_line(Line::from(vec![first]), needle, style);
+                highlighted.spans.extend(header.spans.into_iter().skip(1));
+                header = highlighted;
+            }
+        }
         let header_width = line_cells(&header).min(usize::from(width));
         let header_x = if group[0].from_me {
             usize::from(width).saturating_sub(header_width)
@@ -577,7 +694,7 @@ fn conversation_rows(
             0
         };
         rows.push(Row::plain(header, to_u16(header_x), to_u16(header_width)));
-        let prepared = prepare_group_messages(group, wrap_width, images);
+        let prepared = prepare_group_messages(group, start, wrap_width, images, highlight);
         match (style, chrome) {
             (MessageStyle::Rail, 2) => {
                 push_rail_group(prepared, width, &mut rows, &mut spans, &mut photos);
@@ -1013,7 +1130,7 @@ fn compose_title(app: &App, focused: bool) -> Option<String> {
 }
 
 fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
-    let focused = app.focus == Focus::Compose;
+    let focused = app.focus == Focus::Compose && !modal_open(app);
     let block = pane(compose_title(app, focused), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1033,10 +1150,7 @@ fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
     {
         frame.render_widget(line, row(inner, offset));
     }
-    if focused
-        && app.switcher.is_none()
-        && let Some((cursor_row, column)) = compose.cursor
-    {
+    if focused && let Some((cursor_row, column)) = compose.cursor {
         // A cursor after a full row's last cell would land on the border: it stays on that cell.
         let x = inner.x + column.min(inner.width - 1);
         let y = inner.y + to_u16(cursor_row - first);
@@ -1044,124 +1158,348 @@ fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
     }
 }
 
-/// Centered rect for the `Ctrl-K` quick-switcher overlay, clamped so it fits even in tiny screens.
-fn switcher_area(screen: Rect) -> Rect {
-    let width = (screen.width.saturating_mul(3) / 5)
-        .clamp(30, 60)
+/// Centered rect for the unified Search overlay, clamped so it fits even in tiny screens.
+fn search_overlay_area(screen: Rect) -> Rect {
+    let width = (screen.width.saturating_mul(3) / 4)
+        .clamp(36, 76)
         .min(screen.width);
-    let height = (screen.height.saturating_mul(3) / 5)
-        .clamp(8, 16)
+    let height = (screen.height.saturating_mul(3) / 4)
+        .clamp(10, 24)
         .min(screen.height);
     let x = screen.x + screen.width.saturating_sub(width) / 2;
     let y = screen.y + screen.height.saturating_sub(height) / 2;
     Rect::new(x, y, width, height)
 }
 
-/// Tail of `text` fitting within `width` cells, used so a long search query stays visible at the
-/// typing end.
-fn tail_cells(text: &str, width: usize) -> String {
-    let parts = graphemes(text);
-    let mut used = 0;
-    let mut start = parts.len();
-    for (index, &(_, _, wide)) in parts.iter().enumerate().rev() {
-        if used + wide > width {
-            break;
-        }
-        used += wide;
-        start = index;
+/// Draws a single-line search input (`prefix` + `draft`, or dimmed `placeholder` when empty),
+/// horizontally scrolled to keep the cursor visible. Returns the cursor position.
+fn draw_search_input(
+    frame: &mut Frame,
+    area: Rect,
+    prefix: &str,
+    draft: &Draft,
+    placeholder: &str,
+) -> Option<Position> {
+    let total_width = usize::from(area.width);
+    if total_width == 0 || area.height == 0 {
+        return None;
     }
-    parts[start..].iter().map(|&(_, g, _)| g).collect()
+    let prefix_cells = cells(prefix);
+    let input_width = total_width.saturating_sub(prefix_cells);
+    if input_width == 0 {
+        let shown = cut(&format!("{prefix}{}", one_line(draft.text())), total_width);
+        frame.render_widget(Line::styled(shown, FOCUSED), area);
+        return Some(Position::new(area.x + area.width - 1, area.y));
+    }
+    if draft.text().is_empty() {
+        let hint = cut(placeholder, input_width);
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(prefix.to_owned(), FOCUSED),
+                Span::styled(hint, HINT),
+            ]),
+            area,
+        );
+        let rel_x = prefix_cells.min(total_width - 1);
+        return Some(Position::new(area.x + to_u16(rel_x), area.y));
+    }
+    let text = one_line(draft.text());
+    let gs = graphemes(&text);
+    let cursor_col: usize = gs
+        .iter()
+        .take_while(|(start, _, _)| *start < draft.cursor())
+        .map(|(_, _, wide)| *wide)
+        .sum();
+    let scroll_cols = (cursor_col + 1).saturating_sub(input_width);
+    let mut visible = String::new();
+    let mut col = 0;
+    let mut shown_cols = 0;
+    for (_, grapheme, wide) in gs {
+        if col + wide > scroll_cols {
+            if shown_cols + wide > input_width {
+                break;
+            }
+            visible.push_str(grapheme);
+            shown_cols += wide;
+        }
+        col += wide;
+    }
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(prefix.to_owned(), FOCUSED),
+            Span::raw(visible),
+        ]),
+        area,
+    );
+    let rel_x = (prefix_cells + cursor_col.saturating_sub(scroll_cols)).min(total_width - 1);
+    Some(Position::new(area.x + to_u16(rel_x), area.y))
 }
 
-fn draw_switcher(app: &mut App, frame: &mut Frame) {
-    let popup = switcher_area(frame.area());
-    app.areas.switcher = Some(popup);
+struct SearchDisplayRow {
+    line: Line<'static>,
+    selectable: Option<(usize, SearchTarget)>,
+}
+
+fn build_search_rows(
+    app: &App,
+    width: usize,
+    now: Timestamp,
+) -> (Vec<SearchDisplayRow>, Vec<Range<usize>>) {
+    let mut rows = Vec::new();
+    let mut spans = Vec::new();
+    let needle = app.search.query.text().trim();
+    let chats = app.search_chat_matches();
+
+    if needle.is_empty() {
+        rows.push(SearchDisplayRow {
+            line: Line::styled(cut("CHATS", width), HINT),
+            selectable: None,
+        });
+        if chats.is_empty() {
+            rows.push(SearchDisplayRow {
+                line: Line::styled(cut("  No chats yet", width), HINT),
+                selectable: None,
+            });
+        } else {
+            for chat in chats {
+                let sel_idx = spans.len();
+                let start = rows.len();
+                rows.push(SearchDisplayRow {
+                    line: chat_line(chat, width, now, &app.tz),
+                    selectable: Some((sel_idx, SearchTarget::Chat(chat.id))),
+                });
+                spans.push(start..rows.len());
+            }
+        }
+        return (rows, spans);
+    }
+
+    if !chats.is_empty() {
+        rows.push(SearchDisplayRow {
+            line: Line::styled(cut("CHATS", width), HINT),
+            selectable: None,
+        });
+        for chat in chats {
+            let sel_idx = spans.len();
+            let start = rows.len();
+            rows.push(SearchDisplayRow {
+                line: chat_line(chat, width, now, &app.tz),
+                selectable: Some((sel_idx, SearchTarget::Chat(chat.id))),
+            });
+            spans.push(start..rows.len());
+        }
+    }
+
+    let messages_header = if app.search.local_fallback {
+        "MESSAGES (open chat)"
+    } else {
+        "MESSAGES"
+    };
+    rows.push(SearchDisplayRow {
+        line: Line::styled(cut(messages_header, width), HINT),
+        selectable: None,
+    });
+    if app.search.debounce_deadline.is_some() || app.search.searching {
+        rows.push(SearchDisplayRow {
+            line: Line::styled(cut("  Searching…", width), WAITING),
+            selectable: None,
+        });
+    } else if let Some(err) = &app.search.error {
+        rows.push(SearchDisplayRow {
+            line: Line::styled(
+                cut(&format!("  Search failed: {}", one_line(err)), width),
+                BAD,
+            ),
+            selectable: None,
+        });
+    } else if app.search.results.is_empty() {
+        rows.push(SearchDisplayRow {
+            line: Line::styled(cut("  No matching messages", width), HINT),
+            selectable: None,
+        });
+    } else {
+        for (res_idx, hit) in app.search.results.iter().enumerate() {
+            let sel_idx = spans.len();
+            let start = rows.len();
+            rows.push(SearchDisplayRow {
+                line: search_hit_header(hit, width, now, &app.tz),
+                selectable: Some((sel_idx, SearchTarget::Message(res_idx))),
+            });
+            rows.push(SearchDisplayRow {
+                line: search_hit_snippet(hit, needle, width),
+                selectable: Some((sel_idx, SearchTarget::Message(res_idx))),
+            });
+            spans.push(start..rows.len());
+        }
+    }
+
+    (rows, spans)
+}
+
+fn draw_search(app: &mut App, frame: &mut Frame, area: Rect) {
+    let popup = search_overlay_area(area);
+    app.areas.search_overlay = Some(popup);
     if popup.width == 0 || popup.height == 0 {
         return;
     }
     frame.render_widget(Clear, popup);
-    let block = pane(Some(" Switch Chat ".to_owned()), true);
+    let block = pane(Some(" Search ".to_owned()), true);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-
-    let query = app
-        .switcher
-        .as_ref()
-        .map_or_else(String::new, |s| one_line(&s.query));
-    let width = usize::from(inner.width);
-    let input_rect = row(inner, 0);
-    let cursor_x = if width <= 2 {
-        let shown = cut(&format!("> {query}"), width);
-        frame.render_widget(Line::raw(shown), input_rect);
-        inner.x + inner.width - 1
-    } else if query.is_empty() {
-        let hint = cut("Type to filter…", width - 2);
-        frame.render_widget(
-            Line::from(vec![Span::styled("> ", FOCUSED), Span::styled(hint, HINT)]),
-            input_rect,
-        );
-        inner.x + 2
-    } else {
-        let shown = tail_cells(&query, width - 2);
-        let used = cells(&shown);
-        frame.render_widget(
-            Line::from(vec![Span::styled("> ", FOCUSED), Span::raw(shown)]),
-            input_rect,
-        );
-        inner.x + to_u16(2 + used).min(inner.width - 1)
-    };
-    frame.set_cursor_position(Position::new(cursor_x, inner.y));
-
+    if let Some(pos) = draw_search_input(
+        frame,
+        row(inner, 0),
+        "> ",
+        &app.search.query,
+        "Type to search chats & messages…",
+    ) {
+        frame.set_cursor_position(pos);
+    }
     if inner.height < 2 {
         return;
     }
+    let width = usize::from(inner.width);
     let list_start = if inner.height >= 3 {
         frame.render_widget(Line::styled("─".repeat(width), HINT), row(inner, 1));
         2
     } else {
         1
     };
-    let rows = usize::from(inner.height) - list_start;
-    let matches: Vec<usize> = app
-        .switcher_matches()
-        .into_iter()
-        .map(|(index, _)| index)
-        .collect();
-    if matches.is_empty() {
-        frame.render_widget(
-            Line::styled(cut("no matching chats", width), HINT),
-            row(inner, list_start),
-        );
-        return;
-    }
-    let (cursor, offset) = {
-        let switcher = app
-            .switcher
-            .as_mut()
-            .expect("draw_switcher called while switcher is open");
-        let cursor = switcher.cursor.min(matches.len() - 1);
-        let offset = switcher
-            .offset
-            .min(matches.len().saturating_sub(rows))
-            .min(cursor)
-            .max((cursor + 1).saturating_sub(rows));
-        switcher.cursor = cursor;
-        switcher.offset = offset;
-        (cursor, offset)
-    };
+    let viewport = usize::from(inner.height) - list_start;
     let now = (app.clock)();
-    for (visible_index, &chat_index) in matches.iter().enumerate().skip(offset).take(rows) {
-        let chat = &app.chats[chat_index];
-        let rect = row(inner, list_start + (visible_index - offset));
-        frame.render_widget(chat_line(chat, width, now, &app.tz), rect);
-        if visible_index == cursor {
-            frame.buffer_mut().set_style(rect, SELECTED);
+    let (display_rows, spans) = build_search_rows(app, width, now);
+    let total_rows = display_rows.len();
+    let cursor = if spans.is_empty() {
+        0
+    } else {
+        app.search.cursor.min(spans.len() - 1)
+    };
+    app.search.cursor = cursor;
+    let mut offset = app.search.offset.min(total_rows.saturating_sub(viewport));
+    if let Some(span) = spans.get(cursor) {
+        if cursor == 0 {
+            offset = 0;
+        } else if span.start < offset {
+            offset = span.start;
+        } else if span.end > offset + viewport {
+            offset = span.end.saturating_sub(viewport);
         }
-        app.areas.switcher_rows.push((rect, chat.id));
     }
+    app.search.offset = offset;
+    let mut search_rows = Vec::new();
+    for (vis_idx, item) in display_rows.iter().skip(offset).take(viewport).enumerate() {
+        let rect = row(inner, list_start + vis_idx);
+        frame.render_widget(&item.line, rect);
+        if let Some((sel_idx, target)) = item.selectable {
+            if sel_idx == cursor {
+                frame.buffer_mut().set_style(rect, SELECTED);
+            }
+            search_rows.push((rect, target));
+        }
+    }
+    app.areas.search_rows = search_rows;
+}
+
+fn search_hit_date(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    let at = tz.to_datetime(at);
+    let today = tz.to_datetime(now).date();
+    let format = if at.date() == today {
+        "%H:%M"
+    } else if at.date().year() == today.year() {
+        "%a, %b %-d"
+    } else {
+        "%b %-d, %Y"
+    };
+    at.strftime(format).to_string()
+}
+
+fn search_hit_header(
+    hit: &SearchHitView,
+    width: usize,
+    now: Timestamp,
+    tz: &TimeZone,
+) -> Line<'static> {
+    let date = search_hit_date(hit.at, now, tz);
+    let title = one_line(&hit.chat_title);
+    let sender = if hit.from_me {
+        Some("you".to_owned())
+    } else {
+        hit.sender
+            .as_deref()
+            .filter(|s| *s != hit.chat_title)
+            .map(one_line)
+    };
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(title, Style::new().add_modifier(Modifier::BOLD)),
+    ];
+    if let Some(sender) = sender {
+        spans.push(Span::styled(GAP, HINT));
+        spans.push(Span::styled(sender, FOCUSED));
+    }
+    spans.push(Span::styled(GAP, HINT));
+    spans.push(Span::styled(date, HINT));
+    fit(spans, width)
+}
+
+/// Returns a single-line snippet of `text` within `room` cells, windowing around the first match
+/// of `needle` when it would otherwise fall past the right edge.
+fn snippet_for_match(text: &str, needle: &str, room: usize) -> String {
+    let clean = one_line(text);
+    if cells(&clean) <= room {
+        return clean;
+    }
+    let Some(first) = find_matches(&clean, needle).into_iter().next() else {
+        return cut(&clean, room);
+    };
+    let gs = graphemes(&clean);
+    let match_end_col: usize = gs
+        .iter()
+        .take_while(|(start, _, _)| *start < first.end)
+        .map(|(_, _, wide)| *wide)
+        .sum();
+    if match_end_col <= room.saturating_sub(1) || room <= 3 {
+        return cut(&clean, room);
+    }
+    let match_start_col: usize = gs
+        .iter()
+        .take_while(|(start, _, _)| *start < first.start)
+        .map(|(_, _, wide)| *wide)
+        .sum();
+    let start_col = match_start_col.saturating_sub(room / 3);
+    let mut col = 0;
+    let mut byte_start = 0;
+    for (start, _, wide) in gs {
+        if col >= start_col {
+            byte_start = start;
+            break;
+        }
+        col += wide;
+    }
+    let tail = &clean[byte_start..];
+    format!("…{}", cut(tail, room - 1))
+}
+
+fn search_hit_snippet(hit: &SearchHitView, needle: &str, width: usize) -> Line<'static> {
+    let indent = "    ";
+    let raw = one_line(&hit.text);
+    if width <= cells(indent) {
+        return Line::raw(cut(&format!("{indent}\"{raw}\""), width));
+    }
+    let room = width - cells(indent);
+    let quoted = if raw.is_empty() {
+        cut("[attachment]", room)
+    } else if room >= 3 {
+        let inner = snippet_for_match(&raw, needle, room - 2);
+        format!("\"{inner}\"")
+    } else {
+        snippet_for_match(&raw, needle, room)
+    };
+    let line = Line::from(vec![Span::raw(indent), Span::raw(quoted)]);
+    highlight_line(line, needle, SEARCH_MATCH)
 }
 
 /// The link's state, then the notice that matters most with the time it came, then the
@@ -1290,6 +1628,7 @@ fn activity_text(activity: &Activity) -> String {
         ActivityState::Attachment(AttachmentState::Opened) => format!("opened {name}"),
         ActivityState::Attachment(AttachmentState::Failed(error)) => format!("{name}: {error}"),
         ActivityState::PreviewFailed(reason) => format!("{name}: {}", one_line(reason)),
+        ActivityState::ChatUnavailable => "couldn't open chat".to_owned(),
     }
 }
 
@@ -1314,8 +1653,8 @@ mod tests {
         Notice, PreviewState, ReactionCount, ReplyView, SendState,
     };
 
-    use super::{lay_out_draft, list_time, status_line, switcher_area};
-    use crate::app::{App, Focus, PendingKey, Switcher, VimMode};
+    use super::{lay_out_draft, list_time, search_overlay_area, status_line};
+    use crate::app::{App, Focus, PendingKey, SearchTarget, VimMode};
     use crate::compose::Draft;
     use crate::test_support::{
         app, app_with_images, at, chat, conversation, draw, finish_decodes, message, mine, now,
@@ -2759,74 +3098,334 @@ mod tests {
     }
 
     #[test]
-    fn quick_switcher_renders_overlay_filtering_and_tiny_terminals() {
+    fn chats_known_filter_title_and_empty_states() {
+        use crate::test_support::unknown_chat;
+
         let mut app = app();
-        app.on_session(Event::Link(LinkState::Connected));
+        // Known-only while contacts loading and chats empty -> "Loading contacts…"
+        app.known_only = true;
+        app.on_session(Event::ContactsLoading(true));
+        let term = draw(&mut app, 80, 15);
+        let all = screen(&term).join("\n");
+        assert!(all.contains("Chats · known"), "{all}");
+        assert!(all.contains("Loading contacts…"), "{all}");
+
+        // Unknown chats present while contacts still loading -> "Loading contacts…"
+        app.on_session(Event::Chats(vec![unknown_chat(1, "+15555550199")]));
+        let term = draw(&mut app, 80, 15);
+        assert!(inside(&term, app.areas.list)[0].contains("Loading contacts…"));
+
+        // Contacts finished loading, still no known chats -> "No known contacts"
+        app.on_session(Event::ContactsLoading(false));
+        let term = draw(&mut app, 80, 15);
+        assert!(inside(&term, app.areas.list)[0].contains("No known contacts"));
+    }
+
+    #[test]
+    fn conversation_post_jump_highlights_and_title_match_counts_render() {
+        let mut app = app();
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![
+                message(1, "meet for Coffee"),
+                message(2, "no match here"),
+                message(3, "coffee later"),
+            ],
+        ))));
+        app.focus = Focus::Messages;
+        app.active_message_search = Some("coffee".to_owned());
+        app.message_search_match = Some(1);
+        let term = draw(&mut app, 80, 15);
+        let header = text_in(&term, app.areas.messages)[0].clone();
+        assert!(header.contains("Avery Example · 2/2"), "{header}");
+
+        // Verify highlight background color was painted on matched cells.
+        let buf = term.backend().buffer();
+        let has_highlight = (app.areas.messages.top()..app.areas.messages.bottom()).any(|y| {
+            (app.areas.messages.left()..app.areas.messages.right())
+                .any(|x| matches!(buf[(x, y)].bg, Color::Yellow | Color::LightYellow))
+        });
+        assert!(
+            has_highlight,
+            "expected search highlight cells in messages pane"
+        );
+
+        // When matches exist but no active match is selected, show "{n} matches".
+        app.message_search_match = None;
+        let term = draw(&mut app, 80, 15);
+        assert!(text_in(&term, app.areas.messages)[0].contains("2 matches"));
+
+        // Single match without active selection uses singular "1 match".
+        app.active_message_search = Some("later".to_owned());
+        let term = draw(&mut app, 80, 15);
+        assert!(text_in(&term, app.areas.messages)[0].contains("1 match"));
+
+        // No matches shows "no matches" in the title.
+        app.active_message_search = Some("absent".to_owned());
+        app.message_search_match = None;
+        let term = draw(&mut app, 80, 15);
+        assert!(text_in(&term, app.areas.messages)[0].contains("no matches"));
+
+        // OpenChatFailed surfaces "couldn't open chat" in the status line.
+        app.on_session(Event::OpenChatFailed { chat_id: 99 });
+        assert!(status(&app).contains("couldn't open chat"));
+    }
+
+    #[test]
+    fn unified_search_overlay_renders_empty_searching_and_error_states() {
+        let mut app = app();
+        app.search.open = true;
+
+        // Empty query with no chats shows Search title, placeholder, CHATS, and hides MESSAGES.
+        let term = draw(&mut app, 80, 24);
+        let popup = app.areas.search_overlay.expect("search overlay area");
+        let rows = text_in(&term, popup);
+        assert!(rows[0].contains(" Search "), "{rows:#?}");
+        assert!(
+            rows[1].contains("> Type to search chats & messages"),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|r| r.contains("CHATS")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("No chats yet")), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("MESSAGES")), "{rows:#?}");
+
+        // Populated chats with empty query list chats immediately as a switcher.
         let chats: Vec<_> = (1..=20)
             .map(|i| chat(i, &format!("Contact {i:02} Example")))
             .collect();
         app.on_session(Event::Chats(chats));
-        app.switcher = Some(Switcher::default());
-
-        let terminal = draw(&mut app, 80, 24);
-        let popup = app.areas.switcher.expect("switcher popup area");
-        let rows = text_in(&terminal, popup);
-        assert!(rows[0].contains(" Switch Chat "), "{rows:#?}");
-        assert!(rows[1].contains("> Type to filter"), "{rows:#?}");
+        let term = draw(&mut app, 80, 24);
+        let rows = text_in(&term, app.areas.search_overlay.unwrap());
         assert!(
             rows.iter().any(|r| r.contains("Contact 01 Example")),
             "{rows:#?}"
         );
-        assert_eq!(app.areas.switcher_rows[0].1, 1);
+        assert_eq!(app.areas.search_rows[0].1, SearchTarget::Chat(1));
 
-        // Filtered query & cursor scrolled down into the list.
-        app.switcher = Some(Switcher {
-            query: "example".to_owned(),
-            cursor: 15,
-            offset: 0,
-        });
-        let terminal = draw(&mut app, 80, 24);
-        let rows = text_in(&terminal, app.areas.switcher.unwrap());
-        assert!(rows[1].contains("> example"), "{rows:#?}");
+        // Scrolling cursor down reveals later chats.
+        app.search.cursor = 15;
+        let term = draw(&mut app, 80, 24);
+        let rows = text_in(&term, app.areas.search_overlay.unwrap());
         assert!(
             rows.iter().any(|r| r.contains("Contact 16 Example")),
             "{rows:#?}"
         );
 
-        // No matching chats message.
-        app.switcher = Some(Switcher {
-            query: "nomatch".to_owned(),
-            cursor: 0,
-            offset: 0,
+        // Non-empty query while searching shows Searching… under MESSAGES.
+        app.search.query.insert("dinner");
+        app.search.submitted_query = Some("dinner".to_owned());
+        app.search.searching = true;
+        app.search.cursor = 0;
+        let term = draw(&mut app, 80, 24);
+        let text = screen(&term).join("\n");
+        assert!(text.contains("MESSAGES"), "{text}");
+        assert!(text.contains("Searching…"), "{text}");
+
+        // Unsupported falls back to open-chat search with MESSAGES (open chat) header.
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![message(10, "still on for dinner?")],
+        ))));
+        app.on_session(Event::SearchResults {
+            query: "dinner".to_owned(),
+            results: Vec::new(),
+            unsupported: true,
+            error: None,
         });
-        let terminal = draw(&mut app, 80, 24);
-        let rows = text_in(&terminal, app.areas.switcher.unwrap());
+        let term = draw(&mut app, 80, 24);
+        let text = screen(&term).join("\n");
+        assert!(text.contains("MESSAGES (open chat)"), "{text}");
+        assert!(text.contains("still on for dinner?"), "{text}");
+
+        // Error state.
+        app.on_session(Event::SearchResults {
+            query: "dinner".to_owned(),
+            results: Vec::new(),
+            unsupported: false,
+            error: Some("database unavailable".to_owned()),
+        });
+        let term = draw(&mut app, 80, 24);
         assert!(
-            rows.iter().any(|r| r.contains("no matching chats")),
-            "{rows:#?}"
+            screen(&term)
+                .join("\n")
+                .contains("Search failed: database unavailable")
         );
 
-        // Very long query tail-truncates cleanly and renders across tiny terminals without panicking.
-        app.switcher = Some(Switcher {
-            query: "a_very_long_search_query_with_emoji_👍_and_more_text_here".to_owned(),
-            cursor: 0,
-            offset: 0,
+        // Empty results state.
+        app.on_session(Event::SearchResults {
+            query: "dinner".to_owned(),
+            results: Vec::new(),
+            unsupported: false,
+            error: None,
         });
+        let term = draw(&mut app, 80, 24);
+        assert!(screen(&term).join("\n").contains("No matching messages"));
+    }
+
+    #[test]
+    fn unified_search_overlay_renders_combined_hits_scrolling_and_tiny_terminals() {
+        use crate::test_support::search_hit;
+
+        let mut app = app();
+        app.search.open = true;
+        app.search.query.insert("dinner");
+        app.search.submitted_query = Some("dinner".to_owned());
+        app.on_session(Event::Chats(vec![
+            chat(1, "Dinner Crew"),
+            chat(2, "Book Club"),
+        ]));
+        let mut own_hit = search_hit(
+            2,
+            "Book Club",
+            20,
+            "we talked for a long time and finally picked dinner at seven tonight",
+        );
+        own_hit.from_me = true;
+        own_hit.sender = None;
+        own_hit.at = at("2026-12-08T14:20:00Z"); // Tue, Dec 8 (this year)
+        let mut group_hit = search_hit(3, "Weekend plans", 21, "meet for dinner");
+        group_hit.sender = Some("Alex Example".to_owned());
+        group_hit.at = at("2025-11-03T10:00:00Z"); // prior year
+        let mut att_hit = search_hit(1, "Dinner Crew", 22, "");
+        att_hit.at = now(); // today
+        app.on_session(Event::SearchResults {
+            query: "dinner".to_owned(),
+            results: vec![own_hit, group_hit, att_hit],
+            unsupported: false,
+            error: None,
+        });
+        app.search.cursor = 2; // select second message hit
+        let term = draw(&mut app, 80, 24);
+        let popup = app.areas.search_overlay.unwrap();
+        let text = text_in(&term, popup).join("\n");
+        assert!(text.contains("CHATS"), "{text}");
+        assert!(text.contains("Dinner Crew"), "{text}");
+        assert!(text.contains("MESSAGES"), "{text}");
+        assert!(text.contains("Book Club · you · Tue, Dec 8"), "{text}");
+        assert!(
+            text.contains("Weekend plans · Alex Example · Nov 3, 2025"),
+            "{text}"
+        );
+        assert!(text.contains("[attachment]"), "{text}");
+        // Verify snippet match highlight painted inside overlay.
+        let buf = term.backend().buffer();
+        let has_highlight = (popup.top()..popup.bottom())
+            .any(|y| (popup.left()..popup.right()).any(|x| buf[(x, y)].bg == Color::Yellow));
+        assert!(
+            has_highlight,
+            "expected highlighted match inside Search overlay"
+        );
+
+        // Scrolling back up moves offset cleanly.
+        app.search.cursor = 1;
+        draw(&mut app, 80, 14);
+        app.search.cursor = 0;
+        draw(&mut app, 80, 14);
+
+        // Long query with emoji + tiny/narrow terminals (0x0..=45x15) never panic.
+        app.search.query.insert(&" very_long_query_👍".repeat(5));
         for width in 0..=45 {
             for height in 0..=15 {
                 draw(&mut app, width, height);
             }
         }
-        // Also exercise tiny terminals when matches are non-empty.
-        app.switcher = Some(Switcher::default());
-        for width in 1..=20 {
-            for height in 1..=8 {
-                draw(&mut app, width, height);
+
+        // Huge screen dimensions do not overflow search_overlay_area.
+        let huge = search_overlay_area(Rect::new(0, 0, u16::MAX, u16::MAX));
+        assert_eq!((huge.width, huge.height), (76, 24));
+    }
+
+    #[test]
+    fn unified_search_overlay_skips_inline_photo_drawing() {
+        let (mut app, backend) = app_with_images();
+        let mut msg = message(10, "photo");
+        let mut p = photo("a.jpg");
+        p.preview = PreviewState::Ready(PathBuf::from("/tmp/a.jpg"));
+        msg.attachments = vec![p];
+        app.on_session(Event::Conversation(Some(conversation(1, vec![msg]))));
+        draw(&mut app, 80, 20);
+        finish_decodes(&mut app, &backend);
+
+        // While Search overlay is open, photos are not rendered or recorded as hit areas.
+        app.search.open = true;
+        let term = draw(&mut app, 80, 20);
+        assert_eq!(app.areas.photos, []);
+        assert!(!screen(&term).join("\n").contains('▓'));
+
+        // Once closed, photos render normally again.
+        app.search.open = false;
+        let term = draw(&mut app, 80, 20);
+        assert_eq!(app.areas.photos.len(), 1);
+        assert!(screen(&term).join("\n").contains('▓'));
+    }
+
+    #[test]
+    fn search_highlights_preserve_rail_and_box_chrome_and_tiny_terminals() {
+        let mut incoming = message(1, "meet for dinner tonight");
+        incoming.sender = Some("Dinner Host".to_owned());
+        incoming.reply = Some(ReplyView::Quote("dinner plans?".to_owned()));
+        incoming.attachments = vec![photo("dinner.jpg")];
+        let outgoing = mine(2, "bring dinner dessert");
+        let mut conv = conversation(1, vec![incoming, outgoing]);
+        conv.is_group = true;
+
+        for style in [MessageStyle::Rail, MessageStyle::Box] {
+            let mut app = app();
+            app.message_style = style;
+            app.vim = true;
+            app.on_session(Event::Chats(vec![chat(1, "Plans")]));
+            app.on_session(Event::Conversation(Some(conv.clone())));
+            app.active_message_search = Some("dinner".to_owned());
+            app.message_search_match = Some(0);
+
+            let term = draw(&mut app, 80, 24);
+            let buf = term.backend().buffer();
+            let area = content_area(app.areas.messages);
+            let mut highlighted_body_cells = 0;
+            let mut chrome_cells = 0;
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    let cell = &buf[(x, y)];
+                    let is_reply_bar = x >= area.x + 2 && buf[(x - 2, y)].symbol() == "↪";
+                    let is_chrome = matches!(cell.symbol(), "▎" | "▕" | "╭" | "╮" | "╰" | "╯")
+                        || (cell.symbol() == "│" && !is_reply_bar);
+                    if is_chrome {
+                        chrome_cells += 1;
+                        assert!(
+                            cell.modifier.contains(Modifier::DIM),
+                            "{style:?} chrome cell {:?} lost DIM",
+                            cell.symbol()
+                        );
+                        assert_eq!(
+                            cell.bg,
+                            Color::Reset,
+                            "{style:?} chrome cell {:?} must not be highlighted",
+                            cell.symbol()
+                        );
+                    }
+                    if matches!(cell.bg, Color::Yellow | Color::LightYellow) {
+                        highlighted_body_cells += 1;
+                    }
+                }
             }
+            assert!(chrome_cells > 0, "{style:?} should draw framing chrome");
+            assert!(
+                highlighted_body_cells >= 18,
+                "{style:?} should highlight matches across sender/reply/caption/body, got {highlighted_body_cells}"
+            );
         }
 
-        // Huge screen dimensions do not overflow switcher_area.
-        let huge = switcher_area(Rect::new(0, 0, u16::MAX, u16::MAX));
-        assert_eq!((huge.width, huge.height), (60, 16));
+        // Tiny terminals (0x0..=20x8) never panic with Box style, Vim, highlights, and Search modal.
+        let mut app = app();
+        app.message_style = MessageStyle::Box;
+        app.vim = true;
+        app.on_session(Event::Chats(vec![chat(1, "Plans")]));
+        app.on_session(Event::Conversation(Some(conv)));
+        app.active_message_search = Some("dinner".to_owned());
+        app.search.open = true;
+        app.search.query.insert("dinner");
+        for (w, h) in [(0, 0), (1, 1), (4, 3), (10, 5), (20, 8)] {
+            draw(&mut app, w, h);
+        }
     }
 }

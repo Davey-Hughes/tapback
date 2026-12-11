@@ -637,6 +637,82 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+/// Non-overlapping case-insensitive byte ranges of `needle` inside `haystack`.
+/// Maps folded positions back to original char boundaries so length-changing Unicode case
+/// mappings (such as `İ`) never split a UTF-8 code point.
+pub(crate) fn find_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+    // Fold char-by-char to match haystack folding (e.g. Greek capital sigma at word end).
+    let needle_lower: String = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_lower.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let mut folded = String::with_capacity(haystack.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let encoded = lower.encode_utf8(&mut buf);
+            folded.push_str(encoded);
+            for _ in 0..encoded.len() {
+                map.push((orig_start, orig_end));
+            }
+        }
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = folded[pos..].find(&needle_lower) {
+        let f_start = pos + rel;
+        let f_end = f_start + needle_lower.len();
+        let orig_start = map[f_start].0;
+        let orig_end = map[f_end - 1].1;
+        if ranges.last().is_none_or(|prev| prev.end <= orig_start) {
+            ranges.push(orig_start..orig_end);
+        }
+        pos = f_end;
+    }
+    ranges
+}
+
+/// Applies `highlight` to every case-insensitive occurrence of `needle` within `line`'s spans,
+/// preserving existing styles and line alignment.
+pub(crate) fn highlight_line(line: Line<'static>, needle: &str, highlight: Style) -> Line<'static> {
+    if needle.is_empty() {
+        return line;
+    }
+    let alignment = line.alignment;
+    let line_style = line.style;
+    let mut spans = Vec::with_capacity(line.spans.len());
+    for span in line.spans {
+        let content = span.content.as_ref();
+        let ranges = find_matches(content, needle);
+        if ranges.is_empty() {
+            spans.push(span);
+            continue;
+        }
+        let mut cursor = 0;
+        for range in ranges {
+            if cursor < range.start {
+                spans.push(Span::styled(
+                    content[cursor..range.start].to_owned(),
+                    span.style,
+                ));
+            }
+            spans.push(Span::styled(
+                content[range.start..range.end].to_owned(),
+                span.style.patch(highlight),
+            ));
+            cursor = range.end;
+        }
+        if cursor < content.len() {
+            spans.push(Span::styled(content[cursor..].to_owned(), span.style));
+        }
+    }
+    let mut out = Line::from(spans).style(line_style);
+    out.alignment = alignment;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1168,5 +1244,46 @@ mod tests {
             caption_text(&missing, 60, true, true),
             "[attachment missing]"
         );
+    }
+
+    #[test]
+    fn find_matches_and_highlight_line_handle_case_and_unicode() {
+        use super::{find_matches, highlight_line};
+        use ratatui::layout::Alignment;
+        use ratatui::style::{Color, Style};
+        use ratatui::text::Span;
+
+        assert_eq!(find_matches("hello", ""), []);
+        assert_eq!(find_matches("", "a"), []);
+        assert_eq!(
+            find_matches("Hello HELLO hello", "hello"),
+            [0..5, 6..11, 12..17]
+        );
+
+        // Turkish capital dotted I expands in lowercase; match ranges must stay on char boundaries.
+        let turkish = "İstanbul city";
+        let ranges = find_matches(turkish, "city");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&turkish[ranges[0].clone()], "city");
+
+        // Greek capital sigma at word end folds identically in haystack and needle.
+        let full = 0.."ΛΟΓΟΣ".len();
+        assert_eq!(find_matches("ΛΟΓΟΣ", "ΛΟΓΟΣ"), std::slice::from_ref(&full));
+        assert_eq!(find_matches("ΛΟΓΟΣ", "λογοσ"), std::slice::from_ref(&full));
+
+        let hi = Style::new().bg(Color::Yellow).fg(Color::Black);
+        let line = Line::from(vec![
+            Span::raw("Meet for "),
+            Span::styled("Dinner", Style::new().fg(Color::Cyan)),
+            Span::raw(" tonight"),
+        ])
+        .right_aligned();
+        let highlighted = highlight_line(line, "dinner", hi);
+        assert_eq!(highlighted.alignment, Some(Alignment::Right));
+        assert_eq!(highlighted.to_string(), "Meet for Dinner tonight");
+        assert_eq!(highlighted.spans[1].content, "Dinner");
+        assert_eq!(highlighted.spans[1].style.bg, Some(Color::Yellow));
+        assert_eq!(highlighted.spans[1].style.fg, Some(Color::Black));
+        assert_eq!(highlighted.spans[0].style.bg, None);
     }
 }

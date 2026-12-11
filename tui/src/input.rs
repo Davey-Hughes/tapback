@@ -9,7 +9,7 @@ use tapback_core::session::{
     Action, AttachmentKind, Body, LinkState, MessageKey, MessageView, PreviewState, SendState,
 };
 
-use crate::app::{App, Focus, PendingKey, Switcher, VimMode};
+use crate::app::{App, Focus, PendingKey, SEARCH_DEBOUNCE, SearchState, SearchTarget, VimMode};
 use crate::compose::Draft;
 
 /// How many rows a turn of the wheel scrolls.
@@ -31,10 +31,7 @@ impl App {
             // is the keystroke.
             Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(*key),
             Event::Mouse(mouse) => self.on_mouse(*mouse),
-            Event::Paste(text) => {
-                self.paste(text);
-                Vec::new()
-            }
+            Event::Paste(text) => self.paste(text),
             Event::FocusLost => {
                 self.set_terminal_focused(false);
                 Vec::new()
@@ -54,6 +51,14 @@ impl App {
         let Some(conversation) = &self.conversation else {
             self.seen_newest = None;
             self.older_asked = None;
+            if !self.initial_open_attempted
+                && self.opened.is_none()
+                && let Some(chat_id) = self.selected_chat_id()
+            {
+                self.initial_open_attempted = true;
+                self.opened = Some(chat_id);
+                return vec![Action::OpenChat { chat_id }];
+            }
             return Vec::new();
         };
         let mut actions = Vec::new();
@@ -102,19 +107,21 @@ impl App {
                     return Vec::new();
                 }
                 KeyCode::Char('k') => {
-                    if self.switcher.is_some() {
-                        self.switcher = None;
-                    } else {
-                        self.switcher = Some(Switcher::default());
-                        self.clear_vim_pending();
+                    if self.search.open {
+                        return self.close_search();
                     }
+                    self.open_search();
+                    return Vec::new();
+                }
+                KeyCode::Char('f') => {
+                    self.open_search();
                     return Vec::new();
                 }
                 _ => {}
             }
         }
-        if self.switcher.is_some() {
-            return self.switcher_key(key);
+        if self.search.open {
+            return self.search_key(key);
         }
         if ctrl {
             match key.code {
@@ -141,40 +148,10 @@ impl App {
     }
 
     fn pane_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.vim {
-            if self.pending_key == Some(PendingKey::G) {
-                self.pending_key = None;
-                if plain(key) && key.code == KeyCode::Char('g') {
-                    match self.focus {
-                        Focus::List => {
-                            self.chat_cursor = 0;
-                            self.list_offset = 0;
-                        }
-                        Focus::Messages => self.jump_messages_top(),
-                        Focus::Compose => {}
-                    }
-                }
-                return Vec::new();
-            }
-            if ctrl {
-                match (key.code, self.focus) {
-                    (KeyCode::Char('d'), Focus::List) => {
-                        self.scroll_list(Toward::Bottom, self.list_half_page());
-                    }
-                    (KeyCode::Char('u'), Focus::List) => {
-                        self.scroll_list(Toward::Top, self.list_half_page());
-                    }
-                    (KeyCode::Char('d'), Focus::Messages) => {
-                        self.scroll_messages(Toward::Bottom, self.messages_half_page());
-                    }
-                    (KeyCode::Char('u'), Focus::Messages) => {
-                        self.scroll_messages(Toward::Top, self.messages_half_page());
-                    }
-                    _ => {}
-                }
-                return Vec::new();
-            }
+        if self.vim
+            && let Some(actions) = self.vim_pane_prefix(key)
+        {
+            return actions;
         }
         if !plain(key) {
             return Vec::new();
@@ -182,13 +159,29 @@ impl App {
         match (key.code, self.focus) {
             (KeyCode::Char('q'), _) => self.quit = true,
             (KeyCode::Char('r'), _) => return vec![Action::Reconnect],
+            (KeyCode::Char('f'), _) => self.toggle_known_only(),
+            (KeyCode::Char('/'), Focus::List | Focus::Messages) => self.open_search(),
+            (KeyCode::Right | KeyCode::Char('l'), Focus::List) => {
+                self.set_focus(Focus::Messages);
+            }
+            (KeyCode::Left | KeyCode::Char('h'), Focus::Messages) => {
+                self.set_focus(Focus::List);
+            }
             (KeyCode::Up | KeyCode::Char('k'), Focus::List) => {
                 self.chat_cursor = self.chat_cursor.saturating_sub(1);
+                return self.preview_selected_chat();
             }
             (KeyCode::Down | KeyCode::Char('j'), Focus::List) => {
-                self.chat_cursor = (self.chat_cursor + 1).min(self.chats.len().saturating_sub(1));
+                let last = self.visible_chats().len().saturating_sub(1);
+                self.chat_cursor = (self.chat_cursor + 1).min(last);
+                return self.preview_selected_chat();
             }
             (KeyCode::Enter, Focus::List) => return self.open_chat(self.chat_cursor),
+            (KeyCode::Char('n'), Focus::Messages) => self.step_message_match(true),
+            (KeyCode::Char('N'), Focus::Messages) => self.step_message_match(false),
+            (KeyCode::Esc, Focus::Messages) if self.active_message_search.is_some() => {
+                self.clear_message_search();
+            }
             (KeyCode::Up | KeyCode::Char('k'), Focus::Messages) => {
                 self.step_message_cursor(Toward::Top);
             }
@@ -206,16 +199,11 @@ impl App {
                 self.pending_key = Some(PendingKey::G);
             }
             (KeyCode::Char('G'), Focus::List) if self.vim => {
-                self.chat_cursor = self.chats.len().saturating_sub(1);
+                self.chat_cursor = self.visible_chats().len().saturating_sub(1);
+                return self.preview_selected_chat();
             }
             (KeyCode::Char('G'), Focus::Messages) if self.vim => {
                 self.jump_messages_bottom();
-            }
-            (KeyCode::Char('l'), Focus::List) if self.vim => {
-                self.set_focus(Focus::Messages);
-            }
-            (KeyCode::Char('h'), Focus::Messages) if self.vim => {
-                self.set_focus(Focus::List);
             }
             (KeyCode::Char('i' | 'a'), Focus::List | Focus::Messages)
                 if self.vim && self.compose_chat().is_some() =>
@@ -227,61 +215,221 @@ impl App {
         Vec::new()
     }
 
-    fn switcher_key(&mut self, key: KeyEvent) -> Vec<Action> {
+    fn vim_pane_prefix(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+        if self.pending_key == Some(PendingKey::G) {
+            self.pending_key = None;
+            if plain(key) && key.code == KeyCode::Char('g') {
+                match self.focus {
+                    Focus::List => {
+                        self.chat_cursor = 0;
+                        self.list_offset = 0;
+                        return Some(self.preview_selected_chat());
+                    }
+                    Focus::Messages => self.jump_messages_top(),
+                    Focus::Compose => {}
+                }
+            }
+            return Some(Vec::new());
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match (key.code, self.focus) {
+                (KeyCode::Char('d'), Focus::List) => {
+                    self.scroll_list(Toward::Bottom, self.list_half_page());
+                    return Some(self.preview_selected_chat());
+                }
+                (KeyCode::Char('u'), Focus::List) => {
+                    self.scroll_list(Toward::Top, self.list_half_page());
+                    return Some(self.preview_selected_chat());
+                }
+                (KeyCode::Char('d'), Focus::Messages) => {
+                    self.scroll_messages(Toward::Bottom, self.messages_half_page());
+                }
+                (KeyCode::Char('u'), Focus::Messages) => {
+                    self.scroll_messages(Toward::Top, self.messages_half_page());
+                }
+                _ => {}
+            }
+            return Some(Vec::new());
+        }
+        None
+    }
+
+    /// Opens whichever chat `chat_cursor` now highlights when it differs from `self.opened`,
+    /// keeping focus on the chat list so moving through chats previews each one immediately.
+    fn preview_selected_chat(&mut self) -> Vec<Action> {
+        let Some(chat_id) = self.selected_chat_id() else {
+            return Vec::new();
+        };
+        if self.opened == Some(chat_id) {
+            return Vec::new();
+        }
+        self.initial_open_attempted = true;
+        self.opened = Some(chat_id);
+        vec![Action::OpenChat { chat_id }]
+    }
+
+    fn toggle_known_only(&mut self) {
+        self.clear_vim_pending();
+        let selected = self.selected_chat_id();
+        self.known_only = !self.known_only;
+        self.reanchor_chat_cursor(selected);
+    }
+
+    fn clear_message_search(&mut self) {
+        self.active_message_search = None;
+        self.message_search_match = None;
+        self.pending_search_jump = None;
+    }
+
+    fn open_search(&mut self) {
+        self.clear_vim_pending();
+        if !self.search.open {
+            self.search = SearchState {
+                open: true,
+                ..SearchState::default()
+            };
+        }
+    }
+
+    fn close_search(&mut self) -> Vec<Action> {
+        self.search.open = false;
+        self.search.debounce_deadline = None;
+        let was_searching = self.search.searching;
+        self.search.searching = false;
+        if was_searching {
+            self.search.submitted_query = None;
+            vec![Action::ClearSearch]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn on_search_query_changed(&mut self, prev_trimmed: &str) -> Vec<Action> {
+        let query = self.search.query.text().trim().to_owned();
+        if query == prev_trimmed {
+            return Vec::new();
+        }
+        self.search.cursor = 0;
+        self.search.offset = 0;
+        self.search.results.clear();
+        self.search.error = None;
+        self.search.local_fallback = false;
+        if query.is_empty() {
+            self.search.debounce_deadline = None;
+            self.search.searching = false;
+            self.search.submitted_query = None;
+            return vec![Action::ClearSearch];
+        }
+        self.search.debounce_deadline = Some((self.mono_clock)() + SEARCH_DEBOUNCE);
+        self.search.searching = false;
+        self.search.submitted_query = None;
+        Vec::new()
+    }
+
+    fn step_message_match(&mut self, forward: bool) {
+        self.clear_vim_pending();
+        let matches = self.message_search_matches();
+        if matches.is_empty() {
+            self.message_search_match = None;
+            return;
+        }
+        let next = match (self.message_search_match, forward) {
+            (None, true) => 0,
+            (None, false) => matches.len() - 1,
+            (Some(cur), true) => (cur + 1) % matches.len(),
+            (Some(cur), false) => (cur + matches.len() - 1) % matches.len(),
+        };
+        self.message_search_match = Some(next);
+        self.message_cursor = Some(matches[next]);
+        self.reveal_cursor = true;
+        self.scroll_anchor = None;
+    }
+
+    fn search_key(&mut self, key: KeyEvent) -> Vec<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => self.switcher = None,
-            KeyCode::Enter => {
-                let selected = self.switcher.as_ref().and_then(|switcher| {
-                    self.switcher_matches()
-                        .get(switcher.cursor)
-                        .map(|&(index, _)| index)
-                });
-                if let Some(index) = selected {
-                    self.switcher = None;
-                    return self.open_chat(index);
-                }
-            }
+            KeyCode::Esc => return self.close_search(),
             KeyCode::Up => {
-                if let Some(switcher) = &mut self.switcher {
-                    switcher.cursor = switcher.cursor.saturating_sub(1);
-                }
+                self.search.cursor = self.search.cursor.saturating_sub(1);
             }
             KeyCode::Char('p') if ctrl => {
-                if let Some(switcher) = &mut self.switcher {
-                    switcher.cursor = switcher.cursor.saturating_sub(1);
-                }
+                self.search.cursor = self.search.cursor.saturating_sub(1);
             }
             KeyCode::Down => {
-                let last = self.switcher_matches().len().saturating_sub(1);
-                if let Some(switcher) = &mut self.switcher {
-                    switcher.cursor = (switcher.cursor + 1).min(last);
-                }
+                let last = self.search_targets().len().saturating_sub(1);
+                self.search.cursor = (self.search.cursor + 1).min(last);
             }
             KeyCode::Char('n') if ctrl => {
-                let last = self.switcher_matches().len().saturating_sub(1);
-                if let Some(switcher) = &mut self.switcher {
-                    switcher.cursor = (switcher.cursor + 1).min(last);
-                }
+                let last = self.search_targets().len().saturating_sub(1);
+                self.search.cursor = (self.search.cursor + 1).min(last);
             }
-            KeyCode::Backspace => {
-                if let Some(switcher) = &mut self.switcher
-                    && switcher.query.pop().is_some()
+            KeyCode::Enter => {
+                if let Some(&target) = self.search_targets().get(self.search.cursor) {
+                    return self.open_search_target(target);
+                }
+                if self.search.debounce_deadline.is_some()
+                    && !self.search.query.text().trim().is_empty()
                 {
-                    switcher.cursor = 0;
-                    switcher.offset = 0;
+                    return self.dispatch_search_now();
                 }
             }
-            KeyCode::Char(c) if plain(key) => {
-                if let Some(switcher) = &mut self.switcher {
-                    switcher.query.push(c);
-                    switcher.cursor = 0;
-                    switcher.offset = 0;
+            _ => {
+                let prev_trimmed = self.search.query.text().trim().to_owned();
+                if edit_single_line(&mut self.search.query, key) {
+                    return self.on_search_query_changed(&prev_trimmed);
                 }
             }
-            _ => {}
         }
         Vec::new()
+    }
+
+    fn open_search_target(&mut self, target: SearchTarget) -> Vec<Action> {
+        match target {
+            SearchTarget::Chat(chat_id) => {
+                let mut actions = self.close_search();
+                self.clear_message_search();
+                let focus = if !self.read_only && self.link == LinkState::Connected {
+                    Focus::Compose
+                } else {
+                    Focus::Messages
+                };
+                actions.extend(self.open_chat_id(chat_id, focus));
+                actions
+            }
+            SearchTarget::Message(index) => {
+                let Some(hit) = self.search.results.get(index).cloned() else {
+                    return Vec::new();
+                };
+                let query = self
+                    .search
+                    .submitted_query
+                    .clone()
+                    .unwrap_or_else(|| self.search.query.text().trim().to_owned());
+                let mut actions = self.close_search();
+                self.active_message_search = (!query.is_empty()).then_some(query.clone());
+                self.pending_search_jump = Some((hit.chat_id, hit.message_id, query));
+                if self.opened == Some(hit.chat_id)
+                    && self
+                        .conversation
+                        .as_ref()
+                        .is_some_and(|c| c.chat_id == hit.chat_id && !c.messages.is_empty())
+                {
+                    if let Some(pos) = self
+                        .visible_chats()
+                        .iter()
+                        .position(|chat| chat.id == hit.chat_id)
+                    {
+                        self.chat_cursor = pos;
+                    }
+                    self.opened = Some(hit.chat_id);
+                    self.set_focus(Focus::Messages);
+                    self.apply_pending_search_jump();
+                    return actions;
+                }
+                actions.extend(self.open_chat_id(hit.chat_id, Focus::Messages));
+                actions
+            }
+        }
     }
 
     fn compose_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -555,22 +703,18 @@ impl App {
         vec![Action::SendText { text }]
     }
 
-    fn paste(&mut self, text: &str) {
-        if let Some(switcher) = &mut self.switcher {
-            if !text.is_empty() {
-                let single = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-                switcher.query.push_str(&single);
-                switcher.cursor = 0;
-                switcher.offset = 0;
-            }
-            return;
-        }
+    fn paste(&mut self, text: &str) -> Vec<Action> {
         if text.is_empty() {
-            return;
+            return Vec::new();
+        }
+        if self.search.open {
+            let prev_trimmed = self.search.query.text().trim().to_owned();
+            self.search.query.insert(&single_line_paste(text));
+            return self.on_search_query_changed(&prev_trimmed);
         }
         let save_undo = self.vim && !self.insert_undo_saved;
         let Some(draft) = self.compose_draft() else {
-            return;
+            return Vec::new();
         };
         if save_undo {
             draft.save_undo();
@@ -581,42 +725,70 @@ impl App {
         self.vim_mode = VimMode::Insert;
         self.clear_vim_pending();
         self.insert_undo_saved = self.vim;
+        Vec::new()
     }
 
     fn open_chat(&mut self, index: usize) -> Vec<Action> {
-        let Some(chat_id) = self.chats.get(index).map(|chat| chat.id) else {
+        let Some(chat_id) = self.visible_chats().get(index).map(|chat| chat.id) else {
             return Vec::new();
         };
         self.chat_cursor = index;
-        self.opened = Some(chat_id);
         // Whether the chat can send comes only with its messages, so the link and the read-only
         // flag decide now. A chat that cannot take a message opens for reading.
-        if !self.read_only && self.link == LinkState::Connected {
+        let focus = if !self.read_only && self.link == LinkState::Connected {
+            Focus::Compose
+        } else {
+            Focus::Messages
+        };
+        self.open_chat_id(chat_id, focus)
+    }
+
+    fn open_chat_id(&mut self, chat_id: i64, focus: Focus) -> Vec<Action> {
+        if let Some(index) = self
+            .visible_chats()
+            .iter()
+            .position(|chat| chat.id == chat_id)
+        {
+            self.chat_cursor = index;
+        }
+        let already_open = self.opened == Some(chat_id);
+        self.initial_open_attempted = true;
+        self.opened = Some(chat_id);
+        if focus == Focus::Compose {
             self.enter_compose_insert();
         } else {
-            self.focus = Focus::Messages;
+            self.focus = focus;
             self.clear_vim_pending();
             self.insert_undo_saved = false;
         }
-        vec![Action::OpenChat { chat_id }]
+        if already_open {
+            Vec::new()
+        } else {
+            vec![Action::OpenChat { chat_id }]
+        }
     }
 
-    /// Steps to the next or previous chat relative to the currently opened chat (or `chat_cursor`
-    /// when none is open), clamping at the ends of `self.chats`.
+    /// Steps to the next or previous visible chat relative to the currently opened chat (or
+    /// `chat_cursor` when none is open), clamping at the ends of `visible_chats()`.
     fn step_chat(&mut self, toward: Toward) -> Vec<Action> {
         self.clear_vim_pending();
-        let Some(last) = self.chats.len().checked_sub(1) else {
+        let visible: Vec<i64> = self
+            .visible_chats()
+            .into_iter()
+            .map(|chat| chat.id)
+            .collect();
+        let Some(last) = visible.len().checked_sub(1) else {
             return Vec::new();
         };
         let current = self
             .opened
-            .and_then(|id| self.chats.iter().position(|chat| chat.id == id))
+            .and_then(|id| visible.iter().position(|&cid| cid == id))
             .unwrap_or(self.chat_cursor.min(last));
         let target = match toward {
             Toward::Top => current.saturating_sub(1),
             Toward::Bottom => (current + 1).min(last),
         };
-        if self.opened == Some(self.chats[target].id) {
+        if self.opened == Some(visible[target]) {
             self.chat_cursor = target;
             return Vec::new();
         }
@@ -634,6 +806,7 @@ impl App {
         self.scroll_from_bottom = u16::MAX;
         self.reveal_cursor = true;
         self.scroll_anchor = None;
+        self.sync_search_match_to_cursor();
     }
 
     fn jump_messages_bottom(&mut self) {
@@ -648,6 +821,7 @@ impl App {
         self.scroll_from_bottom = 0;
         self.reveal_cursor = true;
         self.scroll_anchor = None;
+        self.sync_search_match_to_cursor();
     }
 
     fn step_message_cursor(&mut self, toward: Toward) {
@@ -671,6 +845,18 @@ impl App {
         });
         self.reveal_cursor = true;
         self.scroll_anchor = None;
+        self.sync_search_match_to_cursor();
+    }
+
+    fn sync_search_match_to_cursor(&mut self) {
+        if let Some(cursor) = self.message_cursor
+            && let Some(pos) = self
+                .message_search_matches()
+                .iter()
+                .position(|&idx| idx == cursor)
+        {
+            self.message_search_match = Some(pos);
+        }
     }
 
     fn selected(&self) -> Option<&MessageView> {
@@ -785,8 +971,9 @@ impl App {
 
     fn scroll_list(&mut self, toward: Toward, rows: usize) {
         // The list keeps its cursor on screen, so the cursor moves with the rows under it.
-        let last = self.chats.len().saturating_sub(1);
-        let last_offset = self.chats.len().saturating_sub(self.areas.chat_rows.len());
+        let visible_len = self.visible_chats().len();
+        let last = visible_len.saturating_sub(1);
+        let last_offset = visible_len.saturating_sub(self.areas.chat_rows.len());
         (self.list_offset, self.chat_cursor) = match toward {
             Toward::Top => (
                 self.list_offset.saturating_sub(rows),
@@ -801,9 +988,6 @@ impl App {
 
     fn on_mouse(&mut self, mouse: MouseEvent) -> Vec<Action> {
         let at = Position::new(mouse.column, mouse.row);
-        if self.switcher.is_some() {
-            return self.switcher_mouse(mouse.kind, at);
-        }
         // `acts_on` lets only these kinds reach the window.
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -823,40 +1007,21 @@ impl App {
         Vec::new()
     }
 
-    fn switcher_mouse(&mut self, kind: MouseEventKind, at: Position) -> Vec<Action> {
-        match kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(&(_, chat_id)) = self
-                    .areas
-                    .switcher_rows
-                    .iter()
-                    .find(|(rect, _)| rect.contains(at))
-                {
-                    self.switcher = None;
-                    let index = self.chats.iter().position(|chat| chat.id == chat_id);
-                    return index.map_or_else(Vec::new, |index| self.open_chat(index));
-                }
-                if !self.areas.switcher.is_some_and(|rect| rect.contains(at)) {
-                    self.switcher = None;
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                if let Some(switcher) = &mut self.switcher {
-                    switcher.cursor = switcher.cursor.saturating_sub(1);
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                let last = self.switcher_matches().len().saturating_sub(1);
-                if let Some(switcher) = &mut self.switcher {
-                    switcher.cursor = (switcher.cursor + 1).min(last);
-                }
-            }
-            _ => {}
-        }
-        Vec::new()
-    }
-
     fn wheel(&mut self, at: Position, toward: Toward) {
+        if self.search.open {
+            if self
+                .areas
+                .search_overlay
+                .is_some_and(|rect| rect.contains(at))
+            {
+                let last = self.search_targets().len().saturating_sub(1);
+                self.search.cursor = match toward {
+                    Toward::Top => self.search.cursor.saturating_sub(1),
+                    Toward::Bottom => (self.search.cursor + 1).min(last),
+                };
+            }
+            return;
+        }
         if self.areas.list.contains(at) {
             self.scroll_list(toward, usize::from(WHEEL_ROWS));
         } else if self.areas.messages.contains(at) {
@@ -866,8 +1031,24 @@ impl App {
 
     fn click(&mut self, at: Position) -> Vec<Action> {
         let hit = |rect: &Rect| rect.contains(at);
+        if self.search.open {
+            if let Some(&(_, target)) = self.areas.search_rows.iter().find(|(rect, _)| hit(rect)) {
+                return self.open_search_target(target);
+            }
+            if !self
+                .areas
+                .search_overlay
+                .is_some_and(|rect| rect.contains(at))
+            {
+                return self.close_search();
+            }
+            return Vec::new();
+        }
         if let Some(&(_, chat_id)) = self.areas.chat_rows.iter().find(|(rect, _)| hit(rect)) {
-            let index = self.chats.iter().position(|chat| chat.id == chat_id);
+            let index = self
+                .visible_chats()
+                .iter()
+                .position(|chat| chat.id == chat_id);
             return index.map_or_else(Vec::new, |index| self.open_chat(index));
         }
         if hit(&self.areas.compose) {
@@ -878,6 +1059,7 @@ impl App {
             // What was clicked is on screen already: revealing it could move the view under the
             // pointer.
             self.message_cursor = Some(index);
+            self.sync_search_match_to_cursor();
             self.set_focus(Focus::Messages);
         }
         if let Some(&(_, message_id, index)) = self.areas.photos.iter().find(|(rect, ..)| hit(rect))
@@ -918,6 +1100,27 @@ impl Focus {
 fn plain(key: KeyEvent) -> bool {
     !key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Applies single-line text editing keys to `draft`; returns true when the text changed.
+fn edit_single_line(draft: &mut Draft, key: KeyEvent) -> bool {
+    let before = draft.text().to_owned();
+    match key.code {
+        KeyCode::Char(c) if plain(key) => draft.insert(c.encode_utf8(&mut [0; 4])),
+        KeyCode::Backspace => draft.backspace(),
+        KeyCode::Delete => draft.delete(),
+        KeyCode::Left => draft.left(),
+        KeyCode::Right => draft.right(),
+        KeyCode::Home => draft.home(),
+        KeyCode::End => draft.end(),
+        _ => {}
+    }
+    draft.text() != before
+}
+
+/// Collapses pasted line breaks to spaces for single-line search inputs.
+fn single_line_paste(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
 /// Whether the window acts on `event`, as far as the mouse goes: of its reports only those
@@ -1059,19 +1262,20 @@ mod tests {
     #[test]
     fn arrows_and_jk_move_in_the_list() {
         let mut app = connected();
-        for (code, cursor) in [
-            (KeyCode::Down, 1),
-            (KeyCode::Char('j'), 2),
-            (KeyCode::Down, 2),
-            (KeyCode::Up, 1),
-            (KeyCode::Char('k'), 0),
-            (KeyCode::Up, 0),
+        for (code, cursor, expected) in [
+            (KeyCode::Down, 1, vec![Action::OpenChat { chat_id: 2 }]),
+            (KeyCode::Char('j'), 2, vec![Action::OpenChat { chat_id: 3 }]),
+            (KeyCode::Down, 2, vec![]),
+            (KeyCode::Up, 1, vec![Action::OpenChat { chat_id: 2 }]),
+            (KeyCode::Char('k'), 0, vec![Action::OpenChat { chat_id: 1 }]),
+            (KeyCode::Up, 0, vec![]),
         ] {
-            assert_eq!(press(&mut app, code), []);
+            assert_eq!(press(&mut app, code), expected, "{code:?}");
             assert_eq!(app.chat_cursor, cursor, "{code:?}");
+            assert_eq!(app.focus, Focus::List, "{code:?}");
         }
         let mut empty = App::new(false, true);
-        press(&mut empty, KeyCode::Down);
+        assert_eq!(press(&mut empty, KeyCode::Down), []);
         assert_eq!(empty.chat_cursor, 0);
     }
 
@@ -1090,11 +1294,12 @@ mod tests {
             let mut app = connected();
             app.read_only = read_only;
             app.on_session(SessionEvent::Link(link.clone()));
-            press(&mut app, KeyCode::Down);
             assert_eq!(
-                press(&mut app, KeyCode::Enter),
+                press(&mut app, KeyCode::Down),
                 [Action::OpenChat { chat_id: 2 }]
             );
+            // Already opened by moving the cursor; Enter focuses Compose/Messages without reloading.
+            assert_eq!(press(&mut app, KeyCode::Enter), []);
             assert_eq!(app.focus, focus, "{link:?}, read-only {read_only}");
         }
         let mut empty = App::new(false, true);
@@ -1273,11 +1478,11 @@ mod tests {
         open(&mut app, 1, vec![message(10, "hello"), failed]);
         typed(&mut app, "for one");
         app.focus = Focus::List;
-        press(&mut app, KeyCode::Down);
         assert_eq!(
-            press(&mut app, KeyCode::Enter),
+            press(&mut app, KeyCode::Down),
             [Action::OpenChat { chat_id: 2 }]
         );
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
         // Chat 1 shows until chat 2's messages come; what is typed meanwhile is chat 2's.
         assert_eq!(app.focus, Focus::Compose);
         typed(&mut app, "for ");
@@ -1434,7 +1639,7 @@ mod tests {
             assert_eq!(press(&mut app, code), [], "{code:?}");
         }
         assert_eq!(app.message_cursor, None);
-        assert_eq!(app.after_draw(), []);
+        assert_eq!(App::new(false, true).after_draw(), []);
     }
 
     #[test]
@@ -2122,7 +2327,6 @@ mod tests {
         assert_eq!(app.focus, Focus::Messages);
         // Vim-only pane keys do nothing when vim = false.
         for event in [
-            key(KeyCode::Char('h')),
             key(KeyCode::Char('i')),
             key(KeyCode::Char('a')),
             key(KeyCode::Char('g')),
@@ -2139,7 +2343,6 @@ mod tests {
 
         app.focus = Focus::List;
         for event in [
-            key(KeyCode::Char('l')),
             key(KeyCode::Char('i')),
             key(KeyCode::Char('G')),
             with(KeyCode::Char('d'), KeyModifiers::CONTROL),
@@ -2148,6 +2351,55 @@ mod tests {
         }
         assert_eq!(app.focus, Focus::List);
         assert_eq!(app.chat_cursor, 0);
+    }
+
+    #[test]
+    fn h_l_and_left_right_switch_between_list_and_messages_always() {
+        for vim in [false, true] {
+            let mut app = connected();
+            app.vim = vim;
+            open(&mut app, 1, lines(1..=3));
+
+            // Left/Right in Compose still move the draft cursor, never switch panes.
+            typed(&mut app, "ab");
+            assert_eq!(app.drafts[&1].cursor(), 2);
+            press(&mut app, KeyCode::Left);
+            assert_eq!((app.focus, app.drafts[&1].cursor()), (Focus::Compose, 1));
+            press(&mut app, KeyCode::Right);
+            assert_eq!((app.focus, app.drafts[&1].cursor()), (Focus::Compose, 2));
+
+            // List -> Messages via Right and l; Messages -> List via Left and h.
+            app.focus = Focus::List;
+            press(&mut app, KeyCode::Left);
+            assert_eq!(app.focus, Focus::List);
+            press(&mut app, KeyCode::Char('h'));
+            assert_eq!(app.focus, Focus::List);
+
+            press(&mut app, KeyCode::Right);
+            assert_eq!(app.focus, Focus::Messages);
+            press(&mut app, KeyCode::Right);
+            assert_eq!(app.focus, Focus::Messages);
+            press(&mut app, KeyCode::Char('l'));
+            assert_eq!(app.focus, Focus::Messages);
+
+            press(&mut app, KeyCode::Left);
+            assert_eq!(app.focus, Focus::List);
+            press(&mut app, KeyCode::Char('l'));
+            assert_eq!(app.focus, Focus::Messages);
+            press(&mut app, KeyCode::Char('h'));
+            assert_eq!(app.focus, Focus::List);
+
+            // Left/Right inside unified Search move the search input cursor, not pane focus.
+            press(&mut app, KeyCode::Char('/'));
+            typed(&mut app, "hi");
+            assert_eq!(app.search.query.cursor(), 2);
+            press(&mut app, KeyCode::Left);
+            assert_eq!(app.search.query.cursor(), 1);
+            press(&mut app, KeyCode::Right);
+            assert_eq!(app.search.query.cursor(), 2);
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.focus, Focus::List);
+        }
     }
 
     #[test]
@@ -2351,15 +2603,27 @@ mod tests {
 
         // List Vim navigation: G, gg, Ctrl-D, Ctrl-U, l, i/a.
         app.focus = Focus::List;
-        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('G')),
+            [Action::OpenChat { chat_id: 25 }]
+        );
         assert_eq!(app.chat_cursor, 24);
-        typed(&mut app, "gg");
+        assert_eq!(typed(&mut app, "gg"), [Action::OpenChat { chat_id: 1 }]);
         assert_eq!(app.chat_cursor, 0);
         assert_eq!(app.list_offset, 0);
-        app.on_input(&with(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let down_actions = app.on_input(&with(KeyCode::Char('d'), KeyModifiers::CONTROL));
         let after_down = app.chat_cursor;
         assert!(after_down > 0);
-        app.on_input(&with(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(
+            down_actions,
+            [Action::OpenChat {
+                chat_id: i64::try_from(after_down + 1).unwrap()
+            }]
+        );
+        assert_eq!(
+            app.on_input(&with(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            [Action::OpenChat { chat_id: 1 }]
+        );
         assert_eq!(app.chat_cursor, 0);
         // Non-g after g cancels pending g without running the second key.
         typed(&mut app, "gq");
@@ -2468,105 +2732,403 @@ mod tests {
         assert_eq!(empty.on_input(&ctrl_p), []);
     }
 
+    std::thread_local! {
+        static TEST_MONO: std::cell::Cell<std::time::Instant> =
+            std::cell::Cell::new(std::time::Instant::now());
+    }
+
+    fn fake_mono_now() -> std::time::Instant {
+        TEST_MONO.with(std::cell::Cell::get)
+    }
+
+    fn reset_mono() {
+        TEST_MONO.with(|cell| cell.set(std::time::Instant::now()));
+    }
+
+    fn advance_mono(delta: Duration) {
+        TEST_MONO.with(|cell| cell.set(cell.get() + delta));
+    }
+
     #[test]
-    fn ctrl_k_quick_switcher_filters_navigates_pastes_clicks_and_updates_safely() {
+    fn unified_search_triggers_instant_chats_debounce_and_chat_open() {
+        use crate::app::{SEARCH_DEBOUNCE, SearchTarget};
+
+        reset_mono();
         let ctrl_k = with(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let ctrl_f = with(KeyCode::Char('f'), KeyModifiers::CONTROL);
         let ctrl_n = with(KeyCode::Char('n'), KeyModifiers::CONTROL);
         let ctrl_p = with(KeyCode::Char('p'), KeyModifiers::CONTROL);
         let ctrl_c = with(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
         let mut app = connected();
-        open(&mut app, 1, Vec::new());
+        app.mono_clock = fake_mono_now;
+        let mut alex = chat(1, "Avery Example");
+        alex.search_terms = "+15555550101 Avery Example".to_owned();
+        let mut casey = chat(3, "Casey Example");
+        casey.search_terms = "+15555550103 Casey Example".to_owned();
+        app.on_session(SessionEvent::Chats(vec![alex, chat(2, "Book Club"), casey]));
+        open(&mut app, 1, vec![message(10, "hello")]);
         typed(&mut app, "keep draft");
         assert_eq!(app.focus, Focus::Compose);
 
-        // Open switcher from Compose, filter case-insensitively, navigate, and open on Enter.
-        assert_eq!(app.on_input(&ctrl_k), []);
-        assert!(app.switcher.is_some());
-        typed(&mut app, "EXAMP");
-        assert_eq!(draft(&app, 1), "keep draft");
-        assert_eq!(app.switcher_matches().len(), 2); // Avery Example, Casey Example
+        // '/' in Compose types into draft rather than opening Search.
+        typed(&mut app, "/");
+        assert!(!app.search.open);
+        assert_eq!(draft(&app, 1), "keep draft/");
 
-        // Down / Ctrl-N / Up / Ctrl-P move and clamp selection.
+        // Ctrl-K opens unified Search from Compose; empty query lists all chats with no timer.
+        assert_eq!(app.on_input(&ctrl_k), []);
+        assert!(app.search.open);
+        assert_eq!(app.next_timeout(), None);
+        assert_eq!(app.search_targets().len(), 3);
+
+        // Typing filters chats immediately (case-insensitively across title & search_terms) and
+        // schedules a 250ms debounce timer without emitting RPC yet.
+        assert_eq!(typed(&mut app, "EXAMP"), []);
+        assert_eq!(draft(&app, 1), "keep draft/");
+        assert_eq!(
+            app.search_targets(),
+            [SearchTarget::Chat(1), SearchTarget::Chat(3)]
+        );
+        assert_eq!(app.next_timeout(), Some(SEARCH_DEBOUNCE));
+        assert_eq!(app.on_tick(), []);
+
+        // Trailing whitespace does not reset results or reschedule debounce.
+        advance_mono(Duration::from_millis(100));
+        assert_eq!(app.next_timeout(), Some(Duration::from_millis(150)));
+        assert_eq!(typed(&mut app, " "), []);
+        assert_eq!(app.next_timeout(), Some(Duration::from_millis(150)));
+
+        // Down / Ctrl-N / Up / Ctrl-P move and clamp selection; Enter opens selected chat and
+        // clears any active_message_search.
+        app.active_message_search = Some("stale".to_owned());
         assert_eq!(press(&mut app, KeyCode::Down), []);
-        assert_eq!(app.switcher.as_ref().unwrap().cursor, 1);
+        assert_eq!(app.search.cursor, 1);
         assert_eq!(app.on_input(&ctrl_n), []);
-        assert_eq!(app.switcher.as_ref().unwrap().cursor, 1);
+        assert_eq!(app.search.cursor, 1);
         assert_eq!(app.on_input(&ctrl_p), []);
-        assert_eq!(app.switcher.as_ref().unwrap().cursor, 0);
+        assert_eq!(app.search.cursor, 0);
         assert_eq!(press(&mut app, KeyCode::Down), []);
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             [Action::OpenChat { chat_id: 3 }]
         );
-        assert!(app.switcher.is_none());
+        assert!(!app.search.open);
         assert_eq!(app.opened, Some(3));
+        assert_eq!(app.active_message_search, None);
+        assert_eq!(app.next_timeout(), None);
 
-        // Paste goes into switcher query (NOT compose), Backspace resets cursor, Esc dismisses.
-        assert_eq!(app.on_input(&ctrl_k), []);
-        paste(&mut app, "book\nclub");
-        assert_eq!(app.switcher.as_ref().unwrap().query, "book club");
+        // Paste goes into Search query (NOT compose), Backspace to empty emits ClearSearch and
+        // cancels debounce.
+        assert_eq!(app.on_input(&ctrl_f), []);
+        assert!(app.search.open);
+        assert_eq!(paste(&mut app, "5550101\n"), []);
+        assert_eq!(app.search.query.text(), "5550101 ");
         assert_eq!(draft(&app, 3), "");
-        assert_eq!(app.switcher_matches().len(), 1);
-        press(&mut app, KeyCode::Backspace);
-        assert_eq!(app.switcher.as_ref().unwrap().query, "book clu");
+        assert_eq!(app.search_targets(), [SearchTarget::Chat(1)]);
+        assert_eq!(app.next_timeout(), Some(SEARCH_DEBOUNCE));
+        // Clear query back to empty.
+        for _ in 0..8 {
+            let _ = press(&mut app, KeyCode::Backspace);
+        }
+        assert_eq!(app.search.query.text(), "");
+        assert_eq!(app.next_timeout(), None);
+        assert_eq!(app.search_targets().len(), 3);
+
+        // Ctrl-K toggles Search closed when already open; Ctrl-F while open is a no-op.
+        assert_eq!(app.on_input(&ctrl_f), []);
+        assert!(app.search.open);
+        assert_eq!(app.on_input(&ctrl_k), []);
+        assert!(!app.search.open);
+
+        // '/' opens Search in both List and Messages.
+        app.focus = Focus::List;
+        assert_eq!(press(&mut app, KeyCode::Char('/')), []);
+        assert!(app.search.open);
         assert_eq!(press(&mut app, KeyCode::Esc), []);
-        assert!(app.switcher.is_none());
-        assert_eq!(app.opened, Some(3));
+        assert!(!app.search.open);
 
-        // Second Ctrl-K dismisses cleanly.
-        assert_eq!(app.on_input(&ctrl_k), []);
-        assert!(app.switcher.is_some());
-        assert_eq!(app.on_input(&ctrl_k), []);
-        assert!(app.switcher.is_none());
+        app.focus = Focus::Messages;
+        assert_eq!(press(&mut app, KeyCode::Char('/')), []);
+        assert!(app.search.open);
 
-        // set_chats shrinking while switcher is open safely re-clamps selection.
-        assert_eq!(app.on_input(&ctrl_k), []);
+        // set_chats shrinking while Search is open safely re-clamps selection.
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.switcher.as_ref().unwrap().cursor, 2);
+        assert_eq!(app.search.cursor, 2);
         app.on_session(SessionEvent::Chats(vec![chat(1, "Avery Example")]));
-        assert_eq!(app.switcher.as_ref().unwrap().cursor, 0);
+        assert_eq!(app.search.cursor, 0);
 
-        // No-match Enter stays open safely.
-        typed(&mut app, "zzzz");
-        assert_eq!(press(&mut app, KeyCode::Enter), []);
-        assert!(app.switcher.is_some());
-
-        // Mouse interactions: click inside keeps open, click row opens chat, click outside dismisses.
-        app.on_session(SessionEvent::Chats(vec![
-            chat(1, "Avery Example"),
-            chat(2, "Book Club"),
-        ]));
-        app.switcher.as_mut().unwrap().query.clear();
-        draw(&mut app, 80, 24);
-        let popup = app.areas.switcher.expect("switcher drawn");
-        // Click top border (inside popup, not a row): stays open.
-        assert_eq!(app.on_input(&click(Rect::new(popup.x, popup.y, 1, 1))), []);
-        assert!(app.switcher.is_some());
-        // Wheel moves cursor inside switcher.
-        assert_eq!(app.on_input(&mouse(MouseEventKind::ScrollDown, popup)), []);
-        assert_eq!(app.switcher.as_ref().unwrap().cursor, 1);
-        assert_eq!(app.on_input(&mouse(MouseEventKind::ScrollUp, popup)), []);
-        assert_eq!(app.switcher.as_ref().unwrap().cursor, 0);
-        // Click second match row opens chat 2 and closes switcher.
-        let second_row = app.areas.switcher_rows[1].0;
-        assert_eq!(
-            app.on_input(&click(second_row)),
-            [Action::OpenChat { chat_id: 2 }]
-        );
-        assert!(app.switcher.is_none());
-
-        // Reopen, draw, click outside popup (0, 0) dismisses without opening another chat.
-        assert_eq!(app.on_input(&ctrl_k), []);
-        draw(&mut app, 80, 24);
-        assert_eq!(app.on_input(&click(Rect::new(0, 0, 1, 1))), []);
-        assert!(app.switcher.is_none());
-
-        // Ctrl-C still quits while switcher is open.
-        assert_eq!(app.on_input(&ctrl_k), []);
+        // Ctrl-C still quits while Search is open.
         assert_eq!(app.on_input(&ctrl_c), []);
         assert!(app.should_quit());
+    }
+
+    #[test]
+    fn unified_search_debounce_and_cancel_behavior() {
+        use crate::app::SEARCH_DEBOUNCE;
+        use crate::test_support::search_hit;
+
+        reset_mono();
+        let ctrl_f = with(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let ctrl_k = with(KeyCode::Char('k'), KeyModifiers::CONTROL);
+
+        let mut app = connected();
+        app.mono_clock = fake_mono_now;
+
+        // Open Search, type query with no chat matches; Enter before 250ms dispatches immediately!
+        assert_eq!(app.on_input(&ctrl_f), []);
+        assert_eq!(typed(&mut app, "dinner"), []);
+        assert_eq!(app.search_targets(), []);
+        assert_eq!(app.next_timeout(), Some(SEARCH_DEBOUNCE));
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SearchMessages {
+                query: "dinner".to_owned(),
+                chat_id: None,
+            }]
+        );
+        assert!(app.search.searching);
+        assert_eq!(app.next_timeout(), None);
+
+        // Esc during in-flight search cancels RPC, clears submitted_query, and ignores late reply.
+        assert_eq!(press(&mut app, KeyCode::Esc), [Action::ClearSearch]);
+        assert!(!app.search.open);
+        assert!(!app.search.searching);
+        assert_eq!(app.search.submitted_query, None);
+        app.on_session(SessionEvent::SearchResults {
+            query: "dinner".to_owned(),
+            results: vec![search_hit(1, "Avery Example", 10, "dinner")],
+            unsupported: false,
+            error: None,
+        });
+        assert_eq!(app.search.results, []);
+
+        // Ctrl-K while searching also cancels RPC.
+        assert_eq!(app.on_input(&ctrl_f), []);
+        typed(&mut app, "dinner");
+        advance_mono(SEARCH_DEBOUNCE);
+        assert_eq!(
+            app.on_tick(),
+            [Action::SearchMessages {
+                query: "dinner".to_owned(),
+                chat_id: None,
+            }]
+        );
+        assert!(app.search.searching);
+        assert_eq!(app.on_input(&ctrl_k), [Action::ClearSearch]);
+        assert!(!app.search.open);
+
+        // Clicking outside overlay closes it and cancels in-flight search.
+        assert_eq!(app.on_input(&ctrl_f), []);
+        typed(&mut app, "coffee");
+        advance_mono(SEARCH_DEBOUNCE);
+        let _ = app.on_tick();
+        draw(&mut app, 80, 24);
+        assert_eq!(
+            app.on_input(&click(Rect::new(0, 0, 1, 1))),
+            [Action::ClearSearch]
+        );
+        assert!(!app.search.open);
+    }
+
+    #[test]
+    fn unified_search_combines_chats_and_message_hits() {
+        use crate::app::{SEARCH_DEBOUNCE, SearchTarget};
+        use crate::test_support::search_hit;
+
+        reset_mono();
+        let ctrl_f = with(KeyCode::Char('f'), KeyModifiers::CONTROL);
+
+        let mut app = connected();
+        app.mono_clock = fake_mono_now;
+        open(&mut app, 1, vec![message(10, "first coffee stop")]);
+
+        // Debounced query matching BOTH a chat ("Book Club") and messages: typing resets debounce,
+        // and Down steps cleanly from Chat(2) into Message(0) and Message(1).
+        assert_eq!(app.on_input(&ctrl_f), []);
+        typed(&mut app, "book");
+        advance_mono(Duration::from_millis(200));
+        assert_eq!(app.on_tick(), []);
+        typed(&mut app, "s");
+        advance_mono(Duration::from_millis(200));
+        assert_eq!(app.on_tick(), []);
+        press(&mut app, KeyCode::Backspace);
+        advance_mono(SEARCH_DEBOUNCE);
+        assert_eq!(
+            app.on_tick(),
+            [Action::SearchMessages {
+                query: "book".to_owned(),
+                chat_id: None,
+            }]
+        );
+        app.on_session(SessionEvent::SearchResults {
+            query: "book".to_owned(),
+            results: vec![
+                search_hit(2, "Book Club", 55, "book club tonight"),
+                search_hit(3, "Casey Example", 60, "bring the book"),
+            ],
+            unsupported: false,
+            error: None,
+        });
+        assert_eq!(
+            app.search_targets(),
+            [
+                SearchTarget::Chat(2),
+                SearchTarget::Message(0),
+                SearchTarget::Message(1),
+            ]
+        );
+        assert_eq!(app.search.cursor, 0);
+
+        // Step down to Message(0) and open it -> opens chat 2, focuses Messages, sets pending jump.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.search.cursor, 1);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::OpenChat { chat_id: 2 }]
+        );
+        assert!(!app.search.open);
+        assert_eq!(app.focus, Focus::Messages);
+        assert_eq!(app.active_message_search.as_deref(), Some("book"));
+        assert_eq!(app.pending_search_jump, Some((2, 55, "book".to_owned())));
+    }
+
+    #[test]
+    fn unified_search_mouse_and_post_jump_highlights() {
+        use crate::app::{SEARCH_DEBOUNCE, SearchTarget};
+        use crate::test_support::search_hit;
+
+        reset_mono();
+        let ctrl_f = with(KeyCode::Char('f'), KeyModifiers::CONTROL);
+
+        let mut app = connected();
+        app.mono_clock = fake_mono_now;
+        open(
+            &mut app,
+            1,
+            vec![
+                message(10, "first coffee stop"),
+                message(11, "nothing here"),
+                message(12, "second COFFEE mug"),
+                message(13, "third coffee bean"),
+            ],
+        );
+
+        // Jumping to a message hit in the ALREADY-OPEN chat (1) preserves history without
+        // re-emitting OpenChat, sets active_message_search, and supports mouse + n/N/Esc.
+        assert_eq!(app.on_input(&ctrl_f), []);
+        typed(&mut app, "coffee");
+        advance_mono(SEARCH_DEBOUNCE);
+        assert_eq!(
+            app.on_tick(),
+            [Action::SearchMessages {
+                query: "coffee".to_owned(),
+                chat_id: None,
+            }]
+        );
+        app.on_session(SessionEvent::SearchResults {
+            query: "coffee".to_owned(),
+            results: vec![
+                search_hit(1, "Avery Example", 10, "first coffee stop"),
+                search_hit(1, "Avery Example", 12, "second COFFEE mug"),
+            ],
+            unsupported: false,
+            error: None,
+        });
+        draw(&mut app, 80, 24);
+        let overlay = app.areas.search_overlay.expect("search overlay bounds");
+        assert_eq!(
+            app.on_input(&click(Rect::new(overlay.x, overlay.y, 1, 1))),
+            []
+        );
+        assert!(app.search.open);
+        app.on_input(&mouse(MouseEventKind::ScrollDown, overlay));
+        assert_eq!(app.search.cursor, 1);
+        app.on_input(&mouse(MouseEventKind::ScrollUp, overlay));
+        assert_eq!(app.search.cursor, 0);
+        let msg1_rect = app
+            .areas
+            .search_rows
+            .iter()
+            .rev()
+            .find(|(_, target)| *target == SearchTarget::Message(1))
+            .expect("Message(1) rendered")
+            .0;
+        assert_eq!(app.on_input(&click(msg1_rect)), []);
+        assert!(!app.search.open);
+        assert_eq!(app.focus, Focus::Messages);
+        assert_eq!(app.opened, Some(1));
+        assert_eq!(app.message_cursor, Some(2));
+        assert_eq!(app.active_message_search.as_deref(), Some("coffee"));
+        assert_eq!(app.message_search_match, Some(1));
+        assert_eq!(app.conversation.as_ref().unwrap().messages.len(), 4);
+
+        // n / N step matches with wrap; Esc clears highlights.
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(
+            (app.message_search_match, app.message_cursor),
+            (Some(2), Some(3))
+        );
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(
+            (app.message_search_match, app.message_cursor),
+            (Some(0), Some(0))
+        );
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(
+            (app.message_search_match, app.message_cursor),
+            (Some(2), Some(3))
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.active_message_search, None);
+        assert_eq!(app.message_search_match, None);
+    }
+
+    #[test]
+    fn unified_search_unsupported_falls_back_to_open_chat_and_jumps_in_place() {
+        use crate::app::SEARCH_DEBOUNCE;
+
+        reset_mono();
+        let mut app = connected();
+        app.mono_clock = fake_mono_now;
+        open(
+            &mut app,
+            1,
+            vec![
+                message(10, "morning tea"),
+                message(11, "lunch meeting"),
+                message(12, "dinner plans"),
+            ],
+        );
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "lunch");
+        advance_mono(SEARCH_DEBOUNCE);
+        assert_eq!(
+            app.on_tick(),
+            [Action::SearchMessages {
+                query: "lunch".to_owned(),
+                chat_id: None,
+            }]
+        );
+        app.on_session(SessionEvent::SearchResults {
+            query: "lunch".to_owned(),
+            results: Vec::new(),
+            unsupported: true,
+            error: None,
+        });
+        assert!(app.search.local_fallback);
+        assert_eq!(app.search.results.len(), 1);
+        assert_eq!(app.search.results[0].message_id, 11);
+
+        // Enter jumps directly to message 11 in the open chat with highlights active.
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+        assert!(!app.search.open);
+        assert_eq!(app.focus, Focus::Messages);
+        assert_eq!(app.message_cursor, Some(1));
+        assert_eq!(app.active_message_search.as_deref(), Some("lunch"));
+        assert_eq!(app.message_search_match, Some(0));
     }
 
     #[test]
@@ -2632,5 +3194,252 @@ mod tests {
             []
         );
         assert_eq!(app.pending_key, None);
+    }
+
+    #[test]
+    fn f_toggles_known_only_outside_compose_and_routes_navigation_through_visible_chats() {
+        use crate::test_support::unknown_chat;
+
+        let mut app = app();
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        let mut alex = chat(1, "Alex Example");
+        alex.search_terms = "+15555550101 Alex Example".to_owned();
+        let unknown = unknown_chat(2, "+15555550199");
+        let jordan = chat(3, "Jordan Example");
+        app.on_session(SessionEvent::Chats(vec![alex, unknown, jordan]));
+
+        // Toggle on from List: hides unknown chat 2.
+        assert_eq!(press(&mut app, KeyCode::Char('f')), []);
+        assert!(app.known_only);
+        assert_eq!(app.chat_cursor, 0);
+        // Moving down opens chat 3 (Jordan), skipping hidden chat 2, and Enter focuses Compose.
+        assert_eq!(
+            press(&mut app, KeyCode::Down),
+            [Action::OpenChat { chat_id: 3 }]
+        );
+        assert_eq!(app.chat_cursor, 1);
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+
+        // In Compose, 'f' types into draft rather than toggling filter.
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(typed(&mut app, "f"), []);
+        assert_eq!(draft(&app, 3), "f");
+        assert!(app.known_only);
+
+        // In Messages, 'f' toggles known_only back off.
+        app.focus = Focus::Messages;
+        assert_eq!(press(&mut app, KeyCode::Char('f')), []);
+        assert!(!app.known_only);
+
+        // Mouse click & wheel on filtered list use visible_chats().
+        app.focus = Focus::List;
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.known_only);
+        draw(&mut app, 80, 20);
+        assert_eq!(app.areas.chat_rows.len(), 2);
+        let first_row = app.areas.chat_rows[0].0;
+        let second_row = app.areas.chat_rows[1].0;
+        assert_eq!(
+            app.on_input(&click(first_row)),
+            [Action::OpenChat { chat_id: 1 }]
+        );
+        assert_eq!(
+            app.on_input(&click(second_row)),
+            [Action::OpenChat { chat_id: 3 }]
+        );
+        app.on_input(&mouse(MouseEventKind::ScrollUp, app.areas.list));
+        assert_eq!(app.chat_cursor, 0);
+    }
+
+    #[test]
+    fn vim_and_chat_stepping_respect_visible_chats_and_clear_pending_key() {
+        use crate::test_support::{search_hit, unknown_chat};
+
+        let mut app = app();
+        app.vim = true;
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        app.on_session(SessionEvent::Chats(vec![
+            chat(1, "Alex Example"),
+            unknown_chat(2, "+15555550199"),
+            chat(3, "Jordan Example"),
+        ]));
+        let ctrl_n = with(KeyCode::Char('n'), KeyModifiers::CONTROL);
+        let ctrl_p = with(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        let ctrl_f = with(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let ctrl_k = with(KeyCode::Char('k'), KeyModifiers::CONTROL);
+
+        // With known_only on, Ctrl-N / Ctrl-P step only across visible chats (1 <-> 3).
+        assert_eq!(press(&mut app, KeyCode::Char('f')), []);
+        assert!(app.known_only);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::OpenChat { chat_id: 1 }]
+        );
+        assert_eq!(app.on_input(&ctrl_n), [Action::OpenChat { chat_id: 3 }]);
+        assert_eq!(app.chat_cursor, 1);
+        assert_eq!(app.on_input(&ctrl_n), []);
+        assert_eq!(app.on_input(&ctrl_p), [Action::OpenChat { chat_id: 1 }]);
+        assert_eq!(app.chat_cursor, 0);
+
+        // Vim `G` and `gg` in Focus::List clamp to visible_chats() (0..=1).
+        app.focus = Focus::List;
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.chat_cursor, 1);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.pending_key, Some(PendingKey::G));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.chat_cursor, 0);
+        assert_eq!(app.pending_key, None);
+
+        // Unified Search can still jump to a chat hidden by known_only via open_chat_id.
+        assert_eq!(app.on_input(&ctrl_k), []);
+        typed(&mut app, "0199");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::OpenChat { chat_id: 2 }]
+        );
+        assert_eq!(app.opened, Some(2));
+        assert!(!app.search.open);
+
+        // Pending keys are cleared by Ctrl-F, Ctrl-K, f, /, n, N, and mouse wheel/click.
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            2,
+            vec![
+                message(10, "alpha first"),
+                message(11, "middle"),
+                message(12, "alpha last"),
+            ],
+        ))));
+        app.focus = Focus::Messages;
+        // n / N are no-ops when no message search is active.
+        assert_eq!(press(&mut app, KeyCode::Char('n')), []);
+        assert_eq!(press(&mut app, KeyCode::Char('N')), []);
+        assert_eq!(app.message_cursor, None);
+
+        // Pending `g` cleared by Ctrl-F and Ctrl-K.
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.pending_key, Some(PendingKey::G));
+        app.on_input(&ctrl_f);
+        assert_eq!(app.pending_key, None);
+        press(&mut app, KeyCode::Esc);
+
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.pending_key, Some(PendingKey::G));
+        app.on_input(&ctrl_k);
+        assert_eq!(app.pending_key, None);
+        press(&mut app, KeyCode::Esc);
+
+        // Pending `g` cancelled cleanly by f, /, n, N.
+        for ch in ['f', '/', 'n', 'N'] {
+            press(&mut app, KeyCode::Char('g'));
+            assert_eq!(app.pending_key, Some(PendingKey::G));
+            press(&mut app, KeyCode::Char(ch));
+            assert_eq!(app.pending_key, None, "key {ch}");
+        }
+
+        // `/` in Messages opens Unified Search; jumping to a hit activates post-jump highlights
+        // and `G`/`gg` sync message_search_match.
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.search.open);
+        typed(&mut app, "alpha");
+        let _ = press(&mut app, KeyCode::Enter);
+        app.on_session(SessionEvent::SearchResults {
+            query: "alpha".to_owned(),
+            results: vec![search_hit(2, "+15555550199", 10, "alpha first")],
+            unsupported: false,
+            error: None,
+        });
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+        assert!(!app.search.open);
+        assert_eq!(app.message_cursor, Some(0));
+        assert_eq!(app.message_search_match, Some(0));
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.message_cursor, Some(2));
+        assert_eq!(app.message_search_match, Some(1));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.message_cursor, Some(0));
+        assert_eq!(app.message_search_match, Some(0));
+
+        // Mouse wheel/click clears pending key in Compose Normal mode too.
+        app.focus = Focus::Compose;
+        app.vim_mode = VimMode::Normal;
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.pending_key, Some(PendingKey::D));
+        draw(&mut app, 80, 20);
+        app.on_input(&mouse(MouseEventKind::ScrollUp, app.areas.messages));
+        assert_eq!(app.pending_key, None);
+    }
+
+    #[test]
+    fn after_draw_auto_opens_initially_selected_chat_once_and_enter_focuses_without_reloading() {
+        let mut app = App::new(false, true);
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        // Before chats arrive, after_draw does nothing.
+        assert_eq!(app.after_draw(), []);
+
+        // Once the first chat list loads, after_draw opens the selected top chat without stealing
+        // focus from the list.
+        app.on_session(SessionEvent::Chats(vec![
+            chat(1, "Alex Example"),
+            chat(2, "Casey Example"),
+        ]));
+        assert_eq!(app.after_draw(), [Action::OpenChat { chat_id: 1 }]);
+        assert_eq!(app.opened, Some(1));
+        assert_eq!(app.focus, Focus::List);
+
+        // Subsequent draws before Conversation arrives do not re-emit OpenChat.
+        assert_eq!(app.after_draw(), []);
+
+        // Pressing Enter on the already-opened top chat moves focus to Compose without re-fetching.
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(app.opened, Some(1));
+
+        // If the auto-opened chat fails to load, after_draw does not loop retrying it, and an
+        // explicit Enter retries opening it.
+        let mut failing = connected();
+        assert_eq!(failing.after_draw(), [Action::OpenChat { chat_id: 1 }]);
+        failing.on_session(SessionEvent::OpenChatFailed { chat_id: 1 });
+        assert_eq!(failing.opened, None);
+        assert_eq!(failing.after_draw(), []);
+        assert_eq!(
+            press(&mut failing, KeyCode::Enter),
+            [Action::OpenChat { chat_id: 1 }]
+        );
+    }
+
+    #[test]
+    fn search_hit_reopens_previous_chat_when_another_chat_open_is_in_flight() {
+        use crate::test_support::search_hit;
+
+        let mut app = connected();
+        open(&mut app, 1, vec![message(10, "older dinner note")]);
+        app.focus = Focus::List;
+        // Moving down requests chat 2 while chat 1's conversation is still displayed.
+        assert_eq!(
+            press(&mut app, KeyCode::Down),
+            [Action::OpenChat { chat_id: 2 }]
+        );
+        assert_eq!(app.opened, Some(2));
+        assert_eq!(app.conversation.as_ref().map(|c| c.chat_id), Some(1));
+
+        // Selecting a message hit in chat 1 must emit OpenChat { chat_id: 1 } so core does not
+        // stay opening chat 2 and overwrite chat 1 when chat 2's history arrives.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "dinner");
+        app.search.submitted_query = Some("dinner".to_owned());
+        app.on_session(SessionEvent::SearchResults {
+            query: "dinner".to_owned(),
+            results: vec![search_hit(1, "Alex Example", 10, "older dinner note")],
+            unsupported: false,
+            error: None,
+        });
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::OpenChat { chat_id: 1 }]
+        );
+        assert_eq!(app.opened, Some(1));
+        assert_eq!(app.focus, Focus::Messages);
     }
 }

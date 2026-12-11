@@ -19,6 +19,25 @@ pub struct ChatView {
     /// the chat.
     pub unread: bool,
     pub is_group: bool,
+    /// True when a 1:1 chat resolves to a contact name or a group has a display name or at least
+    /// one known participant.
+    pub known_contact: bool,
+    /// Additional searchable metadata (handles, participant addresses, and resolved names) so
+    /// front ends can match handles even when `title` shows a contact or group name.
+    pub search_terms: String,
+}
+
+/// One message returned by `messages.search`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHitView {
+    pub chat_id: i64,
+    pub chat_title: String,
+    pub message_id: i64,
+    /// Who sent it; `None` for messages from the user.
+    pub sender: Option<String>,
+    pub from_me: bool,
+    pub text: String,
+    pub at: Timestamp,
 }
 
 /// The open chat, ready to draw.

@@ -15,7 +15,7 @@ use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome};
 use super::{
     Action, AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
     Event, FailReason, LinkState, MessageKey, MessageView, Notice, PreviewSettings, PreviewState,
-    ReactionCount, ReplyView, SeenMap, SendState, Timing,
+    ReactionCount, ReplyView, SearchHitView, SeenMap, SendState, Timing,
 };
 use crate::attach::{AttachError, cache_path, messages_dir, validate};
 use crate::imsg::link::{LinkError, LinkEvent, LinkExit};
@@ -33,6 +33,8 @@ const REQUIRED_METHODS: [&str; 4] = ["chats.list", "messages.history", "watch.su
 const CHATS_LIMIT: u32 = 100;
 /// How many messages one `messages.history` page asks for.
 const HISTORY_LIMIT: usize = 50;
+/// How many hits one `messages.search` request asks for.
+const SEARCH_LIMIT: usize = 50;
 /// The reactor of the user's own reactions.
 const ME: &str = "me";
 /// iMessage's stand-in for an attachment in a message's text.
@@ -181,6 +183,10 @@ pub(crate) enum Tag {
     /// A send, by the local id of the row that shows it.
     Send {
         local: u64,
+    },
+    /// A `messages.search` request, numbered so stale answers are dropped.
+    Search {
+        seq: u64,
     },
 }
 
@@ -337,9 +343,15 @@ pub(crate) struct State {
     /// schedule, counted by this, and the first of a streak tells the window.
     db_tries: u32,
     contacts: Contacts,
+    /// True after contacts become ready until the post-warm-up `chats.list` finishes, so front
+    /// ends keep showing `"Loading contacts…"` rather than flashing an empty known-contacts list.
+    contacts_refresh_pending: bool,
+    /// Whether `Event::ContactsLoading(true)` was last emitted, so it only sends on change.
+    shown_contacts_loading: bool,
     /// The last chat list from imsg, newest first.
     chats: Vec<Chat>,
-    /// Handle to name, learned from messages' `sender_name`, for titling unnamed groups.
+    /// Handle to name, learned from messages' `sender_name` and 1:1 chats' `contact_name`, for
+    /// titling unnamed groups and identifying known contacts.
     names: HashMap<String, String>,
     /// The chat list last emitted, so an unchanged one is not sent again. `None` until the
     /// first, so even an empty first list reaches the window.
@@ -348,8 +360,16 @@ pub(crate) struct State {
     /// across a reconnect.
     max_rowid: Option<i64>,
     open: Option<Open>,
+    /// Chat id waiting on `chats.get` to open when absent from `chats` (e.g. a search hit).
+    pending_open: Option<i64>,
     /// Whether this link's imsg lists `chats.get`, which an older one may not.
     chats_get: bool,
+    /// Whether this link's imsg lists `messages.search`.
+    messages_search: bool,
+    /// Monotonic counter for `messages.search` requests so late answers are ignored.
+    search_seq: u64,
+    /// The in-flight search's sequence number and trimmed query, if any.
+    active_search: Option<(u64, String)>,
     /// Chats a new row named that the list does not hold, until their fetch is answered.
     held: HashMap<i64, Held>,
     /// How many chats have been opened, which numbers each opening.
@@ -615,12 +635,18 @@ impl State {
             db_retries: Vec::new(),
             db_tries: 0,
             contacts: Contacts::Unknown,
+            contacts_refresh_pending: false,
+            shown_contacts_loading: false,
             chats: Vec::new(),
             names: HashMap::new(),
             shown: None,
             max_rowid: None,
             open: None,
+            pending_open: None,
             chats_get: false,
+            messages_search: false,
+            search_seq: 0,
+            active_search: None,
             held: HashMap::new(),
             opened: 0,
             shown_conversation: None,
@@ -720,6 +746,7 @@ impl State {
         match action {
             Action::OpenChat { chat_id } => self.open_chat(*chat_id, out),
             Action::CloseChat => {
+                self.pending_open = None;
                 if let Some(old) = self.open.take() {
                     self.previews.drop_open_chat(old.chat_id);
                     self.shown_conversation = None;
@@ -736,6 +763,10 @@ impl State {
             Action::LoadPreview { message_id, index } => {
                 self.load_preview(*message_id, *index, out);
             }
+            Action::SearchMessages { query, chat_id } => {
+                self.search_messages(query, *chat_id, out);
+            }
+            Action::ClearSearch => self.clear_search(),
         }
     }
 
@@ -923,7 +954,7 @@ impl State {
             return;
         }
         out.push(Effect::StopLink);
-        self.link_gone(now);
+        self.link_gone(now, out);
         // At once: the link did not fail, and a send into the old lane would fail the same way.
         self.phase = Phase::Starting;
         out.push(Effect::StartLink);
@@ -1093,16 +1124,34 @@ impl State {
     }
 
     fn open_chat(&mut self, chat_id: i64, out: &mut Vec<Effect>) {
-        // A chat the list does not hold has no title or GUID to show or send to.
-        let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id) else {
+        if let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id).cloned() {
+            self.pending_open = None;
+            self.open_loaded_chat(&chat, out);
             return;
-        };
+        }
+        // A chat outside the top-N list (for example from a search hit) can still be opened when
+        // imsg supports `chats.get`, which supplies the title and GUID needed to show and send.
+        if self.chats_get && self.phase == Phase::Connected {
+            self.pending_open = Some(chat_id);
+            if !self.held.contains_key(&chat_id) {
+                out.push(request(
+                    "chats.get",
+                    Some(json!({"chat_id": chat_id})),
+                    Tag::ChatsGet(chat_id),
+                ));
+            }
+        } else {
+            out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
+        }
+    }
+
+    fn open_loaded_chat(&mut self, chat: &Chat, out: &mut Vec<Effect>) {
         if let Some(old) = self.open.take() {
             self.previews.drop_open_chat(old.chat_id);
         }
         self.opened += 1;
         self.open = Some(Open {
-            chat_id,
+            chat_id: chat.id,
             guid: chat.guid.clone(),
             generation: self.opened,
             title: chat_title(chat, &self.names),
@@ -1113,7 +1162,172 @@ impl State {
             loading_older: false,
         });
         self.shown_conversation = None;
-        out.push(history_request(chat_id, self.opened, None));
+        out.push(history_request(chat.id, self.opened, None));
+    }
+
+    fn search_messages(&mut self, query: &str, chat_id: Option<i64>, out: &mut Vec<Effect>) {
+        let trimmed = query.trim();
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.active_search = None;
+        if trimmed.is_empty() {
+            out.push(Effect::Emit(Event::SearchResults {
+                query: String::new(),
+                results: Vec::new(),
+                unsupported: false,
+                error: None,
+            }));
+            return;
+        }
+        if self.phase != Phase::Connected {
+            out.push(Effect::Emit(Event::SearchResults {
+                query: trimmed.to_owned(),
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("not connected".to_owned()),
+            }));
+            return;
+        }
+        if !self.messages_search {
+            out.push(Effect::Emit(Event::SearchResults {
+                query: trimmed.to_owned(),
+                results: Vec::new(),
+                unsupported: true,
+                error: None,
+            }));
+            return;
+        }
+        let mut params = json!({"query": trimmed, "limit": SEARCH_LIMIT});
+        if let Some(chat_id) = chat_id {
+            params["chat_id"] = chat_id.into();
+        }
+        let seq = self.search_seq;
+        self.active_search = Some((seq, trimmed.to_owned()));
+        out.push(request(
+            "messages.search",
+            Some(params),
+            Tag::Search { seq },
+        ));
+    }
+
+    fn clear_search(&mut self) {
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.active_search = None;
+    }
+
+    fn search_answered(
+        &mut self,
+        seq: u64,
+        result: Result<Value, RpcError>,
+        out: &mut Vec<Effect>,
+    ) {
+        if self
+            .active_search
+            .as_ref()
+            .is_none_or(|(active, _)| *active != seq)
+        {
+            return;
+        }
+        let Some((_, query)) = self.active_search.take() else {
+            return;
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(error) if error.code == METHOD_NOT_FOUND => {
+                out.push(Effect::Emit(Event::SearchResults {
+                    query,
+                    results: Vec::new(),
+                    unsupported: true,
+                    error: None,
+                }));
+                return;
+            }
+            Err(error) => {
+                out.push(Effect::Emit(Event::SearchResults {
+                    query,
+                    results: Vec::new(),
+                    unsupported: false,
+                    error: Some(error.message),
+                }));
+                return;
+            }
+        };
+        let Some(entries) = value.get("messages").and_then(Value::as_array) else {
+            out.push(Effect::Emit(Event::SearchResults {
+                query,
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("unexpected search response".to_owned()),
+            }));
+            return;
+        };
+        let rows: Vec<Message> = entries
+            .iter()
+            .filter_map(|entry| Message::deserialize(entry).ok())
+            .filter(|row| !row.is_reaction && row.unsent_at.is_none())
+            .collect();
+        let mut names_changed = false;
+        for row in &rows {
+            names_changed |= self.learn_name(row);
+        }
+        let results: Vec<SearchHitView> = rows
+            .into_iter()
+            .map(|row| {
+                let sender = if row.is_from_me {
+                    None
+                } else {
+                    named(row.sender_name.as_deref())
+                        .or_else(|| {
+                            named(row.sender.as_deref())
+                                .and_then(|handle| self.names.get(handle).map(String::as_str))
+                        })
+                        .or(named(row.sender.as_deref()))
+                        .map(str::to_owned)
+                };
+                let chat_title = self
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == row.chat_id)
+                    .map(|chat| chat_title(chat, &self.names))
+                    .or_else(|| sender.clone())
+                    .unwrap_or_else(|| format!("Chat #{}", row.chat_id));
+                SearchHitView {
+                    chat_id: row.chat_id,
+                    chat_title,
+                    message_id: row.id,
+                    sender,
+                    from_me: row.is_from_me,
+                    text: clean_text(row.text.as_deref()),
+                    at: row.created_at,
+                }
+            })
+            .collect();
+        if names_changed {
+            self.emit_chats(out);
+        }
+        out.push(Effect::Emit(Event::SearchResults {
+            query,
+            results,
+            unsupported: false,
+            error: None,
+        }));
+    }
+
+    fn search_not_sent(&mut self, seq: u64, out: &mut Vec<Effect>) {
+        if self
+            .active_search
+            .as_ref()
+            .is_none_or(|(active, _)| *active != seq)
+        {
+            return;
+        }
+        if let Some((_, query)) = self.active_search.take() {
+            out.push(Effect::Emit(Event::SearchResults {
+                query,
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("request not sent".to_owned()),
+            }));
+        }
     }
 
     fn load_older(&mut self, out: &mut Vec<Effect>) {
@@ -1310,6 +1524,7 @@ impl State {
             } => self.history(chat_id, older, open, result.ok(), out),
             Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, parse(result), out),
             Tag::Send { local } => self.send_answered(local, result, now, out),
+            Tag::Search { seq } => self.search_answered(seq, result, out),
         }
     }
 
@@ -1428,6 +1643,7 @@ impl State {
             } => self.history(chat_id, older, open, None, out),
             Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, None, out),
             Tag::Send { local } => self.send_not_taken(local, now, out),
+            Tag::Search { seq } => self.search_not_sent(seq, out),
         }
     }
 
@@ -1459,6 +1675,7 @@ impl State {
             return;
         }
         self.chats_get = status.methods.iter().any(|m| m == "chats.get");
+        self.messages_search = status.methods.iter().any(|m| m == "messages.search");
         self.attachments_dir = status.database.path.as_deref().and_then(messages_dir);
         self.phase = Phase::Subscribing;
         out.push(request(
@@ -1478,6 +1695,7 @@ impl State {
                 waiting: false,
             }
         };
+        self.emit_contacts_loading(out);
     }
 
     fn contacts_status(&mut self, status: Option<Status>, now: Now, out: &mut Vec<Effect>) {
@@ -1489,6 +1707,11 @@ impl State {
         }
         if status.is_some_and(|status| status.contacts.available) {
             self.contacts = Contacts::Ready;
+            // Keep `ContactsLoading(true)` active until the refreshed list arrives so known-only
+            // views do not briefly flash empty while `chats.list` is in flight.
+            if self.shown_contacts_loading {
+                self.contacts_refresh_pending = true;
+            }
             // The list fetched before names loaded titles chats by handle, and the open chat's
             // messages carry handles where names now exist.
             self.list_chats(now, out);
@@ -1535,6 +1758,7 @@ impl State {
             .and_then(|result| result.get("chats"))
             .and_then(Value::as_array)
         else {
+            self.finish_contacts_refresh(out);
             return;
         };
         // Chat by chat, so one that does not parse cannot hide the rest.
@@ -1542,9 +1766,49 @@ impl State {
             .iter()
             .filter_map(|entry| Chat::deserialize(entry).ok())
             .collect();
+        for chat in &chats {
+            self.learn_chat_name(chat);
+        }
         self.chats = chats;
         self.sort_chats();
         self.emit_chats(out);
+        self.finish_contacts_refresh(out);
+    }
+
+    /// Clears `contacts_refresh_pending` once all in-flight `chats.list` calls settle, emitting
+    /// `ContactsLoading(false)` after the refreshed chats have been delivered.
+    fn finish_contacts_refresh(&mut self, out: &mut Vec<Effect>) {
+        if self.contacts_refresh_pending && self.lists_waiting == 0 {
+            self.contacts_refresh_pending = false;
+            self.emit_contacts_loading(out);
+        }
+    }
+
+    /// Records a 1:1 chat's contact name under its handle; whether it changed what was known.
+    fn learn_chat_name(&mut self, chat: &Chat) -> bool {
+        if chat.is_group {
+            return false;
+        }
+        let Some(name) = named(chat.contact_name.as_deref()) else {
+            return false;
+        };
+        if chat.identifier.trim().is_empty() {
+            return false;
+        }
+        self.names
+            .insert(chat.identifier.clone(), name.to_owned())
+            .as_deref()
+            != Some(name)
+    }
+
+    /// Emits `Event::ContactsLoading` only when the contacts warm-up state changes.
+    fn emit_contacts_loading(&mut self, out: &mut Vec<Effect>) {
+        let loading =
+            matches!(self.contacts, Contacts::Polling { .. }) || self.contacts_refresh_pending;
+        if self.shown_contacts_loading != loading {
+            self.shown_contacts_loading = loading;
+            out.push(Effect::Emit(Event::ContactsLoading(loading)));
+        }
     }
 
     /// Newest first. Stable, so chats with the same time keep their order from one pass to the
@@ -1714,21 +1978,46 @@ impl State {
     }
 
     /// The answer to `chats.get`. `chats.get` carries no time or unread count, so the rows held
-    /// while it was out supply them. On a failure the next list brings the chat.
+    /// while it was out supply them; when requested by `open_chat`, opens the chat directly.
     fn chat_fetched(&mut self, chat_id: i64, chat: Option<Chat>, out: &mut Vec<Effect>) {
         let held = self.held.remove(&chat_id);
-        let (Some(mut chat), Some(held)) = (chat, held) else {
+        let opening = self.pending_open == Some(chat_id);
+        if opening {
+            self.pending_open = None;
+        }
+        let Some(mut chat) = chat else {
+            if opening {
+                out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
+            }
             return;
         };
-        // A list that arrived first already holds the chat.
-        if chat.id != chat_id || self.chats.iter().any(|known| known.id == chat_id) {
+        if chat.id != chat_id {
+            if opening {
+                out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
+            }
             return;
         }
-        chat.last_message_at = held.newest;
-        chat.unread_count = Some(held.unread);
-        self.chats.push(chat);
-        self.sort_chats();
-        self.emit_chats(out);
+        if held.is_none() && !opening {
+            return;
+        }
+        let name_changed = self.learn_chat_name(&chat);
+        if let Some(held) = held {
+            // A list that arrived first already holds the chat.
+            if !self.chats.iter().any(|known| known.id == chat_id) {
+                chat.last_message_at = held.newest;
+                chat.unread_count = Some(held.unread);
+                self.chats.push(chat.clone());
+                self.sort_chats();
+                self.emit_chats(out);
+            } else if name_changed {
+                self.emit_chats(out);
+            }
+        } else if name_changed {
+            self.emit_chats(out);
+        }
+        if opening {
+            self.open_loaded_chat(&chat, out);
+        }
     }
 
     /// Emits the chat list when it differs from the one last emitted.
@@ -1768,6 +2057,7 @@ impl State {
         {
             if now.mono >= *give_up {
                 self.contacts = Contacts::GaveUp;
+                self.emit_contacts_loading(out);
                 out.push(Effect::Emit(Event::Notice(Notice::ContactsUnavailable)));
             } else if !*waiting && now.mono >= *next {
                 *waiting = true;
@@ -1810,7 +2100,7 @@ impl State {
 
     /// Starts a new link once the next try's wait is over.
     fn retry_later(&mut self, now: Now, out: &mut Vec<Effect>) {
-        self.link_gone(now);
+        self.link_gone(now, out);
         self.tries = self.tries.saturating_add(1);
         let wait = self.backoff(self.tries);
         self.phase = Phase::Retrying {
@@ -1834,7 +2124,7 @@ impl State {
     }
 
     fn fail(&mut self, reason: FailReason, now: Now, out: &mut Vec<Effect>) {
-        self.link_gone(now);
+        self.link_gone(now, out);
         self.phase = Phase::Failed;
         out.push(Effect::Emit(Event::Link(LinkState::Failed { reason })));
     }
@@ -1842,7 +2132,7 @@ impl State {
     /// Drops what waited on the link: none of its answers can arrive any more, and a poll or
     /// refresh left due would go to the next link before its startup checks. An older page still
     /// loading would otherwise block `LoadOlder` until the chat is opened again.
-    fn link_gone(&mut self, now: Now) {
+    fn link_gone(&mut self, now: Now, out: &mut Vec<Effect>) {
         // A link that stayed up long enough shows the Mac reachable again, so the next try waits
         // the least; one that keeps dropping soon after it connects keeps the waits growing.
         if self.connected_at.take().is_some_and(|at| {
@@ -1856,6 +2146,18 @@ impl State {
         // so the next link that finds the database unreadable tells it again.
         self.db_retries.clear();
         self.db_tries = 0;
+        if let Some(chat_id) = self.pending_open.take() {
+            out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
+        }
+        if let Some((_, query)) = self.active_search.take() {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            out.push(Effect::Emit(Event::SearchResults {
+                query,
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("connection lost".to_owned()),
+            }));
+        }
         if let Some(open) = &mut self.open {
             open.loading_older = false;
         }
@@ -1872,6 +2174,8 @@ impl State {
         if matches!(self.contacts, Contacts::Polling { .. }) {
             self.contacts = Contacts::Unknown;
         }
+        self.contacts_refresh_pending = false;
+        self.emit_contacts_loading(out);
         self.lists_waiting = 0;
         self.next_refresh = None;
         self.held.clear();
@@ -2199,7 +2503,43 @@ fn chat_view(chat: &Chat, names: &HashMap<String, String>, seen: &SeenMap) -> Ch
         unread: chat.unread_count.is_some_and(|n| n > 0)
             && unseen(chat.last_message_at, seen.get(&chat.guid)),
         is_group: chat.is_group,
+        known_contact: chat_is_known(chat, names),
+        search_terms: chat_search_terms(chat, names),
     }
+}
+
+/// Whether `chat` belongs to a known contact: a 1:1 chat with a contact name or learned handle,
+/// or a group with a display name or at least one known participant.
+fn chat_is_known(chat: &Chat, names: &HashMap<String, String>) -> bool {
+    if chat.is_group {
+        named(chat.display_name.as_deref()).is_some()
+            || chat.participants.iter().any(|p| names.contains_key(p))
+    } else {
+        named(chat.contact_name.as_deref()).is_some() || names.contains_key(&chat.identifier)
+    }
+}
+
+/// Space-separated handles, participant addresses, and resolved names for local chat filtering.
+fn chat_search_terms<'a>(chat: &'a Chat, names: &'a HashMap<String, String>) -> String {
+    let mut terms: Vec<&'a str> = Vec::new();
+    let mut push = |value: Option<&'a str>| {
+        if let Some(value) = named(value)
+            && !terms.contains(&value)
+        {
+            terms.push(value);
+        }
+    };
+    if !chat.is_group {
+        push(Some(&chat.identifier));
+        push(names.get(&chat.identifier).map(String::as_str));
+    }
+    push(chat.contact_name.as_deref());
+    push(chat.display_name.as_deref());
+    for participant in &chat.participants {
+        push(Some(participant));
+        push(names.get(participant).map(String::as_str));
+    }
+    terms.join(" ")
 }
 
 /// Whether the chat's newest message is newer than the last time it was seen. A chat that was
@@ -2588,7 +2928,13 @@ mod tests {
             }
             notices.extend(events(&effects).into_iter().cloned());
         }
-        assert_eq!(notices, [Event::Notice(Notice::ContactsUnavailable)]);
+        assert_eq!(
+            notices,
+            [
+                Event::ContactsLoading(false),
+                Event::Notice(Notice::ContactsUnavailable)
+            ]
+        );
         // One every 2 s while the minute lasts.
         assert_eq!(polls, 29);
 
@@ -2885,7 +3231,10 @@ mod tests {
         let mut run = Run::new();
         run.connect(pending());
         run.at = Duration::from_millis(500);
-        assert_eq!(run.handle(ended()), [reconnecting()]);
+        assert_eq!(
+            run.handle(ended()),
+            [Effect::Emit(Event::ContactsLoading(false)), reconnecting()]
+        );
         // The poll due at 2 s and the refresh due at 60 s die with the link.
         assert_eq!(
             run.tick_at(Duration::from_millis(1500)),
@@ -3229,10 +3578,23 @@ mod tests {
     }
 
     #[test]
-    fn open_chat_not_in_the_list_is_ignored() {
-        let mut run = ready_run();
+    fn open_chat_not_in_the_list_reports_failure_without_chats_get() {
+        let mut status = ready();
+        status["methods"] = json!([
+            "status",
+            "watch.subscribe",
+            "chats.list",
+            "messages.history",
+            "send"
+        ]);
+        let mut run = Run::new();
+        run.connect(status);
+        run.answer(Tag::ChatsList, chats());
         let effects = run.handle(open(99));
-        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            effects,
+            [Effect::Emit(Event::OpenChatFailed { chat_id: 99 })]
+        );
     }
 
     #[test]
@@ -5742,5 +6104,425 @@ mod tests {
         let p12 = PathBuf::from("/synthetic/cache/previews/M12-0.jpg");
         let effects = run.handle(preview_done(12, 0, Ok(p12)));
         assert_eq!(convert_ids(&effects), [15]);
+    }
+
+    #[test]
+    fn known_contact_and_search_terms_seed_from_chats_and_messages() {
+        let mut list = chats();
+        // Add an unnamed group whose participant +15555550101 is known via chat 1's contact_name.
+        list["chats"].as_array_mut().unwrap().push(json!({
+            "id": 5,
+            "guid": "iMessage;+;chat000000000000005",
+            "name": "chat000000000000005",
+            "display_name": "",
+            "identifier": "chat000000000000005",
+            "last_message_at": "2026-12-07T10:00:00.000Z",
+            "is_group": true,
+            "participants": ["+15555550101", "+15555550109"]
+        }));
+        let mut run = Run::new();
+        run.connect(ready());
+        let effects = run.answer(Tag::ChatsList, list);
+        let views = chat_list(&effects).expect("chat list");
+        let by_id = |id: i64| views.iter().find(|c| c.id == id).unwrap();
+
+        // Chat 1: 1:1 with contact_name -> known, search_terms include phone & name.
+        assert!(by_id(1).known_contact);
+        assert!(by_id(1).search_terms.contains("+15555550101"));
+        assert!(by_id(1).search_terms.contains("Alex Example"));
+
+        // Chat 2: named group -> known, search_terms include display name & participants.
+        assert!(by_id(2).known_contact);
+        assert!(by_id(2).search_terms.contains("Weekend plans"));
+        assert!(by_id(2).search_terms.contains("sam@example.com"));
+
+        // Chat 3: unnamed group with unknown participants -> not known.
+        assert!(!by_id(3).known_contact);
+        assert!(by_id(3).search_terms.contains("+15555550102"));
+
+        // Chat 4: 1:1 handle only -> not known.
+        assert!(!by_id(4).known_contact);
+        assert_eq!(by_id(4).search_terms, "sam@example.com");
+
+        // Chat 5: unnamed group, but +15555550101 was seeded from chat 1 -> known!
+        assert!(by_id(5).known_contact);
+        assert_eq!(by_id(5).title, "Alex Example, +15555550109");
+        assert!(by_id(5).search_terms.contains("Alex Example"));
+        assert!(by_id(5).search_terms.contains("+15555550109"));
+
+        // A live message teaching +15555550102's name flips chat 3 to known_contact.
+        let mut msg = incoming(3, 500, "2026-12-09T14:00:00.000Z");
+        msg["sender"] = json!("+15555550102");
+        msg["sender_name"] = json!("Jordan Example");
+        let effects = run.handle(live(msg));
+        let views = chat_list(&effects).expect("updated chat list");
+        let chat3 = views.iter().find(|c| c.id == 3).unwrap();
+        assert!(chat3.known_contact);
+        assert!(chat3.search_terms.contains("Jordan Example"));
+
+        // A 1:1 chat without participants or contact_name still gets its learned name in
+        // search_terms and flips to known_contact.
+        let mut solo = chats();
+        solo["chats"].as_array_mut().unwrap().push(json!({
+            "id": 6,
+            "guid": "iMessage;-;+15555550106",
+            "name": "+15555550106",
+            "display_name": "",
+            "identifier": "+15555550106",
+            "last_message_at": "2026-12-06T10:00:00.000Z",
+            "is_group": false,
+            "participants": []
+        }));
+        run.answer(Tag::ChatsList, solo);
+        let mut dm = incoming(6, 501, "2026-12-09T14:05:00.000Z");
+        dm["sender"] = json!("+15555550106");
+        dm["sender_name"] = json!("Taylor Example");
+        let effects = run.handle(live(dm));
+        let views = chat_list(&effects).expect("updated chat list with learned 1:1 name");
+        let chat6 = views.iter().find(|c| c.id == 6).unwrap();
+        assert!(chat6.known_contact);
+        assert!(chat6.search_terms.contains("+15555550106"));
+        assert!(chat6.search_terms.contains("Taylor Example"));
+    }
+
+    #[test]
+    fn contacts_loading_event_tracks_warmup_lifecycle() {
+        let mut run = Run::new();
+        run.start();
+        run.handle(Input::LinkStarted);
+        let effects = run.answer(STARTUP, pending());
+        assert!(events(&effects).contains(&&Event::ContactsLoading(true)));
+        run.answer(Tag::Subscribe, json!({"subscription": 1}));
+        let mut initial = chats();
+        initial["chats"][0]["contact_name"] = json!("");
+        run.answer(Tag::ChatsList, initial);
+        run.tick_at(secs(2));
+        // Contacts become ready and request a fresh chats.list; ContactsLoading(false) waits for
+        // that refresh so known-only lists never flash empty in between.
+        let effects = run.answer(CONTACTS, ready());
+        assert!(!events(&effects).contains(&&Event::ContactsLoading(false)));
+        let effects = run.answer(Tag::ChatsList, chats());
+        let emitted = events(&effects);
+        let chats_pos = emitted
+            .iter()
+            .position(|e| matches!(e, Event::Chats(_)))
+            .expect("refreshed chats emitted");
+        let done_pos = emitted
+            .iter()
+            .position(|e| *e == &Event::ContactsLoading(false))
+            .expect("ContactsLoading(false) emitted after refresh");
+        assert!(chats_pos < done_pos, "{emitted:?}");
+
+        // When contacts are already ready on startup, no ContactsLoading event is emitted.
+        let mut fresh = Run::new();
+        fresh.start();
+        fresh.handle(Input::LinkStarted);
+        let effects = fresh.answer(STARTUP, ready());
+        assert!(
+            !events(&effects)
+                .iter()
+                .any(|e| matches!(e, Event::ContactsLoading(_)))
+        );
+    }
+
+    #[test]
+    fn search_messages_sends_exact_params_and_resolves_titles() {
+        let mut run = ready_run();
+        // Global search (no chat_id key).
+        let effects = run.handle(Input::Action(Action::SearchMessages {
+            query: "  dinner  ".to_owned(),
+            chat_id: None,
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.search",
+                Some(json!({"query": "dinner", "limit": 50}))
+            )]
+        );
+        let [Tag::Search { seq }] = tags(&effects)[..] else {
+            panic!("expected search tag: {effects:?}");
+        };
+        let effects = run.answer(Tag::Search { seq }, fixture("search-messages.json"));
+        let emitted = events(&effects);
+        let search = emitted
+            .iter()
+            .find_map(|event| match event {
+                Event::SearchResults {
+                    query,
+                    results,
+                    unsupported,
+                    error,
+                } => Some((query, results, *unsupported, error)),
+                _ => None,
+            })
+            .expect("search results event");
+        assert_eq!(search.0, "dinner");
+        assert!(!search.2);
+        assert_eq!(search.3, &None);
+        assert_eq!(search.1.len(), 3);
+        // Hit 1: chat 1 is in self.chats -> title "Alex Example".
+        assert_eq!(search.1[0].chat_id, 1);
+        assert_eq!(search.1[0].chat_title, "Alex Example");
+        assert_eq!(search.1[0].sender.as_deref(), Some("Alex Example"));
+        assert!(!search.1[0].from_me);
+        // Hit 2: chat 9 outside top-100 -> falls back to sender_name "Jordan Example".
+        assert_eq!(search.1[1].chat_id, 9);
+        assert_eq!(search.1[1].chat_title, "Jordan Example");
+        assert_eq!(search.1[1].sender.as_deref(), Some("Jordan Example"));
+        // Hit 3: chat 12 outside top-100, own message -> falls back to "Chat #12".
+        assert_eq!(search.1[2].chat_id, 12);
+        assert_eq!(search.1[2].chat_title, "Chat #12");
+        assert_eq!(search.1[2].sender, None);
+        assert!(search.1[2].from_me);
+
+        // Chat-scoped search includes chat_id.
+        let effects = run.handle(Input::Action(Action::SearchMessages {
+            query: "plan".to_owned(),
+            chat_id: Some(2),
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.search",
+                Some(json!({"query": "plan", "limit": 50, "chat_id": 2}))
+            )]
+        );
+    }
+
+    #[test]
+    fn search_messages_handles_empty_unsupported_and_stale() {
+        // Disconnected emits error without RPC.
+        let mut run = Run::new();
+        run.start();
+        let effects = run.handle(Input::Action(Action::SearchMessages {
+            query: "hello".to_owned(),
+            chat_id: None,
+        }));
+        assert_eq!(requests(&effects), []);
+        assert_eq!(
+            events(&effects),
+            [&Event::SearchResults {
+                query: "hello".to_owned(),
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("not connected".to_owned()),
+            }]
+        );
+
+        // Unsupported imsg emits unsupported: true without RPC.
+        let mut no_search = ready();
+        no_search["methods"] = json!([
+            "status",
+            "watch.subscribe",
+            "chats.list",
+            "messages.history",
+            "send"
+        ]);
+        let mut run = Run::new();
+        run.connect(no_search);
+        let effects = run.handle(Input::Action(Action::SearchMessages {
+            query: "hello".to_owned(),
+            chat_id: None,
+        }));
+        assert_eq!(requests(&effects), []);
+        assert_eq!(
+            events(&effects),
+            [&Event::SearchResults {
+                query: "hello".to_owned(),
+                results: Vec::new(),
+                unsupported: true,
+                error: None,
+            }]
+        );
+
+        // Blank query returns empty immediately without RPC.
+        let mut run = ready_run();
+        let effects = run.handle(Input::Action(Action::SearchMessages {
+            query: "   ".to_owned(),
+            chat_id: None,
+        }));
+        assert_eq!(requests(&effects), []);
+        assert_eq!(
+            events(&effects),
+            [&Event::SearchResults {
+                query: String::new(),
+                results: Vec::new(),
+                unsupported: false,
+                error: None,
+            }]
+        );
+
+        // Stale response ignored after a newer search or ClearSearch.
+        let first = run.handle(Input::Action(Action::SearchMessages {
+            query: "one".to_owned(),
+            chat_id: None,
+        }));
+        let [Tag::Search { seq: seq1 }] = tags(&first)[..] else {
+            panic!("expected seq1");
+        };
+        let second = run.handle(Input::Action(Action::SearchMessages {
+            query: "two".to_owned(),
+            chat_id: None,
+        }));
+        let [Tag::Search { seq: seq2 }] = tags(&second)[..] else {
+            panic!("expected seq2");
+        };
+        assert_eq!(
+            run.answer(Tag::Search { seq: seq1 }, fixture("search-messages.json")),
+            []
+        );
+        run.handle(Input::Action(Action::ClearSearch));
+        assert_eq!(
+            run.answer(Tag::Search { seq: seq2 }, fixture("search-messages.json")),
+            []
+        );
+    }
+
+    #[test]
+    fn search_messages_handles_rpc_errors_not_sent_and_link_drop() {
+        let mut run = ready_run();
+        let req = run.handle(Input::Action(Action::SearchMessages {
+            query: "a".to_owned(),
+            chat_id: None,
+        }));
+        let [tag] = tags(&req)[..] else { panic!() };
+        let err = run.answer_error(
+            tag,
+            RpcError {
+                code: -32601,
+                message: "Method not found".to_owned(),
+                data: None,
+            },
+        );
+        assert_eq!(
+            events(&err),
+            [&Event::SearchResults {
+                query: "a".to_owned(),
+                results: Vec::new(),
+                unsupported: true,
+                error: None,
+            }]
+        );
+
+        let req = run.handle(Input::Action(Action::SearchMessages {
+            query: "b".to_owned(),
+            chat_id: None,
+        }));
+        let [tag] = tags(&req)[..] else { panic!() };
+        let err = run.answer_error(
+            tag,
+            RpcError {
+                code: -32002,
+                message: "database unavailable".to_owned(),
+                data: None,
+            },
+        );
+        assert_eq!(
+            events(&err),
+            [&Event::SearchResults {
+                query: "b".to_owned(),
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("database unavailable".to_owned()),
+            }]
+        );
+
+        let req = run.handle(Input::Action(Action::SearchMessages {
+            query: "c".to_owned(),
+            chat_id: None,
+        }));
+        let [tag] = tags(&req)[..] else { panic!() };
+        let bad = run.answer(tag, json!({"wrong": 1}));
+        assert_eq!(
+            events(&bad),
+            [&Event::SearchResults {
+                query: "c".to_owned(),
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("unexpected search response".to_owned()),
+            }]
+        );
+
+        let req = run.handle(Input::Action(Action::SearchMessages {
+            query: "d".to_owned(),
+            chat_id: None,
+        }));
+        let [tag] = tags(&req)[..] else { panic!() };
+        let failed = run.handle(Input::RequestFailed {
+            tag,
+            error: LinkError::Busy,
+        });
+        assert_eq!(
+            events(&failed),
+            [&Event::SearchResults {
+                query: "d".to_owned(),
+                results: Vec::new(),
+                unsupported: false,
+                error: Some("request not sent".to_owned()),
+            }]
+        );
+
+        let req = run.handle(Input::Action(Action::SearchMessages {
+            query: "e".to_owned(),
+            chat_id: None,
+        }));
+        let [tag] = tags(&req)[..] else { panic!() };
+        let dropped = run.handle(ended());
+        assert!(events(&dropped).contains(&&Event::SearchResults {
+            query: "e".to_owned(),
+            results: Vec::new(),
+            unsupported: false,
+            error: Some("connection lost".to_owned()),
+        }));
+        assert_eq!(run.answer(tag, fixture("search-messages.json")), []);
+    }
+
+    #[test]
+    fn open_chat_outside_list_fetches_via_chats_get_and_opens_history() {
+        let mut run = ready_run();
+        let effects = run.handle(open(9));
+        assert_eq!(
+            requests(&effects),
+            [("chats.get", Some(json!({"chat_id": 9})))]
+        );
+        let effects = run.answer(Tag::ChatsGet(9), fixture("chats-get.json"));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({"chat_id": 9, "limit": 50, "attachments": true}))
+            )]
+        );
+        let view = conversation(&effects).expect("opened fetched chat");
+        assert_eq!(view.chat_id, 9);
+        assert_eq!(view.title, "Brunch crew");
+        assert!(view.is_group);
+
+        // CloseChat cancels a pending_open before chats.get answers.
+        let effects = run.handle(open(10));
+        assert_eq!(
+            requests(&effects),
+            [("chats.get", Some(json!({"chat_id": 10})))]
+        );
+        run.handle(Input::Action(Action::CloseChat));
+        let mut chat10 = fixture("chats-get.json");
+        chat10["id"] = json!(10);
+        let late = run.answer(Tag::ChatsGet(10), chat10);
+        assert!(late.is_empty(), "{late:?}");
+
+        // RPC failure, mismatched id, or link drop while pending_open emits OpenChatFailed.
+        run.handle(open(11));
+        assert_eq!(
+            events(&run.refuse(Tag::ChatsGet(11))),
+            [&Event::OpenChatFailed { chat_id: 11 }]
+        );
+        run.handle(open(12));
+        assert_eq!(
+            events(&run.answer(Tag::ChatsGet(12), fixture("chats-get.json"))),
+            [&Event::OpenChatFailed { chat_id: 12 }]
+        );
+        run.handle(open(13));
+        assert!(events(&run.handle(ended())).contains(&&Event::OpenChatFailed { chat_id: 13 }));
     }
 }

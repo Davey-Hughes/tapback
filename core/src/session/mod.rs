@@ -16,7 +16,7 @@ pub use runner::{PreviewOptions, Session, SessionOptions};
 pub use seen::SeenMap;
 pub use views::{
     AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView, MessageKey,
-    MessageView, PreviewState, ReactionCount, ReplyView, SendState,
+    MessageView, PreviewState, ReactionCount, ReplyView, SearchHitView, SendState,
 };
 
 /// What a window asks the session to do.
@@ -51,6 +51,13 @@ pub enum Action {
     },
     /// Start the link now: instead of waiting out the backoff, or again after it failed.
     Reconnect,
+    /// Search full message history through imsg's `messages.search` RPC.
+    SearchMessages {
+        query: String,
+        chat_id: Option<i64>,
+    },
+    /// Cancel any in-flight search so a late response is ignored.
+    ClearSearch,
 }
 
 /// Settings governing automatic inline photo preview prefetching.
@@ -77,6 +84,20 @@ pub enum Event {
         state: AttachmentState,
     },
     Notice(Notice),
+    /// Whether imsg is still loading contact names.
+    ContactsLoading(bool),
+    /// Outcome of `Action::SearchMessages`.
+    SearchResults {
+        query: String,
+        results: Vec<SearchHitView>,
+        unsupported: bool,
+        error: Option<String>,
+    },
+    /// `Action::OpenChat` could not open `chat_id` (not in the list and `chats.get` is
+    /// unavailable or failed).
+    OpenChatFailed {
+        chat_id: i64,
+    },
     /// The last event. `fatal` says why when the session ended without being closed.
     Ended {
         fatal: Option<String>,

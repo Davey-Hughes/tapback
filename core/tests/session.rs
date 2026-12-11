@@ -1151,3 +1151,90 @@ fn cached_original_open_refreshes_mtime() {
     assert_eq!(fetcher.asked(), Vec::<String>::new());
     assert!(fs::metadata(&cached).unwrap().modified().unwrap() > old);
 }
+
+#[test]
+fn search_messages_and_open_older_chat_without_logging_content() {
+    let fake = ready_fake()
+        .reply("messages.search", fixture("search-messages.json"))
+        .reply("chats.get", fixture("chats-get.json"))
+        .reply("messages.history", fixture("history-group.json"));
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("protocol.log");
+    let mut opts = options(Arc::new(fake.clone()), dir.path());
+    opts.log = Some(ProtocolLog::open(&log_path).unwrap());
+    let run = Run::open_with(dir, opts);
+    run.chats();
+
+    run.session.send(Action::SearchMessages {
+        query: "dinner".to_owned(),
+        chat_id: None,
+    });
+    let hits = run.until("search results", |event| match event {
+        Event::SearchResults {
+            query,
+            results,
+            unsupported,
+            error,
+        } => {
+            assert_eq!(query, "dinner");
+            assert!(!unsupported);
+            assert_eq!(error, None);
+            Some(results)
+        }
+        _ => None,
+    });
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].chat_title, "Alex Example");
+    assert_eq!(hits[1].chat_id, 9);
+    assert_eq!(hits[1].chat_title, "Jordan Example");
+
+    // Opening hit 2's chat (id 9, outside chats.json) fetches it via chats.get and loads history.
+    run.session.send(Action::OpenChat { chat_id: 9 });
+    let view = run.conversation_where("older chat opened", |view| {
+        view.chat_id == 9 && !view.messages.is_empty()
+    });
+    assert_eq!(view.title, "Brunch crew");
+    assert!(view.is_group);
+
+    run.session.close();
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("messages.search"), "method missing:\n{log}");
+    for secret in [
+        "dinner",
+        "reservation",
+        "Alex Example",
+        "Jordan Example",
+        "+15555550101",
+        "Brunch crew",
+    ] {
+        assert!(
+            !log.contains(secret),
+            "{secret} reached protocol log:\n{log}"
+        );
+    }
+}
+
+#[test]
+fn contacts_loading_lifecycle_over_session() {
+    let mut initial_chats = fixture("chats.json");
+    initial_chats["chats"][0]["contact_name"] = json!("");
+    let fake = FakeImsg::new()
+        .reply_once("status", fixture("status-contacts-pending.json"))
+        .reply("status", fixture("status-ready.json"))
+        .reply("watch.subscribe", json!({"subscription": 1}))
+        .reply_once("chats.list", initial_chats)
+        .reply("chats.list", fixture("chats.json"));
+    let run = Run::open(Arc::new(fake));
+    run.until("contacts loading starts", |event| {
+        (event == Event::ContactsLoading(true)).then_some(())
+    });
+    let initial = run.chats();
+    assert!(!initial.iter().find(|c| c.id == 1).unwrap().known_contact);
+    // Refreshed chats arrive before ContactsLoading(false) so known-only lists never flash empty.
+    let chats = run.chats();
+    assert!(chats.iter().find(|c| c.id == 1).unwrap().known_contact);
+    assert!(!chats.iter().find(|c| c.id == 4).unwrap().known_contact);
+    run.until("contacts loading finishes", |event| {
+        (event == Event::ContactsLoading(false)).then_some(())
+    });
+}

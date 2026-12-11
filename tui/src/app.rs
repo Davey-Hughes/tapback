@@ -1,18 +1,20 @@
 //! The window's state: what the session last said, and where the user is in it.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::layout::Rect;
 use tapback_core::config::MessageStyle;
 use tapback_core::session::{
-    AttachmentKind, AttachmentState, AttachmentView, ChatView, ConversationView, Event, LinkState,
-    MessageKey, Notice, PreviewState,
+    Action, AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
+    Event, LinkState, MessageKey, MessageView, Notice, PreviewState, ReplyView, SearchHitView,
 };
 
 use crate::compose::Draft;
 use crate::images::{DecodeJob, DecodeOutcome, DecodeResult, ImageStore};
+use crate::wrap::find_matches;
 
 /// The pane that keys go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +53,16 @@ impl PendingKey {
     }
 }
 
-/// State of the `Ctrl-K` quick-switcher modal overlay.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Switcher {
-    pub query: String,
-    /// Selected index within the filtered matches.
-    pub cursor: usize,
-    /// First match row shown when the list scrolls.
-    pub offset: usize,
+/// How long typing pauses before unified search dispatches a full-history RPC search.
+pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// What selecting a row in the unified Search overlay opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTarget {
+    /// Open the chat with this id.
+    Chat(i64),
+    /// Open the message hit at this index in `SearchState::results`.
+    Message(usize),
 }
 
 /// Where the last frame put what the mouse can hit, and how much of the conversation it showed.
@@ -85,17 +89,41 @@ pub struct Areas {
     pub newest_on_screen: bool,
     /// The oldest loaded message's first row is on screen.
     pub oldest_on_screen: bool,
-    /// The quick-switcher popup's outer area when open, for click-outside dismissal.
-    pub switcher: Option<Rect>,
-    /// Each match row drawn inside the quick-switcher popup, with its chat's id.
-    pub switcher_rows: Vec<(Rect, i64)>,
+    /// Bounds of the unified Search overlay while open, for click-outside dismissal.
+    pub search_overlay: Option<Rect>,
+    /// Each selectable row rendered inside the unified Search overlay, with its target.
+    pub search_rows: Vec<(Rect, SearchTarget)>,
 }
 
-/// Status-line activity for opening an attachment or a failed inline preview.
+/// Unified Search modal overlay state (`/` outside compose, `Ctrl-F`, `Ctrl-K`).
+#[derive(Debug, Default)]
+pub(crate) struct SearchState {
+    pub open: bool,
+    pub query: Draft,
+    /// Monotonic deadline after which `on_tick` dispatches `Action::SearchMessages`.
+    pub debounce_deadline: Option<Instant>,
+    /// True while waiting for `Event::SearchResults` for `submitted_query`.
+    pub searching: bool,
+    /// Trimmed query last submitted over RPC.
+    pub submitted_query: Option<String>,
+    /// Full-history message hits, or open-chat fallback hits when `local_fallback` is true.
+    pub results: Vec<SearchHitView>,
+    /// True when `imsg` does not support `messages.search` and results came from the open chat.
+    pub local_fallback: bool,
+    pub error: Option<String>,
+    /// Selected index across selectable items (matching chats followed by message hits).
+    pub cursor: usize,
+    /// First display row shown inside the overlay's scrollable list viewport.
+    pub offset: usize,
+}
+
+/// Status-line activity for opening an attachment, a failed inline preview, or a chat that could
+/// not be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivityState {
     Attachment(AttachmentState),
     PreviewFailed(String),
+    ChatUnavailable,
 }
 
 /// How opening one attachment or loading a preview is going, for the status line.
@@ -156,8 +184,12 @@ pub struct App {
     /// The zone that "today", "this week" and the day separators are read in.
     pub(crate) tz: TimeZone,
     pub(crate) clock: fn() -> Timestamp,
+    pub(crate) mono_clock: fn() -> Instant,
     /// The chat the window last asked the session to open, which is where the session sends.
     pub(crate) opened: Option<i64>,
+    /// True once the window has attempted to auto-open the initially selected chat (or the user
+    /// opened a chat directly), preventing retry loops if the initial open fails.
+    pub(crate) initial_open_attempted: bool,
     /// The newest message `Seen` was sent for, kept while it stays on screen.
     pub(crate) seen_newest: Option<MessageKey>,
     /// The oldest message `LoadOlder` was sent for, kept while it stays on screen.
@@ -174,8 +206,18 @@ pub struct App {
     pub(crate) vim_desired_col: Option<usize>,
     /// Whether an undo snapshot has already been saved for the current Insert session.
     pub(crate) insert_undo_saved: bool,
-    /// Quick-switcher modal overlay (`Ctrl-K`), `None` when closed.
-    pub(crate) switcher: Option<Switcher>,
+    /// When true, the chat list hides unknown handles/unnamed groups without known participants.
+    pub known_only: bool,
+    /// True while imsg is still warming up contact names.
+    pub(crate) contacts_loading: bool,
+    /// Active post-jump highlight query in the open conversation (`n`/`N` step, `Esc` clears).
+    pub(crate) active_message_search: Option<String>,
+    /// Index into `message_search_matches()` of the currently focused match.
+    pub(crate) message_search_match: Option<usize>,
+    /// Unified Search modal overlay (`/` outside compose, `Ctrl-F`, `Ctrl-K`).
+    pub(crate) search: SearchState,
+    /// Deferred jump from a search hit `(chat_id, message_id, query)` once history loads.
+    pub(crate) pending_search_jump: Option<(i64, i64, String)>,
     pub(crate) quit: bool,
 }
 
@@ -211,7 +253,9 @@ impl App {
             imsg_location: None,
             tz: TimeZone::system(),
             clock: Timestamp::now,
+            mono_clock: Instant::now,
             opened: None,
+            initial_open_attempted: false,
             seen_newest: None,
             older_asked: None,
             images,
@@ -220,7 +264,12 @@ impl App {
             pending_key: None,
             vim_desired_col: None,
             insert_undo_saved: false,
-            switcher: None,
+            known_only: false,
+            contacts_loading: false,
+            active_message_search: None,
+            message_search_match: None,
+            search: SearchState::default(),
+            pending_search_jump: None,
             quit: false,
         }
     }
@@ -231,27 +280,87 @@ impl App {
         self.vim_desired_col = None;
     }
 
-    /// Chats matching the quick-switcher query (case-insensitive substring of title), in
-    /// `self.chats` order.
+    /// Chats matching the unified Search query (case-insensitive substring of `title` or
+    /// `search_terms`), in `self.chats` order. Returns all chats when the query is empty.
     #[must_use]
-    pub(crate) fn switcher_matches(&self) -> Vec<(usize, &ChatView)> {
-        let Some(switcher) = &self.switcher else {
-            return Vec::new();
-        };
-        let needle = switcher.query.to_lowercase();
+    pub(crate) fn search_chat_matches(&self) -> Vec<&ChatView> {
+        let needle = self.search.query.text().trim();
         self.chats
             .iter()
-            .enumerate()
-            .filter(|(_, chat)| needle.is_empty() || chat.title.to_lowercase().contains(&needle))
+            .filter(|chat| {
+                needle.is_empty()
+                    || !find_matches(&chat.title, needle).is_empty()
+                    || !find_matches(&chat.search_terms, needle).is_empty()
+            })
             .collect()
     }
 
-    /// Re-clamps the quick-switcher cursor after the chat list changes.
-    pub(crate) fn clamp_switcher_cursor(&mut self) {
-        let count = self.switcher_matches().len();
-        if let Some(switcher) = &mut self.switcher {
-            switcher.cursor = switcher.cursor.min(count.saturating_sub(1));
+    /// Selectable targets in the unified Search overlay: matching chats followed by message hits.
+    #[must_use]
+    pub(crate) fn search_targets(&self) -> Vec<SearchTarget> {
+        let mut targets: Vec<SearchTarget> = self
+            .search_chat_matches()
+            .into_iter()
+            .map(|chat| SearchTarget::Chat(chat.id))
+            .collect();
+        if !self.search.query.text().trim().is_empty() {
+            targets.extend((0..self.search.results.len()).map(SearchTarget::Message));
         }
+        targets
+    }
+
+    /// Re-clamps the unified Search cursor after chats or message hits change.
+    pub(crate) fn clamp_search_cursor(&mut self) {
+        let count = self.search_targets().len();
+        self.search.cursor = self.search.cursor.min(count.saturating_sub(1));
+    }
+
+    /// Remaining time until the unified Search debounce timer fires, or `None` when idle.
+    #[must_use]
+    pub fn next_timeout(&self) -> Option<Duration> {
+        if !self.search.open {
+            return None;
+        }
+        let deadline = self.search.debounce_deadline?;
+        Some(deadline.saturating_duration_since((self.mono_clock)()))
+    }
+
+    /// Dispatches the pending unified Search RPC if its debounce deadline has elapsed.
+    pub fn on_tick(&mut self) -> Vec<Action> {
+        if !self.search.open {
+            self.search.debounce_deadline = None;
+            return Vec::new();
+        }
+        let Some(deadline) = self.search.debounce_deadline else {
+            return Vec::new();
+        };
+        if (self.mono_clock)() < deadline {
+            return Vec::new();
+        }
+        self.dispatch_search_now()
+    }
+
+    /// Immediately submits the current unified Search query over RPC, clearing any debounce timer.
+    pub(crate) fn dispatch_search_now(&mut self) -> Vec<Action> {
+        self.search.debounce_deadline = None;
+        let query = self.search.query.text().trim().to_owned();
+        if query.is_empty() {
+            self.search.searching = false;
+            self.search.submitted_query = None;
+            self.search.results.clear();
+            self.search.local_fallback = false;
+            self.search.error = None;
+            return Vec::new();
+        }
+        self.search.submitted_query = Some(query.clone());
+        self.search.searching = true;
+        self.search.results.clear();
+        self.search.local_fallback = false;
+        self.search.error = None;
+        vec![Action::SearchMessages {
+            query,
+            chat_id: None,
+        }]
     }
 
     #[must_use]
@@ -354,20 +463,172 @@ impl App {
                 self.notices.retain(|(kind, _)| *kind != notice);
                 self.notices.push((notice, (self.clock)()));
             }
+            Event::ContactsLoading(loading) => {
+                self.contacts_loading = loading;
+            }
+            Event::SearchResults {
+                query,
+                results,
+                unsupported,
+                error,
+            } => self.on_search_results(&query, results, unsupported, error),
+            Event::OpenChatFailed { chat_id } => self.on_open_chat_failed(chat_id),
             Event::Ended { .. } => self.quit = true,
         }
+    }
+
+    fn on_search_results(
+        &mut self,
+        query: &str,
+        results: Vec<SearchHitView>,
+        unsupported: bool,
+        error: Option<String>,
+    ) {
+        let matches_submitted = self.search.submitted_query.as_deref() == Some(query)
+            || (query.is_empty() && self.search.searching);
+        if !matches_submitted {
+            return;
+        }
+        self.search.searching = false;
+        if unsupported {
+            self.search.local_fallback = true;
+            self.search.error = None;
+            self.search.results = self.local_open_chat_hits(query);
+        } else {
+            self.search.local_fallback = false;
+            self.search.error = error;
+            self.search.results = results;
+        }
+        self.clamp_search_cursor();
+    }
+
+    /// Searches the currently open conversation's loaded messages locally when `imsg` does not
+    /// support full-history `messages.search`.
+    fn local_open_chat_hits(&self, needle: &str) -> Vec<SearchHitView> {
+        let Some(conversation) = &self.conversation else {
+            return Vec::new();
+        };
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        conversation
+            .messages
+            .iter()
+            .rev()
+            .filter(|msg| message_matches(msg, conversation.is_group, needle))
+            .filter_map(|msg| {
+                let MessageKey::Row(message_id) = msg.key else {
+                    return None;
+                };
+                let text = match &msg.body {
+                    Body::Text(text) if !text.trim().is_empty() => text.clone(),
+                    Body::Text(_) => {
+                        if let Some(ReplyView::Quote(quote)) = &msg.reply
+                            && !find_matches(quote, needle).is_empty()
+                        {
+                            quote.clone()
+                        } else if let Some(att) = msg
+                            .attachments
+                            .iter()
+                            .find(|a| !find_matches(&a.name, needle).is_empty())
+                        {
+                            att.name.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(SearchHitView {
+                    chat_id: conversation.chat_id,
+                    chat_title: conversation.title.clone(),
+                    message_id,
+                    sender: msg.sender.clone(),
+                    from_me: msg.from_me,
+                    text,
+                    at: msg.at,
+                })
+            })
+            .collect()
+    }
+
+    fn on_open_chat_failed(&mut self, chat_id: i64) {
+        if self.opened == Some(chat_id) {
+            self.opened = self.conversation.as_ref().map(|c| c.chat_id);
+        }
+        if self
+            .pending_search_jump
+            .as_ref()
+            .is_some_and(|(cid, ..)| *cid == chat_id)
+        {
+            self.pending_search_jump = None;
+        }
+        self.activity = Some(Activity {
+            message_id: 0,
+            index: 0,
+            name: String::new(),
+            state: ActivityState::ChatUnavailable,
+        });
+    }
+
+    /// The chats currently visible after applying `known_only`. Every chat-list navigation,
+    /// click, scroll, and draw goes through this list.
+    #[must_use]
+    pub(crate) fn visible_chats(&self) -> Vec<&ChatView> {
+        self.chats
+            .iter()
+            .filter(|chat| !self.known_only || chat.known_contact)
+            .collect()
+    }
+
+    /// The currently selected visible chat's id, if any.
+    pub(crate) fn selected_chat_id(&self) -> Option<i64> {
+        self.visible_chats()
+            .get(self.chat_cursor)
+            .map(|chat| chat.id)
+    }
+
+    /// Keeps `chat_cursor` anchored on `selected` when it remains visible, else clamps to the
+    /// visible range.
+    pub(crate) fn reanchor_chat_cursor(&mut self, selected: Option<i64>) {
+        let visible = self.visible_chats();
+        let last = visible.len().saturating_sub(1);
+        self.chat_cursor = selected
+            .and_then(|id| visible.iter().position(|chat| chat.id == id))
+            .unwrap_or(self.chat_cursor.min(last));
+        self.list_offset = self.list_offset.min(last);
+    }
+
+    /// Indices into `conversation.messages` that match the active post-jump message search query.
+    #[must_use]
+    pub(crate) fn message_search_matches(&self) -> Vec<usize> {
+        let Some(needle) = self
+            .active_message_search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Vec::new();
+        };
+        let Some(conversation) = &self.conversation else {
+            return Vec::new();
+        };
+        conversation
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| message_matches(msg, conversation.is_group, needle))
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Keeps the cursor on the same chat as the list reorders: an index would land on whichever
     /// chat moved into its place.
     fn set_chats(&mut self, chats: Vec<ChatView>) {
-        let selected = self.chats.get(self.chat_cursor).map(|chat| chat.id);
+        let selected = self.selected_chat_id();
         self.chats = chats;
-        let last = self.chats.len().saturating_sub(1);
-        self.chat_cursor = selected
-            .and_then(|id| self.chats.iter().position(|chat| chat.id == id))
-            .unwrap_or(self.chat_cursor.min(last));
-        self.clamp_switcher_cursor();
+        self.reanchor_chat_cursor(selected);
+        self.clamp_search_cursor();
     }
 
     /// Keeps the cursor on the same message as older ones load above it. Another chat opens at
@@ -388,9 +649,21 @@ impl App {
                 self.scroll_anchor = None;
                 self.clear_vim_pending();
                 self.insert_undo_saved = false;
+                let keep_jump = next.as_ref().is_some_and(|new| {
+                    self.pending_search_jump
+                        .as_ref()
+                        .is_some_and(|(cid, _, _)| *cid == new.chat_id)
+                });
+                if !keep_jump {
+                    self.active_message_search = None;
+                    self.message_search_match = None;
+                    self.pending_search_jump = None;
+                }
             }
         }
         self.conversation = next;
+        self.apply_pending_search_jump();
+        self.sync_message_search_match();
         if self.images_enabled() {
             self.record_preview_failures(previous.as_ref());
         }
@@ -481,6 +754,90 @@ impl App {
             state: ActivityState::Attachment(state),
         });
     }
+
+    /// When a chat opened from a global search hit receives its messages, highlight the search
+    /// query and jump to the hit message (or the first matching message if it is on an older page).
+    pub(crate) fn apply_pending_search_jump(&mut self) {
+        let Some((chat_id, message_id, query)) = self.pending_search_jump.clone() else {
+            return;
+        };
+        let Some(conversation) = &self.conversation else {
+            return;
+        };
+        if conversation.chat_id != chat_id {
+            return;
+        }
+        if self.active_message_search.as_deref() != Some(query.as_str()) {
+            self.active_message_search = (!query.is_empty()).then_some(query);
+        }
+        if conversation.messages.is_empty() {
+            return;
+        }
+        self.pending_search_jump = None;
+        let matches = self.message_search_matches();
+        if let Some(msg_idx) = conversation
+            .messages
+            .iter()
+            .position(|m| m.key == MessageKey::Row(message_id))
+        {
+            self.message_cursor = Some(msg_idx);
+            self.reveal_cursor = true;
+            self.scroll_anchor = None;
+            self.message_search_match = matches.iter().position(|&idx| idx == msg_idx);
+        } else if let Some(&first_idx) = matches.first() {
+            self.message_cursor = Some(first_idx);
+            self.reveal_cursor = true;
+            self.scroll_anchor = None;
+            self.message_search_match = Some(0);
+        } else {
+            self.message_search_match = None;
+        }
+    }
+
+    /// Keeps `message_search_match` aligned with the current conversation's matching messages.
+    fn sync_message_search_match(&mut self) {
+        let matches = self.message_search_matches();
+        if matches.is_empty() {
+            self.message_search_match = None;
+            return;
+        }
+        if let Some(cursor) = self.message_cursor
+            && let Some(pos) = matches.iter().position(|&idx| idx == cursor)
+        {
+            self.message_search_match = Some(pos);
+            return;
+        }
+        self.message_search_match = self
+            .message_search_match
+            .map(|pos| pos.min(matches.len() - 1));
+    }
+}
+
+fn message_matches(message: &MessageView, is_group: bool, needle: &str) -> bool {
+    let Body::Text(text) = &message.body else {
+        return false;
+    };
+    if !find_matches(text, needle).is_empty() {
+        return true;
+    }
+    if is_group
+        && !message.from_me
+        && message
+            .sender
+            .as_deref()
+            .is_some_and(|s| !find_matches(s, needle).is_empty())
+    {
+        return true;
+    }
+    if let Some(ReplyView::Quote(quote)) = &message.reply
+        && !find_matches(quote, needle).is_empty()
+    {
+        return true;
+    }
+    message
+        .attachments
+        .iter()
+        .any(|att| !find_matches(&att.name, needle).is_empty())
 }
 
 #[cfg(test)]
@@ -813,5 +1170,171 @@ mod tests {
         app.on_session(Event::Conversation(None));
         assert_eq!(app.scroll_anchor, None);
         app.close_images();
+    }
+
+    #[test]
+    fn visible_chats_and_search_chat_matches_filter_and_reanchor() {
+        use crate::test_support::unknown_chat;
+
+        let mut app = app();
+        let mut alex = chat(1, "Alex Example");
+        alex.search_terms = "+15555550101 Alex Example".to_owned();
+        let sam = unknown_chat(2, "sam@example.com");
+        let mut jordan = chat(3, "Jordan Example");
+        jordan.search_terms = "+15555550103 Jordan Example".to_owned();
+        app.on_session(Event::Chats(vec![
+            alex.clone(),
+            sam.clone(),
+            jordan.clone(),
+        ]));
+        app.chat_cursor = 2; // Jordan
+
+        app.known_only = true;
+        app.reanchor_chat_cursor(Some(3));
+        assert_eq!(
+            app.visible_chats().iter().map(|c| c.id).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(app.chat_cursor, 1);
+
+        // Reordering chats keeps cursor on Jordan within visible_chats().
+        app.on_session(Event::Chats(vec![jordan.clone(), sam, alex]));
+        assert_eq!(app.chat_cursor, 0);
+        assert_eq!(app.selected_chat_id(), Some(3));
+
+        // Unified search matches phone numbers in search_terms and includes chats hidden by
+        // known_only.
+        app.search.open = true;
+        app.search.query.insert("5550101");
+        assert_eq!(
+            app.search_chat_matches()
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        app.search.query = crate::compose::Draft::default();
+        app.search.query.insert("sam@");
+        assert_eq!(
+            app.search_chat_matches()
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+    }
+
+    #[test]
+    fn contacts_loading_and_search_results_fallback_and_pending_jump() {
+        use crate::test_support::search_hit;
+        use tapback_core::session::{Body, ReplyView};
+
+        let mut app = app();
+        app.on_session(Event::ContactsLoading(true));
+        assert!(app.contacts_loading);
+        app.on_session(Event::ContactsLoading(false));
+        assert!(!app.contacts_loading);
+
+        // Stale SearchResults whose query does not match submitted_query are ignored.
+        app.search.submitted_query = Some("dinner".to_owned());
+        app.search.searching = true;
+        app.on_session(Event::SearchResults {
+            query: "old".to_owned(),
+            results: vec![search_hit(1, "Alex Example", 10, "old text")],
+            unsupported: false,
+            error: None,
+        });
+        assert!(app.search.searching);
+        assert_eq!(app.search.results, []);
+
+        app.on_session(Event::SearchResults {
+            query: "dinner".to_owned(),
+            results: vec![search_hit(1, "Alex Example", 20, "dinner at seven")],
+            unsupported: false,
+            error: None,
+        });
+        assert!(!app.search.searching);
+        assert!(!app.search.local_fallback);
+        assert_eq!(app.search.results.len(), 1);
+
+        // Deferred jump survives initial empty ConversationView and applies once messages load.
+        app.pending_search_jump = Some((1, 20, "dinner".to_owned()));
+        app.on_session(Event::Conversation(Some(conversation(1, Vec::new()))));
+        assert_eq!(app.active_message_search.as_deref(), Some("dinner"));
+        assert!(app.pending_search_jump.is_some());
+
+        let mut unsent = message(19, "dinner");
+        unsent.body = Body::Unsent;
+        let mut reply = message(21, "sounds good");
+        reply.reply = Some(ReplyView::Quote("dinner plans".to_owned()));
+        let mut att_msg = message(22, "");
+        att_msg.attachments.push(photo("dinner_menu.jpg"));
+        let mut quote_only = message(23, "");
+        quote_only.reply = Some(ReplyView::Quote("dinner quote".to_owned()));
+        let mut local_msg = mine(0, "dinner local");
+        local_msg.key = MessageKey::Local(1);
+        let mut group_view = conversation(
+            1,
+            vec![
+                unsent,
+                message(20, "dinner at seven"),
+                reply,
+                att_msg,
+                quote_only,
+                local_msg,
+            ],
+        );
+        group_view.is_group = true;
+        app.on_session(Event::Conversation(Some(group_view)));
+        assert!(app.pending_search_jump.is_none());
+        assert_eq!(app.message_cursor, Some(1));
+        assert_eq!(app.message_search_matches(), [1, 2, 3, 4, 5]);
+        assert_eq!(app.message_search_match, Some(0));
+
+        // Unsupported full-history search falls back to the open conversation's loaded messages,
+        // newest first, skipping unsent and unsaved local messages.
+        app.search.submitted_query = Some("dinner".to_owned());
+        app.search.searching = true;
+        app.on_session(Event::SearchResults {
+            query: "dinner".to_owned(),
+            results: Vec::new(),
+            unsupported: true,
+            error: None,
+        });
+        assert!(!app.search.searching);
+        assert!(app.search.local_fallback);
+        assert_eq!(app.search.error, None);
+        assert_eq!(
+            app.search
+                .results
+                .iter()
+                .map(|hit| (hit.message_id, hit.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (23, "dinner quote"),
+                (22, "dinner_menu.jpg"),
+                (21, "sounds good"),
+                (20, "dinner at seven"),
+            ]
+        );
+
+        // Switching to a different chat clears active message search.
+        app.on_session(Event::Conversation(Some(conversation(
+            2,
+            vec![message(1, "hi")],
+        ))));
+        assert_eq!(app.active_message_search, None);
+        assert_eq!(app.message_search_match, None);
+
+        // OpenChatFailed restores `opened`, clears pending jump, and records status activity.
+        app.opened = Some(99);
+        app.pending_search_jump = Some((99, 500, "lunch".to_owned()));
+        app.on_session(Event::OpenChatFailed { chat_id: 99 });
+        assert_eq!(app.opened, Some(2));
+        assert_eq!(app.pending_search_jump, None);
+        assert_eq!(
+            app.activity.as_ref().map(|a| &a.state),
+            Some(&ActivityState::ChatUnavailable)
+        );
     }
 }

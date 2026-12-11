@@ -14,7 +14,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Rect, Size};
 use tapback_core::session::{
     AttachmentKind, AttachmentView, Body, ChatView, ConversationView, MessageKey, MessageView,
-    PreviewState,
+    PreviewState, SearchHitView,
 };
 
 use crate::app::App;
@@ -78,6 +78,29 @@ pub fn chat(id: i64, title: &str) -> ChatView {
         last_message_at: Some(now()),
         unread: false,
         is_group: false,
+        known_contact: true,
+        search_terms: title.to_owned(),
+    }
+}
+
+/// A one-to-one chat from an unknown handle.
+pub fn unknown_chat(id: i64, handle: &str) -> ChatView {
+    ChatView {
+        known_contact: false,
+        ..chat(id, handle)
+    }
+}
+
+/// A full-history search hit at `now()`.
+pub fn search_hit(chat_id: i64, chat_title: &str, message_id: i64, text: &str) -> SearchHitView {
+    SearchHitView {
+        chat_id,
+        chat_title: chat_title.to_owned(),
+        message_id,
+        sender: Some(chat_title.to_owned()),
+        from_me: false,
+        text: text.to_owned(),
+        at: now(),
     }
 }
 
