@@ -29,6 +29,17 @@ fn default_imsg_path() -> String {
     DEFAULT_IMSG_PATH.to_owned()
 }
 
+/// How consecutive messages from the same sender are framed in the conversation pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStyle {
+    /// A vertical accent rail beside each sender group.
+    #[default]
+    Rail,
+    /// A rounded box around each sender group.
+    Box,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct UiConfig {
@@ -36,6 +47,8 @@ pub struct UiConfig {
     /// What opens an attachment: a program and its arguments, split on whitespace and run without
     /// a shell, with the file's path added last. `None` uses the platform's own opener.
     pub open_command: Option<String>,
+    /// How consecutive-sender message groups are framed in the conversation pane.
+    pub message_style: MessageStyle,
 }
 
 impl Default for UiConfig {
@@ -43,6 +56,7 @@ impl Default for UiConfig {
         Self {
             mouse: true,
             open_command: None,
+            message_style: MessageStyle::Rail,
         }
     }
 }
@@ -269,6 +283,7 @@ open_command = "xdg-open"
         let config = load(&dir.path().join("none.toml")).unwrap();
         assert!(config.ssh.is_none());
         assert!(config.ui.mouse);
+        assert_eq!(config.ui.message_style, MessageStyle::Rail);
     }
 
     #[test]
@@ -526,6 +541,23 @@ max_mb = 512
     #[test]
     fn unknown_key_in_photos_or_cache_is_an_error() {
         for bad in ["[photos]\nqual = 80\n", "[cache]\nmax_gb = 2\n"] {
+            let err = parse(bad).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse { .. }), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_message_style_options() {
+        let rail = parse("[ui]\nmessage_style = \"rail\"\n").unwrap();
+        assert_eq!(rail.ui.message_style, MessageStyle::Rail);
+
+        let boxed = parse("[ui]\nmessage_style = \"box\"\n").unwrap();
+        assert_eq!(boxed.ui.message_style, MessageStyle::Box);
+
+        for bad in [
+            "[ui]\nmessage_style = \"bubble\"\n",
+            "[ui]\nmessage_style = \"Box\"\n",
+        ] {
             let err = parse(bad).unwrap_err();
             assert!(matches!(err, ConfigError::Parse { .. }), "{bad:?}");
         }

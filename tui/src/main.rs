@@ -360,6 +360,7 @@ fn startup(
     .map_err(|e| format!("cannot find the state and cache directories: {e}"))?;
     let images = image_backend.clone().map(ImageStore::new);
     let mut app = App::with_images(cli.read_only, config.ui.mouse, images);
+    app.message_style = config.ui.message_style;
     app.imsg_location = Some(imsg_location(&mode));
     Ok(Start {
         options,
@@ -889,7 +890,7 @@ mod tests {
         let &(sent, index) = app.areas.message_rows.last().unwrap();
         assert_eq!(index, 3, "{whole}");
         let rows = text_in(&terminal, sent);
-        assert!(rows.iter().any(|row| row.trim() == "hi"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.trim() == "hi ▕"), "{rows:#?}");
         // The chat was drawn with its newest message on screen, and the loop told the session.
         assert!(dir.path().join("seen.toml").exists());
     }
@@ -1653,6 +1654,40 @@ mod tests {
         .unwrap();
         assert!(!unsupported.app.images_enabled());
         assert!(unsupported.options.previews.is_none());
+    }
+
+    #[test]
+    fn startup_wires_message_style_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let find = |program: &str| (program == "imsg").then(|| PathBuf::from("/x/bin/imsg"));
+
+        let default_start = start_with_probe(
+            dir.path(),
+            &["--local"],
+            None,
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert_eq!(
+            default_start.app.message_style,
+            tapback_core::config::MessageStyle::Rail
+        );
+
+        let boxed_start = start_with_probe(
+            dir.path(),
+            &["--local"],
+            Some("[ui]\nmessage_style = \"box\"\n"),
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert_eq!(
+            boxed_start.app.message_style,
+            tapback_core::config::MessageStyle::Box
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::layout::Rect;
+use tapback_core::config::MessageStyle;
 use tapback_core::session::{
     AttachmentKind, AttachmentState, AttachmentView, ChatView, ConversationView, Event, LinkState,
     MessageKey, Notice, PreviewState,
@@ -104,6 +105,8 @@ pub struct App {
     pub(crate) read_only: bool,
     /// The mouse is captured, so the hints can mention clicks.
     pub(crate) mouse: bool,
+    /// How consecutive-sender message groups are framed in the conversation pane.
+    pub(crate) message_style: MessageStyle,
     /// Where imsg was looked for, as "imsg not found" names it: `<path> on <host>` over ssh,
     /// `<path>` locally.
     pub(crate) imsg_location: Option<String>,
@@ -149,6 +152,7 @@ impl App {
             activity: None,
             read_only,
             mouse,
+            message_style: MessageStyle::Rail,
             imsg_location: None,
             tz: TimeZone::system(),
             clock: Timestamp::now,

@@ -5,26 +5,29 @@ use std::ops::Range;
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan};
+use jiff::{SignedDuration, Timestamp, ToSpan};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect, Size};
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Block;
+use ratatui::widgets::{Block, Padding};
+use tapback_core::config::MessageStyle;
 use tapback_core::session::{
     AttachmentKind, AttachmentState, Body, ChatView, ConversationView, FailReason, LinkState,
-    MessageKey, Notice,
+    MessageKey, MessageView, Notice,
 };
 
 use crate::app::{Activity, ActivityState, App, Areas, Focus};
 use crate::images::{ImageStore, MAX_IMAGE_COLS, PhotoKey, visible_image_rect};
 use crate::wrap::{
-    cells, cut, graphemes, line_cells, one_line, placeholder_lines, size, wrap_message,
+    LineKind, META, WrappedLine, cells, cut, graphemes, header_line, line_cells, one_line, size,
     wrap_message_with,
 };
 
 /// The most rows the compose box grows to; a longer draft scrolls inside it.
 const COMPOSE_ROWS: usize = 5;
+/// Consecutive messages from the same sender within this gap share one visual group.
+const GROUP_WINDOW_SECS: i64 = 300;
 const FOCUSED: Style = Style::new().fg(Color::Cyan);
 const HINT: Style = Style::new().add_modifier(Modifier::DIM);
 const UNREAD: Style = Style::new().fg(Color::Cyan);
@@ -44,7 +47,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         Constraint::Fill(1),
     ])
     .areas(main);
-    let compose = compose_text(app, right.width.saturating_sub(2));
+    let compose = compose_text(app, right.width.saturating_sub(4));
     let compose_height = to_u16(compose.rows.len().clamp(1, COMPOSE_ROWS) + 2);
     let [messages, compose_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(compose_height)]).areas(right);
@@ -67,7 +70,9 @@ fn list_width(width: u16) -> u16 {
 }
 
 fn pane(title: Option<String>, focused: bool) -> Block<'static> {
-    let block = Block::bordered().border_style(if focused { FOCUSED } else { Style::new() });
+    let block = Block::bordered()
+        .padding(Padding::horizontal(1))
+        .border_style(if focused { FOCUSED } else { Style::new() });
     match title {
         Some(title) => block.title(title),
         None => block,
@@ -176,12 +181,16 @@ fn list_time(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
 /// One row of the conversation, laid out before it is scrolled.
 struct Row {
     line: Line<'static>,
-    /// Where the row starts, in cells from the pane's left edge, and how wide it is drawn.
+    /// Where the row starts, in cells from the pane's inner left edge, and how wide it is drawn.
     x: u16,
     width: u16,
-    /// The attachment a placeholder row opens: its message's id and its index on the message.
-    opens: Option<(i64, usize)>,
-    /// Reserved blank row belonging to an inline photo (never reversed by `SELECTED`).
+    /// Horizontal cell span within the pane's inner rect highlighted when the row's message is
+    /// selected.
+    select_x: u16,
+    select_width: u16,
+    /// Attachment placeholder hit-box: `(x_in_inner, width, message_id, attachment_index)`.
+    opens: Option<(u16, u16, i64, usize)>,
+    /// Reserved row belonging to an inline photo (never reversed by `SELECTED`).
     is_image: bool,
 }
 
@@ -191,6 +200,20 @@ impl Row {
             line,
             x: 0,
             width,
+            select_x: 0,
+            select_width: 0,
+            opens: None,
+            is_image: false,
+        }
+    }
+
+    fn plain(line: Line<'static>, x: u16, width: u16) -> Row {
+        Row {
+            line,
+            x,
+            width,
+            select_x: 0,
+            select_width: 0,
             opens: None,
             is_image: false,
         }
@@ -203,6 +226,17 @@ struct PhotoSlot {
     rows: Range<usize>,
     x: u16,
     size: Size,
+}
+
+/// Horizontal framing cells used by `style` at pane inner `width`, degrading to `0` on narrow
+/// panes so message text always keeps room to wrap.
+fn frame_chrome(style: MessageStyle, width: u16) -> u16 {
+    let max_block = width - width / 5;
+    match style {
+        MessageStyle::Rail if max_block >= 4 => 2,
+        MessageStyle::Box if max_block >= 6 => 4,
+        MessageStyle::Rail | MessageStyle::Box => 0,
+    }
 }
 
 fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
@@ -225,11 +259,19 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         }
         return;
     }
+    let chrome = frame_chrome(app.message_style, inner.width);
     if let Some(images) = &mut app.images {
-        images.ensure_max_cols(MAX_IMAGE_COLS.min(inner.width));
+        images.ensure_max_cols(MAX_IMAGE_COLS.min(inner.width.saturating_sub(chrome)));
     }
-    let (rows, spans, photos) =
-        conversation_rows(conversation, inner.width, &app.tz, app.images.as_ref());
+    let now = (app.clock)();
+    let (rows, spans, photos) = conversation_rows(
+        conversation,
+        inner.width,
+        now,
+        &app.tz,
+        app.message_style,
+        app.images.as_ref(),
+    );
     let height = usize::from(inner.height);
     let total = rows.len();
     let scroll = compute_scroll(app, conversation, &spans, total, height, reveal);
@@ -244,22 +286,32 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         .filter(|_| focused)
         .and_then(|index| spans.get(index));
     for (offset, (index, row)) in rows.iter().enumerate().skip(top).take(height).enumerate() {
+        let y = first_y + to_u16(offset);
         let rect = Rect::new(
             inner.x + row.x,
-            first_y + to_u16(offset),
+            y,
             row.width.min(inner.width.saturating_sub(row.x)),
             1,
         );
         frame.render_widget(&row.line, rect);
-        if !row.is_image && selected.is_some_and(|span| span.contains(&index)) {
-            frame.buffer_mut().set_style(rect, SELECTED);
+        if !row.is_image
+            && row.select_width > 0
+            && selected.is_some_and(|span| span.contains(&index))
+        {
+            let sel = Rect::new(
+                inner.x + row.select_x,
+                y,
+                row.select_width
+                    .min(inner.width.saturating_sub(row.select_x)),
+                1,
+            );
+            frame.buffer_mut().set_style(sel, SELECTED);
         }
-        if let Some((message_id, attachment)) = row.opens {
-            let hit = Rect {
-                width: to_u16(line_cells(&row.line)).min(rect.width),
-                ..rect
-            };
-            app.areas.placeholders.push((hit, message_id, attachment));
+        if let Some((ox, ow, message_id, attachment)) = row.opens {
+            let hit = Rect::new(inner.x + ox, y, ow.min(inner.width.saturating_sub(ox)), 1);
+            if hit.width > 0 {
+                app.areas.placeholders.push((hit, message_id, attachment));
+            }
         }
     }
     draw_photos(app, frame, inner, first_y, top, bottom, &photos);
@@ -377,12 +429,104 @@ fn revealing(span: &Range<usize>, total: usize, height: usize, scroll: usize) ->
     }
 }
 
+/// Whether `next` joins `prev`'s visual sender group: same side, matching sender, same local
+/// calendar day, and within five minutes.
+fn same_group(prev: &MessageView, next: &MessageView, tz: &TimeZone, is_group: bool) -> bool {
+    if prev.from_me != next.from_me {
+        return false;
+    }
+    if !next.from_me {
+        if is_group && prev.sender.is_none() {
+            return false;
+        }
+        if prev.sender != next.sender {
+            return false;
+        }
+    }
+    if tz.to_datetime(prev.at).date() != tz.to_datetime(next.at).date() {
+        return false;
+    }
+    let gap = next.at.duration_since(prev.at);
+    gap >= SignedDuration::ZERO && gap <= SignedDuration::from_secs(GROUP_WINDOW_SECS)
+}
+
+/// Whether `kind` belongs inside a message's accent rail (as against trailing metadata below it).
+fn is_framed(kind: LineKind) -> bool {
+    matches!(
+        kind,
+        LineKind::Reply | LineKind::Attachment(_) | LineKind::Body
+    )
+}
+
+struct PreparedMessage {
+    message_id: Option<i64>,
+    from_me: bool,
+    lines: Vec<WrappedLine>,
+    photo_sizes: Vec<Option<Size>>,
+}
+
+fn prepare_group_messages(
+    group: &[MessageView],
+    wrap_width: u16,
+    images: Option<&ImageStore>,
+) -> Vec<PreparedMessage> {
+    group
+        .iter()
+        .map(|message| {
+            let message_id = match message.key {
+                MessageKey::Row(id) => Some(id),
+                MessageKey::Local(_) => None,
+            };
+            let mut lines = if let Some(store) = images {
+                wrap_message_with(message, wrap_width, true, |idx| {
+                    message_id.is_some_and(|id| store.failed((id, idx)))
+                })
+                .lines
+            } else {
+                wrap_message_with(message, wrap_width, false, |_| false).lines
+            };
+            // A message always has a row, so a cursor on it has somewhere to be.
+            if lines.is_empty() {
+                lines.push(WrappedLine {
+                    line: Line::default(),
+                    kind: LineKind::Body,
+                });
+            }
+            let photo_sizes = if message.body == Body::Unsent {
+                Vec::new()
+            } else {
+                message
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, att)| {
+                        let id = message_id?;
+                        if att.kind != AttachmentKind::Photo {
+                            return None;
+                        }
+                        let size = images?.reserved_size((id, index))?;
+                        (size.width > 0 && size.height > 0).then_some(size)
+                    })
+                    .collect()
+            };
+            PreparedMessage {
+                message_id,
+                from_me: message.from_me,
+                lines,
+                photo_sizes,
+            }
+        })
+        .collect()
+}
+
 /// The conversation's rows at `width` cells, oldest first, and the rows each message and inline
 /// photo take.
 fn conversation_rows(
     conversation: &ConversationView,
     width: u16,
+    now: Timestamp,
     tz: &TimeZone,
+    style: MessageStyle,
     images: Option<&ImageStore>,
 ) -> (Vec<Row>, Vec<Range<usize>>, Vec<PhotoSlot>) {
     let mut rows = Vec::new();
@@ -394,132 +538,376 @@ fn conversation_rows(
     }
     // A fifth of the pane is left over, so that the user's messages, on the right, and others',
     // on the left, read apart.
-    let wrap_width = width - width / 5;
+    let max_block = width - width / 5;
+    let chrome = frame_chrome(style, width);
+    let wrap_width = max_block.saturating_sub(chrome).max(1);
+    let today = tz.to_datetime(now).date();
     let mut last_day = None;
-    for message in &conversation.messages {
+    let mut start = 0;
+    while start < conversation.messages.len() {
+        let mut end = start + 1;
+        while end < conversation.messages.len()
+            && same_group(
+                &conversation.messages[end - 1],
+                &conversation.messages[end],
+                tz,
+                conversation.is_group,
+            )
+        {
+            end += 1;
+        }
+        let group = &conversation.messages[start..end];
         if !rows.is_empty() {
             rows.push(Row::across(Line::default(), width));
         }
-        let day = tz.to_datetime(message.at).date();
+        let day = tz.to_datetime(group[0].at).date();
         if last_day != Some(day) {
-            rows.push(Row::across(separator(day, width), width));
+            rows.push(Row::across(separator(day, today, width), width));
             last_day = Some(day);
         }
-        let span = push_message_rows(
-            message,
-            width,
-            wrap_width,
-            conversation.is_group,
-            images,
-            &mut rows,
-            &mut photos,
-        );
-        spans.push(span);
+        let time = tz.to_datetime(group[0].at).strftime("%H:%M").to_string();
+        let header = header_line(&group[0], max_block, conversation.is_group, &time);
+        let header_width = line_cells(&header).min(usize::from(width));
+        let header_x = if group[0].from_me {
+            usize::from(width).saturating_sub(header_width)
+        } else {
+            0
+        };
+        rows.push(Row::plain(header, to_u16(header_x), to_u16(header_width)));
+        let prepared = prepare_group_messages(group, wrap_width, images);
+        match (style, chrome) {
+            (MessageStyle::Rail, 2) => {
+                push_rail_group(prepared, width, &mut rows, &mut spans, &mut photos);
+            }
+            (MessageStyle::Box, 4) => {
+                push_boxed_group(
+                    prepared,
+                    group[0].from_me,
+                    width,
+                    &mut rows,
+                    &mut spans,
+                    &mut photos,
+                );
+            }
+            _ => push_unframed_group(prepared, width, &mut rows, &mut spans, &mut photos),
+        }
+        start = end;
     }
     (rows, spans, photos)
 }
 
-fn push_message_rows(
-    message: &tapback_core::session::MessageView,
-    width: u16,
-    wrap_width: u16,
-    is_group: bool,
-    images: Option<&ImageStore>,
+fn frame_rail_line(line: Line<'static>, from_me: bool, content_width: usize) -> Line<'static> {
+    if from_me {
+        let pad = content_width.saturating_sub(line_cells(&line));
+        let mut spans_vec = line.spans;
+        if pad > 0 {
+            spans_vec.push(Span::raw(" ".repeat(pad)));
+        }
+        spans_vec.push(Span::styled(" ▕", META));
+        Line::from(spans_vec)
+    } else {
+        let mut spans_vec = Vec::with_capacity(line.spans.len() + 1);
+        spans_vec.push(Span::styled("▎ ", META));
+        spans_vec.extend(line.spans);
+        Line::from(spans_vec)
+    }
+}
+
+fn push_photo_slot(
+    key: PhotoKey,
+    photo_x: usize,
+    size: Size,
     rows: &mut Vec<Row>,
     photos: &mut Vec<PhotoSlot>,
-) -> Range<usize> {
-    let message_id = match message.key {
-        MessageKey::Row(id) => Some(id),
-        MessageKey::Local(_) => None,
-    };
-    let mut lines = if let Some(store) = images {
-        wrap_message_with(message, wrap_width, is_group, true, |idx| {
-            message_id.is_some_and(|id| store.failed((id, idx)))
-        })
-    } else {
-        wrap_message(message, wrap_width, is_group)
-    };
-    // A message always has a row, so a cursor on it has somewhere to be.
-    if lines.is_empty() {
-        lines.push(Line::default());
+    make_row: impl Fn() -> Row,
+) {
+    let img_start = rows.len();
+    for _ in 0..size.height {
+        rows.push(make_row());
     }
-    let placeholders = placeholder_lines(message, is_group);
-    let right_aligned = |line: &Line| line.alignment == Some(Alignment::Right);
-    let text_max = lines
-        .iter()
-        .filter(|line| !right_aligned(line))
-        .map(line_cells)
-        .max()
-        .unwrap_or(0);
-    let photo_size = |index: usize| -> Option<Size> {
-        let id = message_id?;
-        let att = message.attachments.get(index)?;
-        if att.kind != AttachmentKind::Photo {
-            return None;
-        }
-        let size = images?.reserved_size((id, index))?;
-        (size.width > 0 && size.height > 0).then_some(size)
-    };
-    let image_max = if message.body == Body::Unsent {
-        0
-    } else {
-        (0..message.attachments.len())
-            .filter_map(photo_size)
+    photos.push(PhotoSlot {
+        key,
+        rows: img_start..rows.len(),
+        x: to_u16(photo_x),
+        size,
+    });
+}
+
+fn push_rail_group(
+    group: Vec<PreparedMessage>,
+    width: u16,
+    rows: &mut Vec<Row>,
+    spans: &mut Vec<Range<usize>>,
+    photos: &mut Vec<PhotoSlot>,
+) {
+    let inner_limit = usize::from(width.saturating_sub(2));
+    for msg in group {
+        let start = rows.len();
+        let text_max = msg
+            .lines
+            .iter()
+            .filter(|item| is_framed(item.kind))
+            .map(|item| line_cells(&item.line))
+            .max()
+            .unwrap_or(0);
+        let image_max = msg
+            .photo_sizes
+            .iter()
+            .flatten()
             .map(|size| usize::from(size.width))
             .max()
-            .unwrap_or(0)
-    };
-    let block = text_max.max(image_max).min(usize::from(width));
-    let block_x = if message.from_me {
-        usize::from(width).saturating_sub(block)
+            .unwrap_or(0);
+        let content_width = text_max.max(image_max).max(1).min(inner_limit);
+        let block_width = content_width + 2;
+        let block_x = if msg.from_me {
+            usize::from(width).saturating_sub(block_width)
+        } else {
+            0
+        };
+        let content_x = if msg.from_me { block_x } else { 2 };
+        for WrappedLine { line, kind } in msg.lines {
+            if is_framed(kind) {
+                let orig_cells = line_cells(&line);
+                let framed = frame_rail_line(line, msg.from_me, content_width);
+                let opens = match (kind, msg.message_id) {
+                    (LineKind::Attachment(idx), Some(id)) => {
+                        Some((to_u16(content_x), to_u16(orig_cells), id, idx))
+                    }
+                    _ => None,
+                };
+                rows.push(Row {
+                    line: framed,
+                    x: to_u16(block_x),
+                    width: to_u16(block_width),
+                    select_x: to_u16(content_x),
+                    select_width: to_u16(content_width),
+                    opens,
+                    is_image: false,
+                });
+                if let Some((_, _, id, idx)) = opens
+                    && let Some(size) = msg.photo_sizes.get(idx).copied().flatten()
+                {
+                    let (rail_text, rail_x) = if msg.from_me {
+                        (" ▕", block_x + content_width)
+                    } else {
+                        ("▎ ", 0)
+                    };
+                    push_photo_slot((id, idx), content_x, size, rows, photos, || Row {
+                        line: Line::styled(rail_text, META),
+                        x: to_u16(rail_x),
+                        width: 2,
+                        select_x: 0,
+                        select_width: 0,
+                        opens: None,
+                        is_image: true,
+                    });
+                }
+            } else {
+                let wide = line_cells(&line).min(usize::from(width));
+                let x = if msg.from_me {
+                    usize::from(width).saturating_sub(wide + 2)
+                } else {
+                    2.min(usize::from(width).saturating_sub(wide))
+                };
+                rows.push(Row {
+                    line,
+                    x: to_u16(x),
+                    width: to_u16(wide),
+                    select_x: to_u16(x),
+                    select_width: to_u16(wide),
+                    opens: None,
+                    is_image: false,
+                });
+            }
+        }
+        spans.push(start..rows.len());
+    }
+}
+
+fn push_boxed_group(
+    group: Vec<PreparedMessage>,
+    from_me: bool,
+    width: u16,
+    rows: &mut Vec<Row>,
+    spans: &mut Vec<Range<usize>>,
+    photos: &mut Vec<PhotoSlot>,
+) {
+    let inner_limit = usize::from(width.saturating_sub(4));
+    let text_max = group
+        .iter()
+        .flat_map(|msg| msg.lines.iter())
+        .map(|item| line_cells(&item.line))
+        .max()
+        .unwrap_or(0);
+    let image_max = group
+        .iter()
+        .flat_map(|msg| msg.photo_sizes.iter().flatten())
+        .map(|size| usize::from(size.width))
+        .max()
+        .unwrap_or(0);
+    let content_width = text_max.max(image_max).max(1).min(inner_limit);
+    let box_width = content_width + 4;
+    let box_x = if from_me {
+        usize::from(width).saturating_sub(box_width)
     } else {
         0
     };
-    let start = rows.len();
-    for (number, line) in lines.into_iter().enumerate() {
-        let (x, line_width) = if right_aligned(&line) {
-            let wide = line_cells(&line);
-            (usize::from(width).saturating_sub(wide), wide)
-        } else {
-            (block_x, block)
-        };
-        let opens = message_id
-            .filter(|_| placeholders.contains(&number))
-            .map(|id| (id, number - placeholders.start));
-        rows.push(Row {
-            line,
-            x: to_u16(x),
-            width: to_u16(line_width),
-            opens,
-            is_image: false,
-        });
-        if let Some((id, index)) = opens
-            && let Some(size) = photo_size(index)
-        {
-            let img_start = rows.len();
-            for _ in 0..size.height {
-                rows.push(Row {
-                    line: Line::default(),
-                    x: to_u16(block_x),
-                    width: to_u16(block),
+    let content_x = box_x + 2;
+    let rule = "─".repeat(content_width + 2);
+    rows.push(Row::plain(
+        Line::styled(format!("╭{rule}╮"), META),
+        to_u16(box_x),
+        to_u16(box_width),
+    ));
+    for msg in group {
+        let start = rows.len();
+        for WrappedLine { line, kind } in msg.lines {
+            let orig_cells = line_cells(&line);
+            let pad = content_width.saturating_sub(orig_cells);
+            let mut spans_vec = Vec::with_capacity(line.spans.len() + 3);
+            spans_vec.push(Span::styled("│ ", META));
+            if msg.from_me && !is_framed(kind) {
+                if pad > 0 {
+                    spans_vec.push(Span::raw(" ".repeat(pad)));
+                }
+                spans_vec.extend(line.spans);
+            } else {
+                spans_vec.extend(line.spans);
+                if pad > 0 {
+                    spans_vec.push(Span::raw(" ".repeat(pad)));
+                }
+            }
+            spans_vec.push(Span::styled(" │", META));
+            let opens = match (kind, msg.message_id) {
+                (LineKind::Attachment(idx), Some(id)) => {
+                    Some((to_u16(content_x), to_u16(orig_cells), id, idx))
+                }
+                _ => None,
+            };
+            rows.push(Row {
+                line: Line::from(spans_vec),
+                x: to_u16(box_x),
+                width: to_u16(box_width),
+                select_x: to_u16(box_x + 1),
+                select_width: to_u16(content_width + 2),
+                opens,
+                is_image: false,
+            });
+            if let Some((_, _, id, idx)) = opens
+                && let Some(size) = msg.photo_sizes.get(idx).copied().flatten()
+            {
+                push_photo_slot((id, idx), content_x, size, rows, photos, || Row {
+                    line: Line::from(vec![
+                        Span::styled("│ ", META),
+                        Span::raw(" ".repeat(content_width)),
+                        Span::styled(" │", META),
+                    ]),
+                    x: to_u16(box_x),
+                    width: to_u16(box_width),
+                    select_x: 0,
+                    select_width: 0,
                     opens: None,
                     is_image: true,
                 });
             }
-            photos.push(PhotoSlot {
-                key: (id, index),
-                rows: img_start..rows.len(),
-                x: to_u16(block_x),
-                size,
-            });
         }
+        spans.push(start..rows.len());
     }
-    start..rows.len()
+    rows.push(Row::plain(
+        Line::styled(format!("╰{rule}╯"), META),
+        to_u16(box_x),
+        to_u16(box_width),
+    ));
 }
 
-fn separator(day: Date, width: u16) -> Line<'static> {
-    let text = format!("── {} ──", day.strftime("%a, %b %-d, %Y"));
-    Line::styled(cut(&text, usize::from(width)), HINT).centered()
+fn push_unframed_group(
+    group: Vec<PreparedMessage>,
+    width: u16,
+    rows: &mut Vec<Row>,
+    spans: &mut Vec<Range<usize>>,
+    photos: &mut Vec<PhotoSlot>,
+) {
+    let limit = usize::from(width);
+    for msg in group {
+        let start = rows.len();
+        let text_max = msg
+            .lines
+            .iter()
+            .filter(|item| is_framed(item.kind))
+            .map(|item| line_cells(&item.line))
+            .max()
+            .unwrap_or(0);
+        let image_max = msg
+            .photo_sizes
+            .iter()
+            .flatten()
+            .map(|size| usize::from(size.width))
+            .max()
+            .unwrap_or(0);
+        let block = text_max.max(image_max).max(1).min(limit);
+        let block_x = if msg.from_me {
+            limit.saturating_sub(block)
+        } else {
+            0
+        };
+        for WrappedLine { line, kind } in msg.lines {
+            let wide = line_cells(&line).min(limit);
+            let (x, row_width) = if msg.from_me && !is_framed(kind) {
+                (limit.saturating_sub(wide), wide)
+            } else {
+                (block_x, block)
+            };
+            let opens = match (kind, msg.message_id) {
+                (LineKind::Attachment(idx), Some(id)) => Some((to_u16(x), to_u16(wide), id, idx)),
+                _ => None,
+            };
+            rows.push(Row {
+                line,
+                x: to_u16(x),
+                width: to_u16(row_width),
+                select_x: to_u16(x),
+                select_width: to_u16(row_width),
+                opens,
+                is_image: false,
+            });
+            if let Some((_, _, id, idx)) = opens
+                && let Some(size) = msg.photo_sizes.get(idx).copied().flatten()
+            {
+                push_photo_slot((id, idx), block_x, size, rows, photos, || Row {
+                    line: Line::default(),
+                    x: to_u16(block_x),
+                    width: to_u16(block),
+                    select_x: 0,
+                    select_width: 0,
+                    opens: None,
+                    is_image: true,
+                });
+            }
+        }
+        spans.push(start..rows.len());
+    }
+}
+
+fn separator(day: Date, today: Date, width: u16) -> Line<'static> {
+    let label = if day == today {
+        "Today".to_owned()
+    } else if day == today.saturating_sub(1.days()) {
+        "Yesterday".to_owned()
+    } else {
+        day.strftime("%a, %b %-d, %Y").to_string()
+    };
+    let room = usize::from(width);
+    let padded = format!(" {label} ");
+    let padded_cells = cells(&padded);
+    let text = if padded_cells + 2 <= room {
+        let dashes = room - padded_cells;
+        let left = dashes / 2;
+        let right = dashes - left;
+        format!("{}{padded}{}", "─".repeat(left), "─".repeat(right))
+    } else {
+        cut(&label, room)
+    };
+    Line::styled(text, HINT).centered()
 }
 
 /// What the compose box shows.
@@ -779,11 +1167,12 @@ mod tests {
         MouseEventKind,
     };
     use ratatui::layout::{Margin, Position, Rect};
-    use ratatui::style::Modifier;
+    use ratatui::style::{Color, Modifier};
     use tapback_core::attach::AttachError;
+    use tapback_core::config::MessageStyle;
     use tapback_core::session::{
         Action, AttachmentKind, AttachmentState, AttachmentView, Event, FailReason, LinkState,
-        Notice, PreviewState, ReactionCount, SendState,
+        Notice, PreviewState, ReactionCount, ReplyView, SendState,
     };
 
     use super::{lay_out_draft, list_time, status_line};
@@ -795,9 +1184,19 @@ mod tests {
     };
     use crate::wrap::cells;
 
-    /// The text inside a pane's border, a string per row.
+    /// The text inside a pane's border (including its horizontal padding), a string per row.
     fn inside(terminal: &Terminal<TestBackend>, pane: Rect) -> Vec<String> {
         text_in(terminal, pane.inner(Margin::new(1, 1)))
+    }
+
+    /// The padded content area inside a pane (border + 1-cell horizontal padding inset).
+    fn content_area(pane: Rect) -> Rect {
+        pane.inner(Margin::new(2, 1))
+    }
+
+    /// The text inside a pane's padded content area, a string per row.
+    fn content(terminal: &Terminal<TestBackend>, pane: Rect) -> Vec<String> {
+        text_in(terminal, content_area(pane))
     }
 
     /// The status line's text, with room for all of it.
@@ -871,14 +1270,27 @@ mod tests {
 
     #[test]
     fn renders_in_a_tiny_terminal() {
-        for (width, height) in [(20, 5), (1, 1), (2, 3), (12, 4), (40, 2), (0, 0)] {
-            for focus in [Focus::List, Focus::Messages, Focus::Compose] {
-                let mut app = seeded();
-                app.focus = focus;
-                app.message_cursor = Some(1);
-                app.reveal_cursor = true;
-                app.scroll_from_bottom = u16::MAX;
-                draw(&mut app, width, height);
+        for style in [MessageStyle::Rail, MessageStyle::Box] {
+            for (width, height) in [
+                (20, 5),
+                (1, 1),
+                (2, 3),
+                (3, 3),
+                (4, 4),
+                (5, 5),
+                (12, 4),
+                (40, 2),
+                (0, 0),
+            ] {
+                for focus in [Focus::List, Focus::Messages, Focus::Compose] {
+                    let mut app = seeded();
+                    app.message_style = style;
+                    app.focus = focus;
+                    app.message_cursor = Some(1);
+                    app.reveal_cursor = true;
+                    app.scroll_from_bottom = u16::MAX;
+                    draw(&mut app, width, height);
+                }
             }
         }
     }
@@ -1006,7 +1418,7 @@ mod tests {
         ];
         app.on_session(Event::Chats(chats));
         let terminal = draw(&mut app, 60, 10);
-        let list = inside(&terminal, app.areas.list);
+        let list = content(&terminal, app.areas.list);
         assert!(list[0].starts_with("  A group"), "{list:#?}");
         assert!(list[0].contains('…'), "{list:#?}");
         assert!(list[0].ends_with("15:00"), "{list:#?}");
@@ -1280,7 +1692,7 @@ mod tests {
         let compose = app.areas.compose;
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(compose.x + 6, compose.y + 1));
+            .assert_cursor_position(Position::new(compose.x + 7, compose.y + 1));
     }
 
     #[test]
@@ -1323,34 +1735,67 @@ mod tests {
         let compose = app.areas.compose;
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(compose.x + 7, compose.y + 5));
+            .assert_cursor_position(Position::new(compose.x + 8, compose.y + 5));
     }
 
     #[test]
     fn day_separators_mark_each_new_date() {
         let mut app = app();
-        let mut earlier = message(10, "the day before");
-        earlier.at = at("2026-12-08T09:00:00Z");
-        let messages = vec![earlier, message(11, "first"), message(12, "second")];
+        let mut oldest = message(9, "three days ago");
+        oldest.at = at("2026-12-06T09:00:00Z");
+        let mut yesterday = message(10, "the day before");
+        yesterday.at = at("2026-12-08T09:00:00Z");
+        let messages = vec![
+            oldest,
+            yesterday,
+            message(11, "first"),
+            message(12, "second"),
+        ];
         app.on_session(Event::Conversation(Some(conversation(1, messages))));
         let terminal = draw(&mut app, 100, 30);
-        let pane = inside(&terminal, app.areas.messages).join("\n");
-        assert_eq!(pane.matches("── Tue, Dec 8, 2026 ──").count(), 1, "{pane}");
-        assert_eq!(pane.matches("── Wed, Dec 9, 2026 ──").count(), 1, "{pane}");
+        let pane = content(&terminal, app.areas.messages);
+        let width = usize::from(content_area(app.areas.messages).width);
+        for label in [" Sun, Dec 6, 2026 ", " Yesterday ", " Today "] {
+            let matches: Vec<&String> = pane.iter().filter(|row| row.contains(label)).collect();
+            assert_eq!(matches.len(), 1, "{label} in {pane:#?}");
+            assert!(matches[0].starts_with('─') && matches[0].ends_with('─'));
+            assert_eq!(cells(matches[0]), width, "{:?}", matches[0]);
+        }
     }
 
     #[test]
     fn mine_sits_right_and_theirs_left() {
         let mut app = app();
-        let messages = vec![message(10, "from them"), mine(11, "from me")];
-        app.on_session(Event::Conversation(Some(conversation(1, messages))));
+        let mut theirs = message(10, "from them");
+        theirs.reactions = vec![ReactionCount {
+            kind: "love".to_owned(),
+            count: 1,
+            mine: false,
+        }];
+        let mut own = mine(11, "from me");
+        own.send_state = Some(SendState::Sent);
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![theirs, own],
+        ))));
         let terminal = draw(&mut app, 100, 20);
-        let pane = inside(&terminal, app.areas.messages);
+        let pane = content(&terminal, app.areas.messages);
         assert!(
-            pane.iter().any(|row| row.starts_with("from them")),
+            pane.iter().any(|row| row.starts_with("▎ from them")),
             "{pane:#?}"
         );
-        assert!(pane.iter().any(|row| row.ends_with("from me")), "{pane:#?}");
+        // Incoming reactions align under body text (2 cells from left edge, inside `▎ `).
+        assert!(pane.iter().any(|row| row.starts_with("  ❤ 1")), "{pane:#?}");
+        assert!(
+            pane.iter().any(|row| row.ends_with("from me ▕")),
+            "{pane:#?}"
+        );
+        // Outgoing send state aligns under body text (2 cells from right edge, inside ` ▕`).
+        assert!(pane.iter().any(|row| row.ends_with("sent  ")), "{pane:#?}");
+        assert!(
+            pane.iter().any(|row| row.ends_with("14:00 · You")),
+            "{pane:#?}"
+        );
     }
 
     #[test]
@@ -1362,7 +1807,7 @@ mod tests {
         let terminal = draw(&mut app, 100, 20);
         let pane = inside(&terminal, app.areas.messages);
         assert!(
-            pane.iter().any(|row| row.trim() == "Avery Example"),
+            pane.iter().any(|row| row.trim() == "Avery Example · 14:00"),
             "{pane:#?}"
         );
     }
@@ -1377,7 +1822,7 @@ mod tests {
         app.scroll_from_bottom = 500;
         let terminal = draw(&mut app, 100, 20);
         let pane = inside(&terminal, app.areas.messages);
-        assert_eq!(pane.last().map(|row| row.trim()), Some("only one"));
+        assert_eq!(pane.last().map(|row| row.trim()), Some("▎ only one"));
         assert_eq!(pane[0].trim(), "");
         assert_eq!(app.scroll_from_bottom, 0);
         assert!(app.areas.newest_on_screen);
@@ -1409,8 +1854,8 @@ mod tests {
         many(&mut app, 32);
         let after = inside(&draw(&mut app, 100, 20), app.areas.messages);
         assert_eq!(after, before);
-        // Each new message brings a blank row and its line.
-        assert_eq!(app.scroll_from_bottom, 6 + 4);
+        // Consecutive same-sender messages within 5 minutes group without blank separator rows.
+        assert_eq!(app.scroll_from_bottom, 6 + 2);
         assert!(!app.areas.newest_on_screen);
         // Older messages come in above, which moves nothing.
         app.on_session(Event::Conversation(Some(conversation(
@@ -1420,7 +1865,7 @@ mod tests {
                 .collect(),
         ))));
         let older = inside(&draw(&mut app, 100, 20), app.areas.messages);
-        assert_eq!((older, app.scroll_from_bottom), (before, 10));
+        assert_eq!((older, app.scroll_from_bottom), (before, 8));
     }
 
     #[test]
@@ -1431,7 +1876,7 @@ mod tests {
         many(&mut app, 32);
         let terminal = draw(&mut app, 100, 20);
         let pane = inside(&terminal, app.areas.messages);
-        assert_eq!(pane.last().map(|row| row.trim()), Some("message 32"));
+        assert_eq!(pane.last().map(|row| row.trim()), Some("▎ message 32"));
         assert_eq!(app.scroll_from_bottom, 0);
         assert!(app.areas.newest_on_screen);
     }
@@ -1462,7 +1907,7 @@ mod tests {
         assert_eq!(app.scroll_from_bottom, 0);
         // A message already on screen leaves the view where it is.
         app.scroll_from_bottom = 3;
-        app.message_cursor = Some(27);
+        app.message_cursor = Some(25);
         app.reveal_cursor = true;
         draw(&mut app, 100, 20);
         assert_eq!(app.scroll_from_bottom, 3);
@@ -1474,7 +1919,7 @@ mod tests {
         app.message_cursor = Some(0);
         app.reveal_cursor = true;
         let terminal = draw(&mut app, 100, 20);
-        assert_eq!(inside(&terminal, app.areas.messages)[0].trim(), "row 1");
+        assert_eq!(inside(&terminal, app.areas.messages)[0].trim(), "▎ row 1");
     }
 
     #[test]
@@ -1512,7 +1957,14 @@ mod tests {
             let terminal = draw(app, 100, 20);
             let (rect, index) = app.areas.message_rows[1];
             assert_eq!(index, 1);
-            let first = Position::new(app.areas.messages.x + 1, rect.y);
+            let rail = Position::new(content_area(app.areas.messages).x, rect.y);
+            assert!(
+                !terminal.backend().buffer()[rail]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                "accent rail stays unreversed"
+            );
+            let first = Position::new(content_area(app.areas.messages).x + 2, rect.y);
             terminal.backend().buffer()[first]
                 .modifier
                 .contains(Modifier::REVERSED)
@@ -1560,10 +2012,7 @@ mod tests {
         assert_eq!((msg1, idx1), (11, 0));
         assert_eq!((pmsg1, pidx1), (11, 0));
         assert_eq!(pic1, Rect::new(cap1.x, cap1.y + 1, 20, 6));
-        assert_eq!(
-            pic1.right(),
-            app.areas.messages.inner(Margin::new(1, 1)).right()
-        );
+        assert_eq!(pic1.right(), content_area(app.areas.messages).right() - 2);
 
         // Image cells carry the rendered picture and are not reversed by SELECTED.
         assert!(
@@ -1592,79 +2041,83 @@ mod tests {
 
     #[test]
     fn clips_photo_partially_scrolled_off_top_and_bottom() {
-        let (mut app, backend) = app_with_images();
-        let mut messages: Vec<_> = (1..=5).map(|i| message(i, &format!("top {i}"))).collect();
-        let mut mid = message(6, "caption");
-        let mut att = photo("mid.jpg");
-        att.preview = PreviewState::Ready(PathBuf::from("/tmp/mid.jpg"));
-        mid.attachments = vec![att];
-        messages.push(mid);
-        messages.extend((7..=15).map(|i| message(i, &format!("bot {i}"))));
+        for style in [MessageStyle::Rail, MessageStyle::Box] {
+            let (mut app, backend) = app_with_images();
+            app.message_style = style;
+            let mut messages: Vec<_> = (1..=5).map(|i| message(i, &format!("top {i}"))).collect();
+            let mut mid = message(6, "caption");
+            let mut att = photo("mid.jpg");
+            att.preview = PreviewState::Ready(PathBuf::from("/tmp/mid.jpg"));
+            mid.attachments = vec![att];
+            messages.push(mid);
+            messages.extend((7..=15).map(|i| message(i, &format!("bot {i}"))));
 
-        app.on_session(Event::Conversation(Some(conversation(1, messages))));
-        finish_decodes(&mut app, &backend);
+            app.on_session(Event::Conversation(Some(conversation(1, messages))));
+            finish_decodes(&mut app, &backend);
 
-        // Draw at height 14 -> messages pane inner height = 8.
-        let mut terminal = draw(&mut app, 100, 14);
-        let inner = app.areas.messages.inner(Margin::new(1, 1));
-        assert_eq!(inner.height, 8);
+            // Draw at height 14 -> messages pane inner height = 8.
+            let mut terminal = draw(&mut app, 100, 14);
+            let inner = content_area(app.areas.messages);
+            assert_eq!(inner.height, 8);
 
-        // Scroll until photo 6 straddles the top edge of `inner`.
-        for scroll in 1..40u16 {
-            app.scroll_anchor = None;
-            app.scroll_from_bottom = scroll;
-            terminal = draw(&mut app, 100, 14);
-            if let Some(&(rect, 6, 0)) = app.areas.photos.first()
-                && rect.y == inner.y
-                && rect.height < 6
-            {
-                break;
+            // Scroll until photo 6 straddles the top edge of `inner`.
+            for scroll in 1..40u16 {
+                app.scroll_anchor = None;
+                app.scroll_from_bottom = scroll;
+                terminal = draw(&mut app, 100, 14);
+                if let Some(&(rect, 6, 0)) = app.areas.photos.first()
+                    && rect.y == inner.y
+                    && rect.height < 6
+                {
+                    break;
+                }
             }
-        }
-        let &(top_clip, 6, 0) = app.areas.photos.first().expect("top-clipped photo") else {
-            unreachable!();
-        };
-        assert!(top_clip.height > 0 && top_clip.height < 6, "{top_clip:?}");
-        assert_eq!(top_clip.y, inner.y);
-        assert!(
-            !text_in(&terminal, Rect::new(inner.x, inner.y - 1, inner.width, 1))[0].contains('▓')
-        );
+            let &(top_clip, 6, 0) = app.areas.photos.first().expect("top-clipped photo") else {
+                unreachable!();
+            };
+            assert!(top_clip.height > 0 && top_clip.height < 6, "{top_clip:?}");
+            assert_eq!(top_clip.y, inner.y);
+            assert!(
+                !text_in(&terminal, Rect::new(inner.x, inner.y - 1, inner.width, 1))[0]
+                    .contains('▓')
+            );
 
-        // Scroll further up until photo 6 straddles the bottom edge of `inner`.
-        for scroll in (app.scroll_from_bottom + 1)..40 {
-            app.scroll_anchor = None;
-            app.scroll_from_bottom = scroll;
-            terminal = draw(&mut app, 100, 14);
-            if let Some(&(rect, 6, 0)) = app.areas.photos.first()
-                && rect.bottom() == inner.bottom()
-                && rect.height < 6
-            {
-                break;
+            // Scroll further up until photo 6 straddles the bottom edge of `inner`.
+            for scroll in (app.scroll_from_bottom + 1)..40 {
+                app.scroll_anchor = None;
+                app.scroll_from_bottom = scroll;
+                terminal = draw(&mut app, 100, 14);
+                if let Some(&(rect, 6, 0)) = app.areas.photos.first()
+                    && rect.bottom() == inner.bottom()
+                    && rect.height < 6
+                {
+                    break;
+                }
             }
-        }
-        let &(bot_clip, 6, 0) = app.areas.photos.first().expect("bottom-clipped photo") else {
-            unreachable!();
-        };
-        assert!(bot_clip.height > 0 && bot_clip.height < 6, "{bot_clip:?}");
-        assert_eq!(bot_clip.bottom(), inner.bottom());
-        assert!(
-            !text_in(
-                &terminal,
-                Rect::new(inner.x, inner.bottom(), inner.width, 1)
-            )[0]
-            .contains('▓')
-        );
-
-        // Scrolled completely off screen -> no photo hit area and no rendered photo cells.
-        app.scroll_anchor = None;
-        app.scroll_from_bottom = 0;
-        let terminal = draw(&mut app, 100, 14);
-        assert_eq!(app.areas.photos, []);
-        assert!(
-            !inside(&terminal, app.areas.messages)
-                .join("\n")
+            let &(bot_clip, 6, 0) = app.areas.photos.first().expect("bottom-clipped photo") else {
+                unreachable!();
+            };
+            assert!(bot_clip.height > 0 && bot_clip.height < 6, "{bot_clip:?}");
+            assert_eq!(bot_clip.bottom(), inner.bottom());
+            assert!(
+                !text_in(
+                    &terminal,
+                    Rect::new(inner.x, inner.bottom(), inner.width, 1)
+                )[0]
                 .contains('▓')
-        );
+            );
+
+            // Scrolled completely off screen -> no photo hit area and no rendered photo cells.
+            app.scroll_anchor = None;
+            app.scroll_from_bottom = 0;
+            let terminal = draw(&mut app, 100, 14);
+            assert_eq!(app.areas.photos, []);
+            assert!(
+                !inside(&terminal, app.areas.messages)
+                    .join("\n")
+                    .contains('▓')
+            );
+        }
     }
 
     #[test]
@@ -1698,8 +2151,8 @@ mod tests {
             1,
             make_messages(PreviewState::Loading, PreviewState::Loading),
         ))));
-        // Scroll up so message 10 is visible in the scrolled-up viewport.
-        app.scroll_from_bottom = 14;
+        // Scroll up so message 10 is visible while message 3 sits above and message 18 sits below.
+        app.scroll_from_bottom = 4;
         let before = inside(&draw(&mut app, 100, 20), app.areas.messages);
         let row_before = row_of(&before, "message 10");
 
@@ -1760,10 +2213,9 @@ mod tests {
             .iter()
             .position(|row| row.contains("[photo corrupt.jpg · 1 KB · couldn't load]"))
             .unwrap_or_else(|| panic!("couldn't load caption missing from {pane:#?}"));
-        // Zero reserved rows between caption and the separator before message 11.
-        assert_eq!(pane[cap0 + 1].trim(), "");
-        assert!(pane[cap0 + 2].contains("[photo pruned.jpg · 1 KB · couldn't load]"));
-        assert_eq!(pane[cap0 + 3].trim(), "after");
+        // Zero reserved rows between caption and grouped message 11.
+        assert!(pane[cap0 + 1].contains("[photo pruned.jpg · 1 KB · couldn't load]"));
+        assert_eq!(pane[cap0 + 2].trim(), "▎ after");
         assert_eq!(app.areas.photos, []);
 
         let status_row = &screen(&terminal)[19];
@@ -1820,12 +2272,303 @@ mod tests {
             vec![theirs, own],
         ))));
 
-        for width in 1..=40 {
-            for height in 1..=15 {
-                draw(&mut app, width, height);
-                finish_decodes(&mut app, &backend);
-                draw(&mut app, width, height);
+        for style in [MessageStyle::Rail, MessageStyle::Box] {
+            app.message_style = style;
+            for width in 1..=40 {
+                for height in 1..=15 {
+                    draw(&mut app, width, height);
+                    finish_decodes(&mut app, &backend);
+                    draw(&mut app, width, height);
+                }
             }
         }
+    }
+
+    #[test]
+    fn panes_keep_one_cell_horizontal_padding_and_compose_width_matches() {
+        let mut app = seeded();
+        let terminal = draw(&mut app, 80, 20);
+        for (name, pane) in [
+            ("list", app.areas.list),
+            ("messages", app.areas.messages),
+            ("compose", app.areas.compose),
+        ] {
+            for (row_idx, row) in inside(&terminal, pane).iter().enumerate() {
+                assert!(
+                    row.starts_with(' ') && row.ends_with(' '),
+                    "{name} row {row_idx} touches border: {row:?}"
+                );
+            }
+        }
+
+        // Compose height calculation uses the padded inner width (`right.width - 4`).
+        let compose_inner = usize::from(content_area(app.areas.compose).width);
+        app.drafts.insert(
+            1,
+            Draft::with_text(&"x".repeat(compose_inner), compose_inner),
+        );
+        draw(&mut app, 80, 20);
+        assert_eq!(app.areas.compose.height, 3);
+
+        app.drafts.insert(
+            1,
+            Draft::with_text(&"x".repeat(compose_inner + 1), compose_inner + 1),
+        );
+        let terminal = draw(&mut app, 80, 20);
+        assert_eq!(app.areas.compose.height, 4);
+        assert_eq!(content(&terminal, app.areas.compose)[1].trim(), "x");
+    }
+
+    #[test]
+    fn groups_consecutive_messages_within_five_minutes_and_splits_otherwise() {
+        let mut app = app();
+        let mut m1 = message(1, "first");
+        m1.at = at("2026-12-09T14:00:00Z");
+        let mut m2 = message(2, "within 5m");
+        m2.at = at("2026-12-09T14:05:00Z");
+        let mut m3 = message(3, "after 5m");
+        m3.at = at("2026-12-09T14:10:01Z");
+        let mut m4 = message(4, "other sender");
+        m4.sender = Some("Blake Example".to_owned());
+        m4.at = at("2026-12-09T14:11:00Z");
+        let mut m5 = mine(5, "my reply");
+        m5.at = at("2026-12-09T14:11:30Z");
+        let mut m6 = mine(6, "my followup");
+        m6.at = at("2026-12-09T14:12:00Z");
+
+        let mut group_chat = conversation(1, vec![m1, m2, m3, m4, m5, m6]);
+        group_chat.is_group = true;
+        app.on_session(Event::Conversation(Some(group_chat)));
+        let terminal = draw(&mut app, 100, 30);
+        let pane: Vec<String> = content(&terminal, app.areas.messages)
+            .into_iter()
+            .map(|r| r.trim().to_owned())
+            .collect();
+
+        let pos = |needle: &str| {
+            pane.iter()
+                .position(|row| row == needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing from {pane:#?}"))
+        };
+        // m1 and m2 share one header and have no blank row between them.
+        let p_hdr1 = pos("Avery Example · 14:00");
+        assert_eq!(pane[p_hdr1 + 1], "▎ first");
+        assert_eq!(pane[p_hdr1 + 2], "▎ within 5m");
+        // m3 (> 5 min later) gets a blank separator row and a new header.
+        assert_eq!(pane[p_hdr1 + 3], "");
+        assert_eq!(pane[p_hdr1 + 4], "Avery Example · 14:10");
+        assert_eq!(pane[p_hdr1 + 5], "▎ after 5m");
+        // m4 (different sender) gets a blank separator row and Blake's header.
+        assert_eq!(pane[p_hdr1 + 6], "");
+        assert_eq!(pane[p_hdr1 + 7], "Blake Example · 14:11");
+        assert_eq!(pane[p_hdr1 + 8], "▎ other sender");
+        // m5 and m6 (mine within 5 min) share one outgoing header and no blank row.
+        assert_eq!(pane[p_hdr1 + 9], "");
+        assert_eq!(pane[p_hdr1 + 10], "14:11 · You");
+        assert_eq!(pane[p_hdr1 + 11], "my reply ▕");
+        assert_eq!(pane[p_hdr1 + 12], "my followup ▕");
+
+        // Same sender <= 5 min across local midnight still splits into two groups/days.
+        let mut late = message(20, "before midnight");
+        late.at = at("2026-12-08T23:59:00Z");
+        let mut early = message(21, "after midnight");
+        early.at = at("2026-12-09T00:01:00Z");
+        assert!(!super::same_group(&late, &early, &TimeZone::UTC, false));
+        app.on_session(Event::Conversation(Some(conversation(
+            2,
+            vec![late, early],
+        ))));
+        let terminal = draw(&mut app, 100, 20);
+        let midnight_pane: Vec<String> = content(&terminal, app.areas.messages)
+            .into_iter()
+            .map(|r| r.trim().to_owned())
+            .collect();
+        assert!(midnight_pane.iter().any(|r| r.contains(" Yesterday ")));
+        assert!(midnight_pane.iter().any(|r| r.contains(" Today ")));
+        assert!(midnight_pane.iter().any(|r| r == "23:59"));
+        assert!(midnight_pane.iter().any(|r| r == "00:01"));
+
+        // In group chats, messages without a known sender are never grouped together.
+        let mut unknown1 = message(30, "mystery one");
+        unknown1.sender = None;
+        let mut unknown2 = message(31, "mystery two");
+        unknown2.sender = None;
+        assert!(!super::same_group(
+            &unknown1,
+            &unknown2,
+            &TimeZone::UTC,
+            true
+        ));
+        assert!(super::same_group(
+            &unknown1,
+            &unknown2,
+            &TimeZone::UTC,
+            false
+        ));
+    }
+
+    #[test]
+    fn box_style_frames_each_sender_group_and_aligns_photos() {
+        let (mut app, backend) = app_with_images();
+        app.message_style = MessageStyle::Box;
+
+        let mut m1 = message(10, "first in box");
+        let mut p0 = photo("a.jpg");
+        p0.preview = PreviewState::Ready(PathBuf::from("/tmp/a.jpg"));
+        m1.attachments = vec![p0];
+        let m2 = message(11, "second in same box");
+
+        let mut own = mine(12, "boxed reply");
+        own.send_state = Some(SendState::Sent);
+        let mut p1 = photo("b.jpg");
+        p1.preview = PreviewState::Ready(PathBuf::from("/tmp/b.jpg"));
+        own.attachments = vec![p1];
+
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![m1, m2, own],
+        ))));
+        finish_decodes(&mut app, &backend);
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(0);
+
+        let terminal = draw(&mut app, 100, 32);
+        let buf = terminal.backend().buffer();
+        let pane = content(&terminal, app.areas.messages);
+
+        // Exactly two boxes: one around m1+m2, one around own.
+        assert_eq!(
+            pane.iter().filter(|r| r.contains('╭')).count(),
+            2,
+            "{pane:#?}"
+        );
+        assert_eq!(
+            pane.iter().filter(|r| r.contains('╰')).count(),
+            2,
+            "{pane:#?}"
+        );
+        assert!(pane.iter().any(|r| r.contains("│ first in box         │")));
+        assert!(pane.iter().any(|r| r.contains("│ second in same box   │")));
+        assert!(pane.iter().any(|r| r.contains("│ boxed reply          │")));
+        assert!(pane.iter().any(|r| r.contains("                 sent │")));
+
+        // Photos sit cleanly inside box walls without touching borders or reversing under SELECTED.
+        assert_eq!(app.areas.photos.len(), 2);
+        for (idx, (pic, _, _)) in app.areas.photos.iter().enumerate() {
+            let (cap, _, _) = app.areas.placeholders[idx];
+            assert_eq!((pic.x, pic.y), (cap.x, cap.y + 1));
+            for y in pic.top()..pic.bottom() {
+                assert_eq!(buf[(pic.left() - 2, y)].symbol(), "│");
+                for x in pic.left()..pic.right() {
+                    assert_eq!(buf[(x, y)].symbol(), "▓");
+                    assert!(!buf[(x, y)].modifier.contains(Modifier::REVERSED));
+                }
+            }
+        }
+        // Selected caption inside box is reversed while box border stays unreversed.
+        let (cap0, _, _) = app.areas.placeholders[0];
+        assert!(
+            buf[cap0.as_position()]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buf[(cap0.x - 2, cap0.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn replies_are_clearly_highlighted_in_rail_and_box_styles() {
+        for style in [MessageStyle::Rail, MessageStyle::Box] {
+            let mut app = app();
+            app.message_style = style;
+            let mut quoted = message(1, "sounds great");
+            quoted.reply = Some(ReplyView::Quote("dinner at seven?".to_owned()));
+            let mut unknown = mine(2, "agreed");
+            unknown.reply = Some(ReplyView::Unknown);
+            app.on_session(Event::Conversation(Some(conversation(
+                1,
+                vec![quoted, unknown],
+            ))));
+
+            let terminal = draw(&mut app, 100, 24);
+            let pane = content(&terminal, app.areas.messages);
+            let buf = terminal.backend().buffer();
+            let area = content_area(app.areas.messages);
+
+            let quote_row = pane
+                .iter()
+                .position(|row| row.contains("↪ │ \"dinner at seven?\""))
+                .unwrap_or_else(|| panic!("quote reply missing for {style:?}: {pane:#?}"));
+            let unknown_row = pane
+                .iter()
+                .position(|row| row.contains("↪ │ replying to earlier message"))
+                .unwrap_or_else(|| panic!("unknown reply missing for {style:?}: {pane:#?}"));
+
+            // Check that the reply arrow renders in distinct cyan + bold, not plain dim metadata.
+            for row_idx in [quote_row, unknown_row] {
+                let y = area.y + u16::try_from(row_idx).unwrap();
+                let arrow_x = (area.left()..area.right())
+                    .find(|&x| buf[(x, y)].symbol() == "↪")
+                    .expect("reply arrow cell");
+                let cell = &buf[(arrow_x, y)];
+                assert_eq!(cell.fg, Color::Cyan, "{style:?}");
+                assert!(cell.modifier.contains(Modifier::BOLD), "{style:?}");
+            }
+
+            // Narrow terminals never panic when rendering replies in either style.
+            for width in [6, 10, 16] {
+                draw(&mut app, width, 10);
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_is_dimmed_while_body_text_and_urls_stand_out() {
+        let mut app = app();
+        let mut msg = message(1, "check https://example.com/path.");
+        msg.attachments = vec![photo("pic.jpg")];
+        msg.reactions = vec![
+            ReactionCount {
+                kind: "love".to_owned(),
+                count: 1,
+                mine: false,
+            },
+            ReactionCount {
+                kind: "like".to_owned(),
+                count: 2,
+                mine: true,
+            },
+        ];
+        app.on_session(Event::Conversation(Some(conversation(1, vec![msg]))));
+        let terminal = draw(&mut app, 100, 20);
+        let area = content_area(app.areas.messages);
+        let pane = content(&terminal, app.areas.messages);
+        let buf = terminal.backend().buffer();
+
+        // Timestamp header is dimmed.
+        let hdr_row = pane.iter().position(|r| r.starts_with("14:00")).unwrap();
+        let hdr_cell = &buf[(area.x, area.y + u16::try_from(hdr_row).unwrap())];
+        assert!(hdr_cell.modifier.contains(Modifier::DIM));
+
+        // Body row: rail is dimmed, plain body text is crisp (not dim), URL is cyan + underlined.
+        let body_row = pane
+            .iter()
+            .position(|r| r.contains("check https://"))
+            .unwrap();
+        let body_y = area.y + u16::try_from(body_row).unwrap();
+        assert!(buf[(area.x, body_y)].modifier.contains(Modifier::DIM));
+        let c_x = area.x + 2;
+        assert_eq!(buf[(c_x, body_y)].symbol(), "c");
+        assert!(!buf[(c_x, body_y)].modifier.contains(Modifier::DIM));
+        let url_x = area.x + 8;
+        assert_eq!(buf[(url_x, body_y)].symbol(), "h");
+        assert_eq!(buf[(url_x, body_y)].fg, Color::Cyan);
+        assert!(buf[(url_x, body_y)].modifier.contains(Modifier::UNDERLINED));
+        let dot_x = area.x + 32;
+        assert_eq!(buf[(dot_x, body_y)].symbol(), ".");
+        assert!(!buf[(dot_x, body_y)].modifier.contains(Modifier::UNDERLINED));
     }
 }

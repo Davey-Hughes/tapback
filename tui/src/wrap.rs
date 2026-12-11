@@ -14,92 +14,227 @@ use textwrap::WordSeparator;
 use textwrap::core::Word;
 use textwrap::wrap_algorithms::wrap_first_fit;
 
-const NAME: Style = Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD);
+/// Dimmed metadata style shared by timestamps, borders, rails, and secondary labels.
+pub(crate) const META: Style = Style::new().add_modifier(Modifier::DIM);
 /// What tapback says about a message, as against what the message says.
 const NOTE: Style = Style::new().add_modifier(Modifier::DIM.union(Modifier::ITALIC));
-const PLACEHOLDER: Style = Style::new().fg(Color::Cyan);
-const MY_REACTION: Style = Style::new().add_modifier(Modifier::BOLD);
+/// Muted-cyan metadata style so attachment labels stay legible without competing with body text.
+const PLACEHOLDER: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::DIM);
+/// Distinct reply arrow and quote bar so replies never blend into body text or dim timestamps.
+const REPLY_PREFIX: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+const REPLY_QUOTE: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::ITALIC);
+const REPLY_UNKNOWN: Style = Style::new()
+    .fg(Color::Cyan)
+    .add_modifier(Modifier::DIM.union(Modifier::ITALIC));
+const URL: Style = Style::new()
+    .fg(Color::Cyan)
+    .add_modifier(Modifier::UNDERLINED);
+const REACTION: Style = Style::new().add_modifier(Modifier::DIM);
+const MY_REACTION: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
 const PENDING: Style = Style::new().add_modifier(Modifier::DIM);
 const NOT_SENT: Style = Style::new().fg(Color::Red);
 const MAYBE_SENT: Style = Style::new().fg(Color::Yellow);
 const EDITED: &str = "(edited)";
+const REPLY_MARKER: &str = "↪ │ ";
 
-/// `view` as lines no wider than `width` cells, in this order: the sender's name, in a group and
-/// for others' messages; what it answers; a placeholder per attachment; its text, wrapped; its
-/// reactions; how its send is going. The reactions and send state of the user's own messages are
-/// right-aligned, to sit under the right edge of the message.
-#[must_use]
-pub fn wrap_message(view: &MessageView, width: u16, group: bool) -> Vec<Line<'static>> {
-    wrap_message_with(view, width, group, false, |_| false)
+const SENDER_COLORS: [Color; 6] = [
+    Color::Cyan,
+    Color::Green,
+    Color::Magenta,
+    Color::Yellow,
+    Color::Blue,
+    Color::LightRed,
+];
+
+/// What role a wrapped line plays within a message, so layout can frame content and attach
+/// inline photos without recalculating line offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    /// A reply quote callout line.
+    Reply,
+    /// An attachment caption line for the attachment at this index on the message.
+    Attachment(usize),
+    /// Message body text (or an unsent or unsupported notice).
+    Body,
+    /// Reactions row below the message.
+    Reaction,
+    /// Outgoing send-state row below the message.
+    SendState,
 }
 
-/// Like [`wrap_message`], with inline photo captions reflecting preview state and any local decode
+/// One wrapped line of a message together with its semantic role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedLine {
+    pub line: Line<'static>,
+    pub kind: LineKind,
+}
+
+/// All wrapped lines for one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedMessage {
+    pub lines: Vec<WrappedLine>,
+}
+
+/// Deterministic terminal color for a sender name in group chats.
+#[must_use]
+pub(crate) fn sender_color(sender: &str) -> Color {
+    // FNV-1a keeps a sender's color stable across runs without depending on `RandomState`.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in sender.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let index = usize::try_from(hash % (SENDER_COLORS.len() as u64)).unwrap_or(0);
+    SENDER_COLORS[index]
+}
+
+fn styled_line(text: String, style: Style) -> Line<'static> {
+    Line::from(Span::styled(text, style))
+}
+
+/// The header shown above the first message of a consecutive-sender group, fit to `width` cells:
+/// `<sender> · HH:MM` for others in group chats, `HH:MM` for others in 1:1 chats, and `HH:MM · You`
+/// for the user's own messages.
+#[must_use]
+pub fn header_line(view: &MessageView, width: u16, is_group: bool, time: &str) -> Line<'static> {
+    let width = usize::from(width.max(1));
+    if view.from_me {
+        return styled_line(cut(&format!("{time} · You"), width), META);
+    }
+    if is_group && let Some(sender) = view.sender.as_deref() {
+        let name = one_line(sender);
+        let style = Style::new()
+            .fg(sender_color(&name))
+            .add_modifier(Modifier::BOLD);
+        let suffix = format!(" · {time}");
+        let suffix_cells = cells(&suffix);
+        if width > suffix_cells + 1 {
+            return Line::from(vec![
+                Span::styled(cut(&name, width - suffix_cells), style),
+                Span::styled(suffix, META),
+            ]);
+        }
+        return styled_line(cut(&format!("{name}{suffix}"), width), style);
+    }
+    styled_line(cut(time, width), META)
+}
+
+/// `view` as structured lines no wider than `width` cells, in this order: what it answers, a
+/// caption per attachment, its text (wrapped with highlighted links), its reactions, and its send
+/// state.
+#[cfg(test)]
+#[must_use]
+pub fn wrap_message(view: &MessageView, width: u16) -> WrappedMessage {
+    wrap_message_with(view, width, false, |_| false)
+}
+
+/// Like `wrap_message`, with inline photo captions reflecting preview state and any local decode
 /// failure reported by `decode_failed`.
 pub(crate) fn wrap_message_with(
     view: &MessageView,
     width: u16,
-    group: bool,
     inline: bool,
     decode_failed: impl Fn(usize) -> bool,
-) -> Vec<Line<'static>> {
+) -> WrappedMessage {
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
-    if let Some(name) = shown_sender(view, group) {
-        lines.push(Line::styled(cut(&one_line(name), width), NAME));
-    }
-    let body = match &view.body {
-        // Unsending withdraws the whole message, attachments and all.
-        Body::Unsent => {
-            lines.extend(fill("message unsent", width, NOTE));
-            return lines;
-        }
-        Body::Text(text) => text_lines(text, view.edited, width),
-        Body::Unsupported => fill("[message tapback can't show]", width, NOTE),
-    };
-    match &view.reply {
-        Some(ReplyView::Quote(quote)) => {
-            let quote = format!("↪ {}", one_line(quote));
-            lines.push(Line::styled(cut(&quote, width), NOTE));
-        }
-        Some(ReplyView::Unknown) => lines.push(Line::styled(cut("↪ reply", width), NOTE)),
-        None => {}
+    let body =
+        match &view.body {
+            // Unsending withdraws the whole message, attachments and all.
+            Body::Unsent => {
+                lines.extend(fill("message unsent", width, NOTE).into_iter().map(|line| {
+                    WrappedLine {
+                        line,
+                        kind: LineKind::Body,
+                    }
+                }));
+                return WrappedMessage { lines };
+            }
+            Body::Text(text) => text_lines(text, view.edited, width),
+            Body::Unsupported => fill("[message tapback can't show]", width, NOTE),
+        };
+    if let Some(reply) = &view.reply {
+        lines.push(WrappedLine {
+            line: reply_line(reply, width),
+            kind: LineKind::Reply,
+        });
     }
     lines.extend(
         view.attachments
             .iter()
             .enumerate()
-            .map(|(index, attachment)| {
-                caption_line(attachment, width, inline, decode_failed(index))
+            .map(|(index, attachment)| WrappedLine {
+                line: caption_line(attachment, width, inline, decode_failed(index)),
+                kind: LineKind::Attachment(index),
             }),
     );
-    lines.extend(body);
-    let mut under = reaction_lines(&view.reactions, width);
+    lines.extend(body.into_iter().map(|line| WrappedLine {
+        line,
+        kind: LineKind::Body,
+    }));
+    lines.extend(
+        reaction_lines(&view.reactions, width)
+            .into_iter()
+            .map(|line| WrappedLine {
+                line,
+                kind: LineKind::Reaction,
+            }),
+    );
     if let Some(state) = view.send_state {
         let (label, style) = send_label(state);
-        under.extend(fill(label, width, style));
+        lines.extend(
+            fill(label, width, style)
+                .into_iter()
+                .map(|line| WrappedLine {
+                    line,
+                    kind: LineKind::SendState,
+                }),
+        );
     }
-    if view.from_me {
-        under = under.into_iter().map(Line::right_aligned).collect();
-    }
-    lines.extend(under);
-    lines
+    WrappedMessage { lines }
 }
 
-/// Which of `wrap_message`'s lines for `view` are its attachments' placeholders, one line each,
-/// in the attachments' order. Empty for an unsent message, which shows none.
-#[must_use]
-pub fn placeholder_lines(view: &MessageView, group: bool) -> Range<usize> {
-    if view.body == Body::Unsent {
-        return 0..0;
+fn reply_line(reply: &ReplyView, width: usize) -> Line<'static> {
+    let marker_cells = cells(REPLY_MARKER);
+    match reply {
+        ReplyView::Quote(quote) => {
+            let quoted = one_line(quote);
+            if width <= marker_cells {
+                return styled_line(
+                    cut(&format!("{REPLY_MARKER}\"{quoted}\""), width),
+                    REPLY_PREFIX,
+                );
+            }
+            let room = width - marker_cells;
+            let body = if room >= 3 {
+                let inner = if cells(&quoted) + 2 <= room {
+                    quoted
+                } else {
+                    cut(&quoted, room - 2)
+                };
+                format!("\"{inner}\"")
+            } else {
+                cut(&quoted, room)
+            };
+            Line::from(vec![
+                Span::styled(REPLY_MARKER, REPLY_PREFIX),
+                Span::styled(body, REPLY_QUOTE),
+            ])
+        }
+        ReplyView::Unknown => {
+            const UNKNOWN: &str = "replying to earlier message";
+            if width <= marker_cells {
+                return styled_line(
+                    cut(&format!("{REPLY_MARKER}{UNKNOWN}"), width),
+                    REPLY_PREFIX,
+                );
+            }
+            Line::from(vec![
+                Span::styled(REPLY_MARKER, REPLY_PREFIX),
+                Span::styled(cut(UNKNOWN, width - marker_cells), REPLY_UNKNOWN),
+            ])
+        }
     }
-    let start =
-        usize::from(shown_sender(view, group).is_some()) + usize::from(view.reply.is_some());
-    start..start + view.attachments.len()
-}
-
-/// The name above a message: only a group has more than one other sender to tell apart.
-fn shown_sender(view: &MessageView, group: bool) -> Option<&str> {
-    view.sender.as_deref().filter(|_| group && !view.from_me)
 }
 
 fn text_lines(text: &str, edited: bool, width: usize) -> Vec<Line<'static>> {
@@ -108,7 +243,7 @@ fn text_lines(text: &str, edited: bool, width: usize) -> Vec<Line<'static>> {
     let mut lines = if text.trim().is_empty() {
         Vec::new()
     } else {
-        fill(&text, width, Style::new())
+        fill_body(&text, width)
     };
     if edited {
         match lines.last_mut() {
@@ -122,19 +257,116 @@ fn text_lines(text: &str, edited: bool, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// `text` wrapped to `width` cells: between words where Unicode allows a line break, and between
-/// graphemes in a word wider than the line.
-fn fill(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+/// Body text wrapped to `width` cells with `http://` and `https://` URLs highlighted across
+/// line breaks.
+fn fill_body(text: &str, width: usize) -> Vec<Line<'static>> {
     text.split('\n')
-        .flat_map(|paragraph| wrap_paragraph(paragraph, width))
-        .flat_map(|line| split(&line, width))
-        .map(|line| Line::styled(line, style))
+        .flat_map(|paragraph| wrap_styled_paragraph(paragraph, width))
         .collect()
 }
 
-/// One paragraph in lines of at most `width` cells, broken only where Unicode allows, so a word
-/// wider than the line is left whole on a line of its own.
-fn wrap_paragraph(paragraph: &str, width: usize) -> Vec<String> {
+fn wrap_styled_paragraph(paragraph: &str, width: usize) -> Vec<Line<'static>> {
+    let urls = find_url_ranges(paragraph);
+    wrap_paragraph_ranges(paragraph, width)
+        .into_iter()
+        .flat_map(|range| split_range(paragraph, range, width))
+        .map(|range| styled_slice(paragraph, range, &urls, Style::new()))
+        .collect()
+}
+
+/// Finds byte ranges of `http://` and `https://` URLs in `text`, trimming trailing sentence
+/// punctuation and unmatched closing delimiters.
+fn find_url_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let tail = &text[cursor..];
+        let next = match (tail.find("https://"), tail.find("http://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(rel) = next else {
+            break;
+        };
+        let start = cursor + rel;
+        let scheme_len = if text[start..].starts_with("https://") {
+            "https://".len()
+        } else {
+            "http://".len()
+        };
+        let valid_boundary = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if !valid_boundary {
+            cursor = start + scheme_len;
+            continue;
+        }
+        let raw_end = text[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .map_or(text.len(), |offset| start + offset);
+        let end = start + trim_url_end(&text[start..raw_end]);
+        if end > start + scheme_len {
+            ranges.push(start..end);
+            cursor = end;
+        } else {
+            cursor = start + scheme_len;
+        }
+    }
+    ranges
+}
+
+fn trim_url_end(candidate: &str) -> usize {
+    let mut end = candidate.len();
+    while let Some(ch) = candidate[..end].chars().next_back() {
+        let strip = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => unbalanced(&candidate[..end], '(', ')'),
+            ']' => unbalanced(&candidate[..end], '[', ']'),
+            '}' => unbalanced(&candidate[..end], '{', '}'),
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        end -= ch.len_utf8();
+    }
+    end
+}
+
+fn unbalanced(text: &str, open: char, close: char) -> bool {
+    let opens = text.chars().filter(|&c| c == open).count();
+    let closes = text.chars().filter(|&c| c == close).count();
+    closes > opens
+}
+
+/// `text` wrapped to `width` cells with a uniform `style`: between words where Unicode allows a
+/// line break, and between graphemes in a word wider than the line.
+fn fill(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    text.split('\n')
+        .flat_map(|paragraph| {
+            wrap_paragraph_ranges(paragraph, width)
+                .into_iter()
+                .flat_map(move |range| split_range(paragraph, range, width))
+                .map(move |range| styled_line(paragraph[range].to_owned(), style))
+        })
+        .collect()
+}
+
+/// One paragraph as byte ranges in `paragraph`, each at most `width` cells when words fit, broken
+/// only where Unicode allows so a word wider than the line stays whole on its own range.
+fn wrap_paragraph_ranges(paragraph: &str, width: usize) -> Vec<Range<usize>> {
+    let base = paragraph.as_ptr().addr();
+    let end_addr = base + paragraph.len();
+    let in_paragraph = |s: &str| -> Option<Range<usize>> {
+        if s.is_empty() {
+            return None;
+        }
+        let ptr = s.as_ptr().addr();
+        (ptr >= base && ptr + s.len() <= end_addr).then(|| (ptr - base)..(ptr - base + s.len()))
+    };
     // textwrap finds the breaks, but it measures each char on its own, which counts an emoji
     // sequence (a family, a skin tone) several times over; the buffer measures it whole.
     let words: Vec<Word> = WordSeparator::UnicodeBreakProperties
@@ -148,37 +380,79 @@ fn wrap_paragraph(paragraph: &str, width: usize) -> Vec<String> {
     wrap_first_fit(&words, &[line_width])
         .into_iter()
         .map(|line| {
-            let mut text = String::new();
+            let mut start = None;
+            let mut end = 0;
             for (number, word) in line.iter().enumerate() {
-                if number > 0 {
-                    text.push_str(line[number - 1].whitespace);
+                if number > 0
+                    && let Some(ws) = in_paragraph(line[number - 1].whitespace)
+                {
+                    start.get_or_insert(ws.start);
+                    end = ws.end;
                 }
-                text.push_str(word.word);
+                if let Some(w) = in_paragraph(word.word) {
+                    start.get_or_insert(w.start);
+                    end = w.end;
+                }
             }
-            text
+            start.map_or(0..0, |s| s..end)
         })
         .collect()
 }
 
-/// `line` in pieces no wider than `width` cells, broken between graphemes, never inside one as
-/// breaking between chars could.
-fn split(line: &str, width: usize) -> Vec<String> {
-    if cells(line) <= width {
-        return vec![line.to_owned()];
+/// `range` of `paragraph` in sub-ranges no wider than `width` cells, broken between graphemes,
+/// never inside one as breaking between chars could.
+fn split_range(paragraph: &str, range: Range<usize>, width: usize) -> Vec<Range<usize>> {
+    let slice = &paragraph[range.clone()];
+    if cells(slice) <= width {
+        return vec![range];
     }
     let mut pieces = Vec::new();
-    let mut piece = String::new();
+    let mut piece_start = range.start;
     let mut used = 0;
-    for (_, grapheme, wide) in graphemes(line) {
+    for (at, _grapheme, wide) in graphemes(slice) {
         if used > 0 && used + wide > width {
-            pieces.push(std::mem::take(&mut piece));
+            pieces.push(piece_start..(range.start + at));
+            piece_start = range.start + at;
             used = 0;
         }
-        piece.push_str(grapheme);
         used += wide;
     }
-    pieces.push(piece);
+    pieces.push(piece_start..range.end);
     pieces
+}
+
+fn styled_slice(
+    paragraph: &str,
+    range: Range<usize>,
+    urls: &[Range<usize>],
+    base: Style,
+) -> Line<'static> {
+    if range.is_empty() {
+        return styled_line(String::new(), base);
+    }
+    let mut spans = Vec::new();
+    let mut pos = range.start;
+    for url in urls {
+        if url.end <= pos {
+            continue;
+        }
+        if url.start >= range.end {
+            break;
+        }
+        let seg_start = url.start.max(pos);
+        let seg_end = url.end.min(range.end);
+        if seg_start > pos {
+            spans.push(Span::styled(paragraph[pos..seg_start].to_owned(), base));
+        }
+        if seg_end > seg_start {
+            spans.push(Span::styled(paragraph[seg_start..seg_end].to_owned(), URL));
+        }
+        pos = seg_end;
+    }
+    if pos < range.end {
+        spans.push(Span::styled(paragraph[pos..range.end].to_owned(), base));
+    }
+    Line::from(spans)
 }
 
 /// One attachment's caption line at `width` cells. When `inline` is true, photos show their
@@ -193,7 +467,7 @@ pub fn caption_line(
 ) -> Line<'static> {
     let kind = match attachment.kind {
         AttachmentKind::Missing => {
-            return Line::styled(cut("[attachment missing]", width), PLACEHOLDER);
+            return styled_line(cut("[attachment missing]", width), PLACEHOLDER);
         }
         AttachmentKind::Photo => "photo",
         AttachmentKind::File => "file",
@@ -224,7 +498,7 @@ pub fn caption_line(
     } else {
         format!("{head}{}{tail}", cut(&name, room))
     };
-    Line::styled(text, PLACEHOLDER)
+    styled_line(text, PLACEHOLDER)
 }
 
 /// Reactions as emoji with counts, two spaces apart, a reaction never split across lines.
@@ -243,14 +517,10 @@ fn reaction_lines(reactions: &[ReactionCount], width: usize) -> Vec<Line<'static
             used = 0;
         }
         if used > 0 {
-            line.push_span("  ");
+            line.push_span(Span::styled("  ", REACTION));
             used += 2;
         }
-        let style = if reaction.mine {
-            MY_REACTION
-        } else {
-            Style::new()
-        };
+        let style = if reaction.mine { MY_REACTION } else { REACTION };
         line.push_span(Span::styled(shown, style));
         used += wide;
     }
@@ -371,26 +641,32 @@ fn clean(text: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use ratatui::layout::Alignment;
-    use ratatui::style::Modifier;
+    use ratatui::style::{Color, Modifier};
     use ratatui::text::Line;
     use tapback_core::session::{
         AttachmentKind, AttachmentView, Body, PreviewState, ReactionCount, ReplyView, SendState,
     };
 
-    use super::{caption_line, cells, cut, line_cells, placeholder_lines, size, wrap_message};
+    use super::{
+        LineKind, META, MY_REACTION, NOTE, PLACEHOLDER, REACTION, REPLY_PREFIX, REPLY_QUOTE,
+        REPLY_UNKNOWN, URL, WrappedMessage, caption_line, cells, cut, header_line, line_cells,
+        sender_color, size, wrap_message,
+    };
     use crate::test_support::{message, mine};
 
-    fn text(lines: &[Line]) -> Vec<String> {
-        lines
+    fn line_text(line: &Line) -> String {
+        line.spans
             .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect()
-            })
+            .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    fn text(wrapped: &WrappedMessage) -> Vec<String> {
+        wrapped.lines.iter().map(|l| line_text(&l.line)).collect()
+    }
+
+    fn kinds(wrapped: &WrappedMessage) -> Vec<LineKind> {
+        wrapped.lines.iter().map(|l| l.kind).collect()
     }
 
     fn attachment(kind: AttachmentKind, name: &str, bytes: Option<u64>) -> AttachmentView {
@@ -406,25 +682,29 @@ mod tests {
     fn wraps_wide_and_long_text() {
         let word = "w".repeat(2_000);
         let input = format!("👩‍👩‍👧‍👦 漢字かな {word} 漢字かな👩‍👩‍👧‍👦");
-        let lines = wrap_message(&message(1, &input), 30, false);
-        for line in &lines {
-            assert!(line_cells(line) <= 30, "{line:?}");
-            assert!(line.width() <= 30, "{line:?}");
+        let wrapped = wrap_message(&message(1, &input), 30);
+        for item in &wrapped.lines {
+            assert!(line_cells(&item.line) <= 30, "{item:?}");
+            assert!(item.line.width() <= 30, "{item:?}");
         }
-        let drawn: String = text(&lines)
+        let drawn: String = text(&wrapped)
             .concat()
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
         let sent: String = input.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(drawn, sent);
-        assert!(lines.len() > 2_000 / 30, "{} lines", lines.len());
+        assert!(
+            wrapped.lines.len() > 2_000 / 30,
+            "{} lines",
+            wrapped.lines.len()
+        );
     }
 
     #[test]
     fn a_family_emoji_is_never_split() {
         let family = "👩‍👩‍👧‍👦";
-        let lines = text(&wrap_message(&message(1, &family.repeat(20)), 10, false));
+        let lines = text(&wrap_message(&message(1, &family.repeat(20)), 10));
         assert_eq!(lines.len(), 4, "{lines:?}");
         for line in &lines {
             assert_eq!(
@@ -464,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn placeholders_name_the_kind_and_size() {
+    fn placeholders_name_the_kind_and_size_and_use_muted_metadata_style() {
         let mut view = message(1, "");
         view.attachments = vec![
             attachment(AttachmentKind::Photo, "IMG_0001.HEIC", Some(2_100_000)),
@@ -472,8 +752,9 @@ mod tests {
             attachment(AttachmentKind::Missing, "gone.png", Some(5)),
             attachment(AttachmentKind::Photo, "unsized.jpg", None),
         ];
+        let wrapped = wrap_message(&view, 40);
         assert_eq!(
-            text(&wrap_message(&view, 40, false)),
+            text(&wrapped),
             [
                 "[photo IMG_0001.HEIC · 2.1 MB]",
                 "[file notes.pdf · 120 KB]",
@@ -481,6 +762,18 @@ mod tests {
                 "[photo unsized.jpg]",
             ]
         );
+        assert_eq!(
+            kinds(&wrapped),
+            [
+                LineKind::Attachment(0),
+                LineKind::Attachment(1),
+                LineKind::Attachment(2),
+                LineKind::Attachment(3),
+            ]
+        );
+        for item in &wrapped.lines {
+            assert_eq!(item.line.spans[0].style, PLACEHOLDER);
+        }
     }
 
     #[test]
@@ -488,11 +781,8 @@ mod tests {
         let mut view = message(1, "");
         let name = format!("{}.jpg", "a".repeat(40));
         view.attachments = vec![attachment(AttachmentKind::Photo, &name, Some(2_100_000))];
-        assert_eq!(
-            text(&wrap_message(&view, 24, false)),
-            ["[photo aaaaaa… · 2.1 MB]"]
-        );
-        assert_eq!(text(&wrap_message(&view, 12, false)), ["[photo aaaa…"]);
+        assert_eq!(text(&wrap_message(&view, 24)), ["[photo aaaaaa… · 2.1 MB]"]);
+        assert_eq!(text(&wrap_message(&view, 12)), ["[photo aaaa…"]);
     }
 
     #[test]
@@ -501,42 +791,37 @@ mod tests {
         view.body = Body::Unsent;
         view.reply = Some(ReplyView::Unknown);
         view.attachments = vec![attachment(AttachmentKind::Photo, "a.jpg", None)];
-        assert_eq!(
-            text(&wrap_message(&view, 40, true)),
-            ["Avery Example", "message unsent"]
-        );
-        assert!(placeholder_lines(&view, true).is_empty());
+        let wrapped = wrap_message(&view, 40);
+        assert_eq!(text(&wrapped), ["message unsent"]);
+        assert_eq!(kinds(&wrapped), [LineKind::Body]);
+        assert_eq!(wrapped.lines[0].line.spans[0].style, NOTE);
+
         view.body = Body::Unsupported;
         view.reply = None;
         view.attachments.clear();
-        assert_eq!(
-            text(&wrap_message(&view, 40, false)),
-            ["[message tapback can't show]"]
-        );
+        let wrapped = wrap_message(&view, 40);
+        assert_eq!(text(&wrapped), ["[message tapback can't show]"]);
+        assert_eq!(kinds(&wrapped), [LineKind::Body]);
     }
 
     #[test]
-    fn edited_follows_the_text() {
+    fn edited_follows_the_text_in_dim_italic() {
         let mut view = message(1, "fixed typo");
         view.edited = true;
-        assert_eq!(
-            text(&wrap_message(&view, 40, false)),
-            ["fixed typo (edited)"]
-        );
-        assert_eq!(
-            text(&wrap_message(&view, 12, false)),
-            ["fixed typo", "(edited)"]
-        );
+        let wrapped = wrap_message(&view, 40);
+        assert_eq!(text(&wrapped), ["fixed typo (edited)"]);
+        assert_eq!(wrapped.lines[0].line.spans.last().unwrap().style, NOTE);
+        assert_eq!(text(&wrap_message(&view, 12)), ["fixed typo", "(edited)"]);
+
         view.body = Body::Text(String::new());
         view.attachments = vec![attachment(AttachmentKind::Photo, "a.jpg", None)];
-        assert_eq!(
-            text(&wrap_message(&view, 40, false)),
-            ["[photo a.jpg]", "(edited)"]
-        );
+        let wrapped = wrap_message(&view, 40);
+        assert_eq!(text(&wrapped), ["[photo a.jpg]", "(edited)"]);
+        assert_eq!(kinds(&wrapped), [LineKind::Attachment(0), LineKind::Body]);
     }
 
     #[test]
-    fn reactions_are_emoji_with_counts() {
+    fn reactions_are_dim_by_default_and_bold_accent_when_mine() {
         let mut view = message(1, "hi");
         view.reactions = [
             "love", "like", "dislike", "laugh", "emphasis", "question", "🎉",
@@ -549,173 +834,314 @@ mod tests {
             mine: kind == "like",
         })
         .collect();
-        let lines = wrap_message(&view, 80, false);
+        let wrapped = wrap_message(&view, 80);
         assert_eq!(
-            text(&lines),
+            text(&wrapped),
             ["hi", "❤ 1  👍 2  👎 3  😂 4  ‼ 5  ❓ 6  🎉 7"]
         );
-        for span in &lines[1].spans {
-            let bold = span.style.add_modifier.contains(Modifier::BOLD);
-            assert_eq!(bold, span.content.starts_with('👍'), "{span:?}");
+        assert_eq!(kinds(&wrapped), [LineKind::Body, LineKind::Reaction]);
+        for span in &wrapped.lines[1].line.spans {
+            if span.content.starts_with('👍') {
+                assert_eq!(span.style, MY_REACTION, "{span:?}");
+            } else {
+                assert_eq!(span.style, REACTION, "{span:?}");
+            }
         }
         assert_eq!(
-            text(&wrap_message(&view, 12, false)),
+            text(&wrap_message(&view, 12)),
             ["hi", "❤ 1  👍 2", "👎 3  😂 4", "‼ 5  ❓ 6", "🎉 7"]
         );
     }
 
     #[test]
-    fn replies_quote_their_target_or_say_reply() {
+    fn replies_have_distinct_callout_for_quote_and_unknown() {
         let mut view = message(1, "agreed");
         view.reply = Some(ReplyView::Quote("see you\nat noon".to_owned()));
-        assert_eq!(
-            text(&wrap_message(&view, 40, false)),
-            ["↪ see you at noon", "agreed"]
-        );
-        assert_eq!(text(&wrap_message(&view, 10, false))[0], "↪ see you…");
+        let wrapped = wrap_message(&view, 40);
+        assert_eq!(text(&wrapped), ["↪ │ \"see you at noon\"", "agreed"]);
+        assert_eq!(kinds(&wrapped), [LineKind::Reply, LineKind::Body]);
+        assert_eq!(wrapped.lines[0].line.spans[0].style, REPLY_PREFIX);
+        assert_eq!(wrapped.lines[0].line.spans[1].style, REPLY_QUOTE);
+
+        // Narrow widths keep the reply marker and balanced quotes when room allows.
+        assert_eq!(text(&wrap_message(&view, 14))[0], "↪ │ \"see you…\"");
+        assert_eq!(text(&wrap_message(&view, 6))[0], "↪ │ s…");
+        assert!(line_cells(&wrap_message(&view, 3).lines[0].line) <= 3);
+
         view.reply = Some(ReplyView::Unknown);
-        assert_eq!(text(&wrap_message(&view, 40, false)), ["↪ reply", "agreed"]);
-    }
-
-    #[test]
-    fn names_show_for_others_in_groups_on_one_line() {
-        let theirs = message(1, "hello");
+        let wrapped = wrap_message(&view, 40);
         assert_eq!(
-            text(&wrap_message(&theirs, 40, true)),
-            ["Avery Example", "hello"]
+            text(&wrapped),
+            ["↪ │ replying to earlier message", "agreed"]
         );
-        assert_eq!(text(&wrap_message(&theirs, 40, false)), ["hello"]);
-        assert_eq!(text(&wrap_message(&mine(2, "hi"), 40, true)), ["hi"]);
-        assert_eq!(text(&wrap_message(&theirs, 8, true)), ["Avery E…", "hello"]);
+        assert_eq!(wrapped.lines[0].line.spans[0].style, REPLY_PREFIX);
+        assert_eq!(wrapped.lines[0].line.spans[1].style, REPLY_UNKNOWN);
+        assert_eq!(text(&wrap_message(&view, 12))[0], "↪ │ replyin…");
+        assert!(line_cells(&wrap_message(&view, 3).lines[0].line) <= 3);
     }
 
     #[test]
-    fn placeholder_lines_are_the_placeholders() {
+    fn headers_show_time_and_colored_sender_for_groups() {
+        let theirs = message(1, "hello");
+        let group_hdr = header_line(&theirs, 40, true, "14:00");
+        assert_eq!(line_text(&group_hdr), "Avery Example · 14:00");
+        assert_eq!(
+            group_hdr.spans[0].style.fg,
+            Some(sender_color("Avery Example"))
+        );
+        assert!(
+            group_hdr.spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(group_hdr.spans[1].style, META);
+
+        // Long sender names truncate before the timestamp.
+        let tight = header_line(&theirs, 14, true, "14:00");
+        assert_eq!(line_text(&tight), "Avery… · 14:00");
+        assert!(line_cells(&header_line(&theirs, 6, true, "14:00")) <= 6);
+
+        // 1:1 incoming shows dimmed HH:MM only.
+        let dm_hdr = header_line(&theirs, 40, false, "14:00");
+        assert_eq!(line_text(&dm_hdr), "14:00");
+        assert_eq!(dm_hdr.spans[0].style, META);
+
+        // Outgoing shows dimmed HH:MM · You.
+        let own_hdr = header_line(&mine(2, "hi"), 40, true, "14:05");
+        assert_eq!(line_text(&own_hdr), "14:05 · You");
+        assert_eq!(own_hdr.spans[0].style, META);
+
+        // Sender colors are deterministic across calls and span multiple palette slots.
+        assert_eq!(sender_color("Avery Example"), sender_color("Avery Example"));
+        let distinct: std::collections::HashSet<Color> = [
+            "Avery Example",
+            "Blake Example",
+            "Casey Example",
+            "Devon Example",
+            "Ellis Example",
+            "Finley Example",
+            "Gray Example",
+            "Harper Example",
+        ]
+        .into_iter()
+        .map(sender_color)
+        .collect();
+        assert!(distinct.len() >= 3, "{distinct:?}");
+    }
+
+    #[test]
+    fn wrapped_lines_carry_attachment_indices_without_offset_math() {
         let mut view = message(1, "caption");
         view.reply = Some(ReplyView::Unknown);
         view.attachments = vec![
             attachment(AttachmentKind::Photo, "a.jpg", None),
             attachment(AttachmentKind::File, "b.pdf", None),
         ];
-        for group in [false, true] {
-            let lines = text(&wrap_message(&view, 40, group));
-            assert_eq!(
-                lines[placeholder_lines(&view, group)],
-                ["[photo a.jpg]", "[file b.pdf]"]
-            );
-        }
+        let wrapped = wrap_message(&view, 40);
+        let attachments: Vec<(usize, String)> = wrapped
+            .lines
+            .iter()
+            .filter_map(|item| match item.kind {
+                LineKind::Attachment(idx) => Some((idx, line_text(&item.line))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            attachments,
+            [
+                (0, "[photo a.jpg]".to_owned()),
+                (1, "[file b.pdf]".to_owned()),
+            ]
+        );
     }
 
     #[test]
-    fn send_states_sit_under_the_right_edge() {
-        for (state, label) in [
-            (SendState::Sending, "sending…"),
-            (SendState::Sent, "sent"),
-            (SendState::NotSent, "not sent"),
-            (SendState::MaybeSent, "may not have sent — check your phone"),
+    fn send_states_are_tagged_and_styled() {
+        for (state, label, expected_fg, dim) in [
+            (SendState::Sending, "sending…", None, true),
+            (SendState::Sent, "sent", None, true),
+            (SendState::NotSent, "not sent", Some(Color::Red), false),
+            (
+                SendState::MaybeSent,
+                "may not have sent — check your phone",
+                Some(Color::Yellow),
+                false,
+            ),
         ] {
             let mut view = mine(1, "on my way");
             view.send_state = Some(state);
-            let lines = wrap_message(&view, 40, false);
-            assert_eq!(text(&lines), ["on my way", label]);
-            assert_eq!(lines[0].alignment, None);
-            assert_eq!(lines[1].alignment, Some(Alignment::Right));
+            let wrapped = wrap_message(&view, 40);
+            assert_eq!(text(&wrapped), ["on my way", label]);
+            assert_eq!(kinds(&wrapped), [LineKind::Body, LineKind::SendState]);
+            let style = wrapped.lines[1].line.spans[0].style;
+            assert_eq!(style.fg, expected_fg, "{state:?}");
+            assert_eq!(style.add_modifier.contains(Modifier::DIM), dim, "{state:?}");
         }
         let mut view = mine(1, "ok");
         view.send_state = Some(SendState::MaybeSent);
         assert_eq!(
-            text(&wrap_message(&view, 20, false)),
+            text(&wrap_message(&view, 20)),
             ["ok", "may not have sent —", "check your phone"]
         );
+    }
+
+    #[test]
+    fn highlights_urls_and_strips_trailing_punctuation() {
+        let view = message(
+            1,
+            "See (https://example.com/docs/Rust_(lang)), [https://example.com/b], {https://example.com/c}, https://example.com/d_[1], https://example.com/e_{2}, http://example.org/a! and foohttps://no.example",
+        );
+        let wrapped = wrap_message(&view, 240);
+        assert_eq!(wrapped.lines.len(), 1);
+        let url_spans: Vec<&str> = wrapped.lines[0]
+            .line
+            .spans
+            .iter()
+            .filter(|s| s.style == URL)
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(
+            url_spans,
+            [
+                "https://example.com/docs/Rust_(lang)",
+                "https://example.com/b",
+                "https://example.com/c",
+                "https://example.com/d_[1]",
+                "https://example.com/e_{2}",
+                "http://example.org/a",
+            ]
+        );
+        // Plain text stays default (not dimmed, not underlined).
+        assert_eq!(
+            wrapped.lines[0].line.spans[0].style,
+            ratatui::style::Style::new()
+        );
+
+        // Bare schemes without a host are not highlighted.
+        let bare = wrap_message(&message(2, "type https:// or http://."), 40);
+        assert!(bare.lines[0].line.spans.iter().all(|s| s.style != URL));
+    }
+
+    #[test]
+    fn preserves_url_highlighting_across_wrapped_lines() {
+        // Long URL without slashes forces grapheme hard-splitting across multiple lines.
+        let long_url = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let wrapped = wrap_message(&message(1, &format!("link: {long_url}.")), 20);
+        assert!(wrapped.lines.len() >= 3, "{:?}", text(&wrapped));
+        let highlighted: String = wrapped
+            .lines
+            .iter()
+            .flat_map(|item| item.line.spans.iter())
+            .filter(|span| span.style == URL)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(highlighted, long_url);
+        let plain: String = wrapped
+            .lines
+            .iter()
+            .flat_map(|item| item.line.spans.iter())
+            .filter(|span| span.style != URL)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(plain, "link: .");
+
+        // Slash-separated URL wrapped by Unicode word-break keeps URL style on every line.
+        let slash_url = "https://example.com/one/two/three/four";
+        let wrapped = wrap_message(&message(2, &format!("Go {slash_url}, ok")), 22);
+        assert!(wrapped.lines.len() >= 2, "{:?}", text(&wrapped));
+        let highlighted: String = wrapped
+            .lines
+            .iter()
+            .flat_map(|item| item.line.spans.iter())
+            .filter(|span| span.style == URL)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(highlighted, slash_url);
     }
 
     #[test]
     fn control_characters_become_spaces() {
         let mut view = message(1, "tab\there\r\nnext\u{1b}[1m");
         view.sender = Some("Avery\nExample".to_owned());
+        assert_eq!(text(&wrap_message(&view, 40)), ["tab here", "next [1m"]);
         assert_eq!(
-            text(&wrap_message(&view, 40, true)),
-            ["Avery Example", "tab here", "next [1m"]
+            line_text(&header_line(&view, 40, true, "14:00")),
+            "Avery Example · 14:00"
         );
     }
 
     #[test]
     fn captions_reflect_inline_preview_states() {
         let mut photo = attachment(AttachmentKind::Photo, "IMG_0001.HEIC", Some(2_100_000));
-        let line_text = |att: &AttachmentView, width, inline, decode_failed| {
-            text(&[caption_line(att, width, inline, decode_failed)])
-                .into_iter()
-                .next()
-                .unwrap()
+        let caption_text = |att: &AttachmentView, width, inline, decode_failed| {
+            line_text(&caption_line(att, width, inline, decode_failed))
         };
 
         assert_eq!(
-            line_text(&photo, 60, true, false),
+            caption_text(&photo, 60, true, false),
             "[photo IMG_0001.HEIC · 2.1 MB · click to load]"
         );
 
         photo.preview = PreviewState::Loading;
         assert_eq!(
-            line_text(&photo, 60, true, false),
+            caption_text(&photo, 60, true, false),
             "[photo IMG_0001.HEIC · 2.1 MB · loading…]"
         );
 
         photo.preview = PreviewState::Ready(PathBuf::from("/tmp/p.jpg"));
         assert_eq!(
-            line_text(&photo, 60, true, false),
+            caption_text(&photo, 60, true, false),
             "[photo IMG_0001.HEIC · 2.1 MB]"
         );
         assert_eq!(
-            line_text(&photo, 60, true, true),
+            caption_text(&photo, 60, true, true),
             "[photo IMG_0001.HEIC · 2.1 MB · couldn't load]"
         );
 
         photo.preview = PreviewState::Failed("sips failed".to_owned());
         assert_eq!(
-            line_text(&photo, 60, true, false),
+            caption_text(&photo, 60, true, false),
             "[photo IMG_0001.HEIC · 2.1 MB · couldn't load]"
         );
 
-        // Without size.
         let mut no_size = attachment(AttachmentKind::Photo, "pic.jpg", None);
         assert_eq!(
-            line_text(&no_size, 40, true, false),
+            caption_text(&no_size, 40, true, false),
             "[photo pic.jpg · click to load]"
         );
         no_size.preview = PreviewState::Loading;
         assert_eq!(
-            line_text(&no_size, 40, true, false),
+            caption_text(&no_size, 40, true, false),
             "[photo pic.jpg · loading…]"
         );
         no_size.preview = PreviewState::Ready(PathBuf::from("/tmp/u.jpg"));
-        assert_eq!(line_text(&no_size, 40, true, false), "[photo pic.jpg]");
+        assert_eq!(caption_text(&no_size, 40, true, false), "[photo pic.jpg]");
         assert_eq!(
-            line_text(&no_size, 40, true, true),
+            caption_text(&no_size, 40, true, true),
             "[photo pic.jpg · couldn't load]"
         );
 
-        // Long names truncate before size and suffix.
         let mut long = attachment(
             AttachmentKind::Photo,
             &format!("{}.jpg", "a".repeat(40)),
             Some(2_100_000),
         );
         assert_eq!(
-            line_text(&long, 38, true, false),
+            caption_text(&long, 38, true, false),
             "[photo aaaa… · 2.1 MB · click to load]"
         );
         long.preview = PreviewState::Loading;
         assert_eq!(
-            line_text(&long, 34, true, false),
+            caption_text(&long, 34, true, false),
             "[photo aaaaa… · 2.1 MB · loading…]"
         );
         long.preview = PreviewState::Failed("err".to_owned());
         assert_eq!(
-            line_text(&long, 40, true, false),
+            caption_text(&long, 40, true, false),
             "[photo aaaaaa… · 2.1 MB · couldn't load]"
         );
 
-        // inline = false and non-photo attachments keep exact v1 placeholders.
         for preview in [
             PreviewState::None,
             PreviewState::Loading,
@@ -724,20 +1150,23 @@ mod tests {
         ] {
             photo.preview = preview;
             assert_eq!(
-                line_text(&photo, 60, false, false),
+                caption_text(&photo, 60, false, false),
                 "[photo IMG_0001.HEIC · 2.1 MB]"
             );
             assert_eq!(
-                line_text(&photo, 60, false, true),
+                caption_text(&photo, 60, false, true),
                 "[photo IMG_0001.HEIC · 2.1 MB]"
             );
         }
         let file = attachment(AttachmentKind::File, "notes.pdf", Some(120_000));
         assert_eq!(
-            line_text(&file, 60, true, true),
+            caption_text(&file, 60, true, true),
             "[file notes.pdf · 120 KB]"
         );
         let missing = attachment(AttachmentKind::Missing, "gone.png", Some(5));
-        assert_eq!(line_text(&missing, 60, true, true), "[attachment missing]");
+        assert_eq!(
+            caption_text(&missing, 60, true, true),
+            "[attachment missing]"
+        );
     }
 }

@@ -54,6 +54,7 @@ imsg_path = "/opt/homebrew/bin/imsg"  # the default
 [ui]
 mouse = true                          # the default
 open_command = "feh --scale-down"     # default: open on macOS, xdg-open elsewhere
+message_style = "rail"                # "rail" (default) or "box"
 
 [photos]
 inline = true                         # the default
@@ -70,6 +71,7 @@ max_mb = 1024                         # the default
 | `ssh.imsg_path` | `/opt/homebrew/bin/imsg` | Where imsg is on that Mac. |
 | `ui.mouse` | `true` | Capture the mouse. `false` leaves it to the terminal. |
 | `ui.open_command` | `open` on macOS, `xdg-open` elsewhere | Program that opens an attachment. |
+| `ui.message_style` | `"rail"` | How consecutive-sender message groups are framed: `"rail"` for a vertical accent rail or `"box"` for a rounded box. |
 | `photos.inline` | `true` | Probe the terminal and show photos inline when supported. `false` skips probing and leaves placeholders only. |
 | `photos.prefetch_max_mb` | `10` | Largest photo (in MB) that auto-loads in new or opened chats. |
 | `cache.max_age_days` | `30` | Remove cached attachments and previews unused for longer than this many days. |
