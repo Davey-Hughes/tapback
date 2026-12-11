@@ -53,6 +53,7 @@ imsg_path = "/opt/homebrew/bin/imsg"  # the default
 
 [ui]
 mouse = true                          # the default
+vim = false                           # the default; opt in to modal Vim motions and compose editing
 open_command = "feh --scale-down"     # default: open on macOS, xdg-open elsewhere
 message_style = "rail"                # "rail" (default) or "box"
 
@@ -70,6 +71,7 @@ max_mb = 1024                         # the default
 | `ssh.host` | none | The Mac to run imsg on. Required if `[ssh]` is present. |
 | `ssh.imsg_path` | `/opt/homebrew/bin/imsg` | Where imsg is on that Mac. |
 | `ui.mouse` | `true` | Capture the mouse. `false` leaves it to the terminal. |
+| `ui.vim` | `false` | Enable opt-in modal Vim editing in compose and Vim pane motions. |
 | `ui.open_command` | `open` on macOS, `xdg-open` elsewhere | Program that opens an attachment. |
 | `ui.message_style` | `"rail"` | How consecutive-sender message groups are framed: `"rail"` for a vertical accent rail or `"box"` for a rounded box. |
 | `photos.inline` | `true` | Probe the terminal and show photos inline when supported. `false` skips probing and leaves placeholders only. |
@@ -100,6 +102,8 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | Key | Where | Does |
 |---|---|---|
 | Tab, Shift-Tab | anywhere | Move focus forward or back through list, messages, compose. |
+| Ctrl-N, Ctrl-P | anywhere | Switch directly to the next or previous chat. |
+| Ctrl-K | anywhere | Open the quick-switcher popup to filter and jump to a chat (`Up`/`Down`/`Ctrl-N`/`Ctrl-P` select, `Enter` opens, `Esc` or `Ctrl-K` closes). |
 | Up, Down, k, j | list | Move the chat selection. |
 | Enter | list | Open the chat. Focus goes to compose if you can send, otherwise to the messages. |
 | Up, Down, k, j | messages | Move the message selection. |
@@ -116,7 +120,29 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | q | outside compose | Quit. |
 | Ctrl-C | anywhere | Quit. |
 
-Each chat keeps its own draft. Pasting inserts the text into the open chat's draft and never sends.
+Each chat keeps its own draft. Pasting inserts the text into the open chat's draft (or into the
+quick-switcher filter when it is open) and never sends.
+
+### Vim mode (`[ui].vim = true`)
+
+When `ui.vim = true` is set in `config.toml`, tapback adds Vim pane navigation and modal editing in
+the compose box (displaying `INSERT` or `NORMAL` in the compose border when focused):
+
+| Key | Where | Does |
+|---|---|---|
+| `gg`, `G` | list, messages | Jump to the first/last chat or oldest/newest loaded message. |
+| `Ctrl-D`, `Ctrl-U` | list, messages | Scroll half a page down or up. |
+| `l` / `h` | list / messages | Move focus right to messages or left to the chat list. |
+| `i`, `a` | list, messages | Focus the compose box in Insert mode when the chat can send. |
+| `Esc` | compose (Insert) | Switch from Insert to Normal mode without leaving compose. |
+| `Esc` | compose (Normal) | Cancel a pending operator, or leave compose for messages. |
+| `Enter` | compose (Normal) | Send the draft. |
+| `h`, `j`, `k`, `l`, `w`, `b`, `e`, `0`, `^`, `$`, `gg`, `G` | compose (Normal) | Move within the draft across characters, words, and lines. |
+| `i`, `a`, `I`, `A`, `o`, `O` | compose (Normal) | Enter Insert mode before/after cursor, at line start/end, or on a new line below/above. |
+| `x`, `dd`, `D`, `C`, `dw`, `cw`, `cc`, `r<char>`, `u` | compose (Normal) | Delete, change, replace, and undo edits per draft. |
+
+Existing non-conflicting bindings (`1`–`9`, `e`, `r`, `q`, `Tab`, `Ctrl-J`, `Ctrl-L`, `Ctrl-C`,
+`Ctrl-N`, `Ctrl-P`, `Ctrl-K`) stay active in Vim mode.
 
 On macOS, Option-Enter counts as Alt-Enter only when the terminal sends Option as Meta: "Use Option
 as Meta key" in Terminal.app, the Option key set to Esc+ in iTerm2, `macos-option-as-alt` in

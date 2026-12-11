@@ -361,6 +361,7 @@ fn startup(
     let images = image_backend.clone().map(ImageStore::new);
     let mut app = App::with_images(cli.read_only, config.ui.mouse, images);
     app.message_style = config.ui.message_style;
+    app.vim = config.ui.vim;
     app.imsg_location = Some(imsg_location(&mode));
     Ok(Start {
         options,
@@ -1597,6 +1598,34 @@ mod tests {
         );
         assert!(!final_deletes.contains("d=a") && !final_deletes.contains("d=A"));
         assert!(final_flushes >= 2);
+    }
+
+    #[test]
+    fn startup_wires_ui_vim_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let find = |program: &str| (program == "imsg").then(|| PathBuf::from("/x/bin/imsg"));
+
+        let default_started = start_with_probe(
+            dir.path(),
+            &["--local"],
+            None,
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert!(!default_started.app.vim);
+
+        let vim_started = start_with_probe(
+            dir.path(),
+            &["--local"],
+            Some("[ui]\nvim = true\n"),
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert!(vim_started.app.vim);
     }
 
     #[test]

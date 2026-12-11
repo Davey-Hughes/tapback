@@ -44,6 +44,7 @@ pub enum MessageStyle {
 #[serde(deny_unknown_fields, default)]
 pub struct UiConfig {
     pub mouse: bool,
+    pub vim: bool,
     /// What opens an attachment: a program and its arguments, split on whitespace and run without
     /// a shell, with the file's path added last. `None` uses the platform's own opener.
     pub open_command: Option<String>,
@@ -55,6 +56,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             mouse: true,
+            vim: false,
             open_command: None,
             message_style: MessageStyle::Rail,
         }
@@ -284,6 +286,7 @@ open_command = "xdg-open"
         assert!(config.ssh.is_none());
         assert!(config.ui.mouse);
         assert_eq!(config.ui.message_style, MessageStyle::Rail);
+        assert!(!config.ui.vim);
     }
 
     #[test]
@@ -292,7 +295,15 @@ open_command = "xdg-open"
         let ssh = config.ssh.unwrap();
         assert_eq!(ssh.host, "mac");
         assert_eq!(ssh.imsg_path, "/opt/homebrew/bin/imsg");
+        assert!(!config.ui.vim);
         assert_eq!(config.ui.open_command.as_deref(), Some("xdg-open"));
+    }
+
+    #[test]
+    fn parses_ui_vim() {
+        let config = parse("[ui]\nvim = true\n").unwrap();
+        assert!(config.ui.vim);
+        assert!(config.ui.mouse);
     }
 
     #[test]

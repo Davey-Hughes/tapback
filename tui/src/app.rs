@@ -22,6 +22,45 @@ pub enum Focus {
     Compose,
 }
 
+/// Modal editing mode for the compose pane when `[ui].vim` is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VimMode {
+    #[default]
+    Insert,
+    Normal,
+}
+
+/// First key of a two-key Vim command waiting for its second key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKey {
+    G,
+    D,
+    C,
+    R,
+}
+
+impl PendingKey {
+    #[must_use]
+    pub const fn as_char(self) -> char {
+        match self {
+            Self::G => 'g',
+            Self::D => 'd',
+            Self::C => 'c',
+            Self::R => 'r',
+        }
+    }
+}
+
+/// State of the `Ctrl-K` quick-switcher modal overlay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Switcher {
+    pub query: String,
+    /// Selected index within the filtered matches.
+    pub cursor: usize,
+    /// First match row shown when the list scrolls.
+    pub offset: usize,
+}
+
 /// Where the last frame put what the mouse can hit, and how much of the conversation it showed.
 /// The input side reads it; each frame builds it afresh.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +85,10 @@ pub struct Areas {
     pub newest_on_screen: bool,
     /// The oldest loaded message's first row is on screen.
     pub oldest_on_screen: bool,
+    /// The quick-switcher popup's outer area when open, for click-outside dismissal.
+    pub switcher: Option<Rect>,
+    /// Each match row drawn inside the quick-switcher popup, with its chat's id.
+    pub switcher_rows: Vec<(Rect, i64)>,
 }
 
 /// Status-line activity for opening an attachment or a failed inline preview.
@@ -121,6 +164,18 @@ pub struct App {
     pub(crate) older_asked: Option<MessageKey>,
     /// Per-conversation decoded image store, `None` when inline photos are disabled or unsupported.
     pub(crate) images: Option<ImageStore>,
+    /// Whether opt-in modal Vim motions and compose editing are enabled (`[ui].vim`).
+    pub vim: bool,
+    /// Current Vim mode in the compose pane when `vim` is enabled.
+    pub vim_mode: VimMode,
+    /// Pending first key of a two-key Vim sequence (`g`, `d`, `c`, `r`).
+    pub(crate) pending_key: Option<PendingKey>,
+    /// Preferred character column kept across consecutive `j`/`k` motions in compose Normal mode.
+    pub(crate) vim_desired_col: Option<usize>,
+    /// Whether an undo snapshot has already been saved for the current Insert session.
+    pub(crate) insert_undo_saved: bool,
+    /// Quick-switcher modal overlay (`Ctrl-K`), `None` when closed.
+    pub(crate) switcher: Option<Switcher>,
     pub(crate) quit: bool,
 }
 
@@ -160,7 +215,42 @@ impl App {
             seen_newest: None,
             older_asked: None,
             images,
+            vim: false,
+            vim_mode: VimMode::Insert,
+            pending_key: None,
+            vim_desired_col: None,
+            insert_undo_saved: false,
+            switcher: None,
             quit: false,
+        }
+    }
+
+    /// Clears any in-flight two-key Vim sequence and vertical-motion preferred column.
+    pub(crate) fn clear_vim_pending(&mut self) {
+        self.pending_key = None;
+        self.vim_desired_col = None;
+    }
+
+    /// Chats matching the quick-switcher query (case-insensitive substring of title), in
+    /// `self.chats` order.
+    #[must_use]
+    pub(crate) fn switcher_matches(&self) -> Vec<(usize, &ChatView)> {
+        let Some(switcher) = &self.switcher else {
+            return Vec::new();
+        };
+        let needle = switcher.query.to_lowercase();
+        self.chats
+            .iter()
+            .enumerate()
+            .filter(|(_, chat)| needle.is_empty() || chat.title.to_lowercase().contains(&needle))
+            .collect()
+    }
+
+    /// Re-clamps the quick-switcher cursor after the chat list changes.
+    pub(crate) fn clamp_switcher_cursor(&mut self) {
+        let count = self.switcher_matches().len();
+        if let Some(switcher) = &mut self.switcher {
+            switcher.cursor = switcher.cursor.min(count.saturating_sub(1));
         }
     }
 
@@ -277,6 +367,7 @@ impl App {
         self.chat_cursor = selected
             .and_then(|id| self.chats.iter().position(|chat| chat.id == id))
             .unwrap_or(self.chat_cursor.min(last));
+        self.clamp_switcher_cursor();
     }
 
     /// Keeps the cursor on the same message as older ones load above it. Another chat opens at
@@ -295,6 +386,8 @@ impl App {
                 self.message_cursor = None;
                 self.scroll_from_bottom = 0;
                 self.scroll_anchor = None;
+                self.clear_vim_pending();
+                self.insert_undo_saved = false;
             }
         }
         self.conversation = next;

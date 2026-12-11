@@ -10,14 +10,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Padding};
+use ratatui::widgets::{Block, Clear, Padding};
 use tapback_core::config::MessageStyle;
 use tapback_core::session::{
     AttachmentKind, AttachmentState, Body, ChatView, ConversationView, FailReason, LinkState,
     MessageKey, MessageView, Notice,
 };
 
-use crate::app::{Activity, ActivityState, App, Areas, Focus};
+use crate::app::{Activity, ActivityState, App, Areas, Focus, VimMode};
 use crate::images::{ImageStore, MAX_IMAGE_COLS, PhotoKey, visible_image_rect};
 use crate::wrap::{
     LineKind, META, WrappedLine, cells, cut, graphemes, header_line, line_cells, one_line, size,
@@ -61,6 +61,9 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     draw_conversation(app, frame, messages);
     draw_compose(app, frame, compose_area, compose);
     frame.render_widget(status_line(app, usize::from(status.width)), status);
+    if app.switcher.is_some() {
+        draw_switcher(app, frame);
+    }
 }
 
 /// The chat list's width: three tenths of the window, at least 24 cells or half a narrow window,
@@ -996,9 +999,22 @@ fn lay_out_draft(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usiz
     (rows, (row, to_u16(column)))
 }
 
+fn compose_title(app: &App, focused: bool) -> Option<String> {
+    if !app.vim || !focused {
+        return None;
+    }
+    Some(match app.vim_mode {
+        VimMode::Insert => " INSERT ".to_owned(),
+        VimMode::Normal => match app.pending_key {
+            Some(key) => format!(" NORMAL ({}) ", key.as_char()),
+            None => " NORMAL ".to_owned(),
+        },
+    })
+}
+
 fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
     let focused = app.focus == Focus::Compose;
-    let block = pane(None, focused);
+    let block = pane(compose_title(app, focused), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let height = usize::from(inner.height);
@@ -1017,11 +1033,134 @@ fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
     {
         frame.render_widget(line, row(inner, offset));
     }
-    if focused && let Some((cursor_row, column)) = compose.cursor {
+    if focused
+        && app.switcher.is_none()
+        && let Some((cursor_row, column)) = compose.cursor
+    {
         // A cursor after a full row's last cell would land on the border: it stays on that cell.
         let x = inner.x + column.min(inner.width - 1);
         let y = inner.y + to_u16(cursor_row - first);
         frame.set_cursor_position(Position::new(x, y));
+    }
+}
+
+/// Centered rect for the `Ctrl-K` quick-switcher overlay, clamped so it fits even in tiny screens.
+fn switcher_area(screen: Rect) -> Rect {
+    let width = (screen.width.saturating_mul(3) / 5)
+        .clamp(30, 60)
+        .min(screen.width);
+    let height = (screen.height.saturating_mul(3) / 5)
+        .clamp(8, 16)
+        .min(screen.height);
+    let x = screen.x + screen.width.saturating_sub(width) / 2;
+    let y = screen.y + screen.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
+}
+
+/// Tail of `text` fitting within `width` cells, used so a long search query stays visible at the
+/// typing end.
+fn tail_cells(text: &str, width: usize) -> String {
+    let parts = graphemes(text);
+    let mut used = 0;
+    let mut start = parts.len();
+    for (index, &(_, _, wide)) in parts.iter().enumerate().rev() {
+        if used + wide > width {
+            break;
+        }
+        used += wide;
+        start = index;
+    }
+    parts[start..].iter().map(|&(_, g, _)| g).collect()
+}
+
+fn draw_switcher(app: &mut App, frame: &mut Frame) {
+    let popup = switcher_area(frame.area());
+    app.areas.switcher = Some(popup);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, popup);
+    let block = pane(Some(" Switch Chat ".to_owned()), true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let query = app
+        .switcher
+        .as_ref()
+        .map_or_else(String::new, |s| one_line(&s.query));
+    let width = usize::from(inner.width);
+    let input_rect = row(inner, 0);
+    let cursor_x = if width <= 2 {
+        let shown = cut(&format!("> {query}"), width);
+        frame.render_widget(Line::raw(shown), input_rect);
+        inner.x + inner.width - 1
+    } else if query.is_empty() {
+        let hint = cut("Type to filter…", width - 2);
+        frame.render_widget(
+            Line::from(vec![Span::styled("> ", FOCUSED), Span::styled(hint, HINT)]),
+            input_rect,
+        );
+        inner.x + 2
+    } else {
+        let shown = tail_cells(&query, width - 2);
+        let used = cells(&shown);
+        frame.render_widget(
+            Line::from(vec![Span::styled("> ", FOCUSED), Span::raw(shown)]),
+            input_rect,
+        );
+        inner.x + to_u16(2 + used).min(inner.width - 1)
+    };
+    frame.set_cursor_position(Position::new(cursor_x, inner.y));
+
+    if inner.height < 2 {
+        return;
+    }
+    let list_start = if inner.height >= 3 {
+        frame.render_widget(Line::styled("─".repeat(width), HINT), row(inner, 1));
+        2
+    } else {
+        1
+    };
+    let rows = usize::from(inner.height) - list_start;
+    let matches: Vec<usize> = app
+        .switcher_matches()
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    if matches.is_empty() {
+        frame.render_widget(
+            Line::styled(cut("no matching chats", width), HINT),
+            row(inner, list_start),
+        );
+        return;
+    }
+    let (cursor, offset) = {
+        let switcher = app
+            .switcher
+            .as_mut()
+            .expect("draw_switcher called while switcher is open");
+        let cursor = switcher.cursor.min(matches.len() - 1);
+        let offset = switcher
+            .offset
+            .min(matches.len().saturating_sub(rows))
+            .min(cursor)
+            .max((cursor + 1).saturating_sub(rows));
+        switcher.cursor = cursor;
+        switcher.offset = offset;
+        (cursor, offset)
+    };
+    let now = (app.clock)();
+    for (visible_index, &chat_index) in matches.iter().enumerate().skip(offset).take(rows) {
+        let chat = &app.chats[chat_index];
+        let rect = row(inner, list_start + (visible_index - offset));
+        frame.render_widget(chat_line(chat, width, now, &app.tz), rect);
+        if visible_index == cursor {
+            frame.buffer_mut().set_style(rect, SELECTED);
+        }
+        app.areas.switcher_rows.push((rect, chat.id));
     }
 }
 
@@ -1175,8 +1314,8 @@ mod tests {
         Notice, PreviewState, ReactionCount, ReplyView, SendState,
     };
 
-    use super::{lay_out_draft, list_time, status_line};
-    use crate::app::{App, Focus};
+    use super::{lay_out_draft, list_time, status_line, switcher_area};
+    use crate::app::{App, Focus, PendingKey, Switcher, VimMode};
     use crate::compose::Draft;
     use crate::test_support::{
         app, app_with_images, at, chat, conversation, draw, finish_decodes, message, mine, now,
@@ -2526,6 +2665,53 @@ mod tests {
     }
 
     #[test]
+    fn vim_mode_indicator_in_compose_border() {
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        app.on_session(Event::Conversation(Some(conversation(1, vec![]))));
+        app.focus = Focus::Compose;
+
+        // vim = false: no mode label on compose border.
+        let top_border = |app: &mut App| {
+            let terminal = draw(app, 80, 20);
+            text_in(&terminal, app.areas.compose)[0].clone()
+        };
+        let plain = top_border(&mut app);
+        assert!(
+            !plain.contains("INSERT") && !plain.contains("NORMAL"),
+            "{plain}"
+        );
+
+        // vim = true, unfocused compose: no mode label.
+        app.vim = true;
+        app.focus = Focus::Messages;
+        let unfocused = top_border(&mut app);
+        assert!(
+            !unfocused.contains("INSERT") && !unfocused.contains("NORMAL"),
+            "{unfocused}"
+        );
+
+        // vim = true, focused compose: INSERT, NORMAL, and NORMAL (<pending>).
+        app.focus = Focus::Compose;
+        app.vim_mode = VimMode::Insert;
+        assert!(top_border(&mut app).contains(" INSERT "));
+
+        app.vim_mode = VimMode::Normal;
+        assert!(top_border(&mut app).contains(" NORMAL "));
+
+        for (pending, expected) in [
+            (PendingKey::D, " NORMAL (d) "),
+            (PendingKey::C, " NORMAL (c) "),
+            (PendingKey::R, " NORMAL (r) "),
+            (PendingKey::G, " NORMAL (g) "),
+        ] {
+            app.pending_key = Some(pending);
+            let border = top_border(&mut app);
+            assert!(border.contains(expected), "{pending:?}: {border}");
+        }
+    }
+
+    #[test]
     fn metadata_is_dimmed_while_body_text_and_urls_stand_out() {
         let mut app = app();
         let mut msg = message(1, "check https://example.com/path.");
@@ -2570,5 +2756,77 @@ mod tests {
         let dot_x = area.x + 32;
         assert_eq!(buf[(dot_x, body_y)].symbol(), ".");
         assert!(!buf[(dot_x, body_y)].modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn quick_switcher_renders_overlay_filtering_and_tiny_terminals() {
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        let chats: Vec<_> = (1..=20)
+            .map(|i| chat(i, &format!("Contact {i:02} Example")))
+            .collect();
+        app.on_session(Event::Chats(chats));
+        app.switcher = Some(Switcher::default());
+
+        let terminal = draw(&mut app, 80, 24);
+        let popup = app.areas.switcher.expect("switcher popup area");
+        let rows = text_in(&terminal, popup);
+        assert!(rows[0].contains(" Switch Chat "), "{rows:#?}");
+        assert!(rows[1].contains("> Type to filter"), "{rows:#?}");
+        assert!(
+            rows.iter().any(|r| r.contains("Contact 01 Example")),
+            "{rows:#?}"
+        );
+        assert_eq!(app.areas.switcher_rows[0].1, 1);
+
+        // Filtered query & cursor scrolled down into the list.
+        app.switcher = Some(Switcher {
+            query: "example".to_owned(),
+            cursor: 15,
+            offset: 0,
+        });
+        let terminal = draw(&mut app, 80, 24);
+        let rows = text_in(&terminal, app.areas.switcher.unwrap());
+        assert!(rows[1].contains("> example"), "{rows:#?}");
+        assert!(
+            rows.iter().any(|r| r.contains("Contact 16 Example")),
+            "{rows:#?}"
+        );
+
+        // No matching chats message.
+        app.switcher = Some(Switcher {
+            query: "nomatch".to_owned(),
+            cursor: 0,
+            offset: 0,
+        });
+        let terminal = draw(&mut app, 80, 24);
+        let rows = text_in(&terminal, app.areas.switcher.unwrap());
+        assert!(
+            rows.iter().any(|r| r.contains("no matching chats")),
+            "{rows:#?}"
+        );
+
+        // Very long query tail-truncates cleanly and renders across tiny terminals without panicking.
+        app.switcher = Some(Switcher {
+            query: "a_very_long_search_query_with_emoji_👍_and_more_text_here".to_owned(),
+            cursor: 0,
+            offset: 0,
+        });
+        for width in 0..=45 {
+            for height in 0..=15 {
+                draw(&mut app, width, height);
+            }
+        }
+        // Also exercise tiny terminals when matches are non-empty.
+        app.switcher = Some(Switcher::default());
+        for width in 1..=20 {
+            for height in 1..=8 {
+                draw(&mut app, width, height);
+            }
+        }
+
+        // Huge screen dimensions do not overflow switcher_area.
+        let huge = switcher_area(Rect::new(0, 0, u16::MAX, u16::MAX));
+        assert_eq!((huge.width, huge.height), (60, 16));
     }
 }
