@@ -11,7 +11,7 @@ use tapback_core::session::{
 };
 
 use crate::compose::Draft;
-use crate::images::{DecodeJob, DecodeResult, ImageStore};
+use crate::images::{DecodeJob, DecodeOutcome, DecodeResult, ImageStore};
 
 /// The pane that keys go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,14 +165,34 @@ impl App {
         self.images.is_some()
     }
 
-    pub fn on_image_decoded(&mut self, result: DecodeResult) {
-        let failed = self
-            .images
-            .as_mut()
-            .and_then(|images| images.on_decoded(result));
-        if let Some(((message_id, index), reason)) = failed {
-            self.set_preview_failed(message_id, index, reason);
+    /// Applies a finished background photo decode and reports whether the visible screen changed.
+    pub fn on_image_decoded(&mut self, result: DecodeResult) -> bool {
+        let Some(images) = &mut self.images else {
+            return false;
+        };
+        match images.on_decoded(result) {
+            DecodeOutcome::Ignored => false,
+            DecodeOutcome::Ready { visible } => visible,
+            DecodeOutcome::Failed {
+                key: (message_id, index),
+                reason,
+            } => {
+                self.set_preview_failed(message_id, index, reason);
+                true
+            }
         }
+    }
+
+    pub fn set_terminal_focused(&mut self, focused: bool) {
+        if let Some(images) = &mut self.images {
+            images.set_focused(focused);
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn terminal_focused(&self) -> bool {
+        self.images.as_ref().is_none_or(ImageStore::is_focused)
     }
 
     pub fn retransmit_images(&mut self) {

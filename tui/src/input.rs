@@ -35,8 +35,12 @@ impl App {
                 self.paste(text);
                 Vec::new()
             }
-            Event::FocusGained | Event::Resize(..) => {
-                self.retransmit_images();
+            Event::FocusLost => {
+                self.set_terminal_focused(false);
+                Vec::new()
+            }
+            Event::FocusGained => {
+                self.set_terminal_focused(true);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -1521,49 +1525,79 @@ mod tests {
         let (mut app, backend) = app_with_images();
         app.on_session(SessionEvent::Link(LinkState::Connected));
         app.on_session(SessionEvent::Chats(vec![chat(1, "Avery Example")]));
-        let mut msg = message(10, "photo");
-        let mut att = photo("a.jpg");
-        att.preview = PreviewState::Ready(PathBuf::from("/tmp/a.jpg"));
-        msg.attachments = vec![att];
-        open(&mut app, 1, vec![msg]);
+        let mut msg1 = message(10, "photo one");
+        let mut att1 = photo("a.jpg");
+        att1.preview = PreviewState::Ready(PathBuf::from("/tmp/a.jpg"));
+        msg1.attachments = vec![att1];
+        open(&mut app, 1, vec![msg1.clone()]);
 
-        // Decode and draw once so the image has been transmitted.
+        // Decode and draw once while focused so photo 1 has been transmitted.
         finish_decodes(&mut app, &backend);
         draw(&mut app, 100, 25);
         assert_eq!(app.take_decode_jobs(), []);
         assert_eq!(app.take_kitty_deletes(), None);
         assert!(!app.take_clear_screen());
 
-        // FocusGained retransmits and emits kitty deletes.
+        // FocusLost -> FocusGained with no new transmits does 0 deletes and 0 re-decodes.
+        assert_eq!(app.on_input(&Event::FocusLost), []);
+        assert!(!app.terminal_focused());
+        assert_eq!(app.on_input(&Event::FocusGained), []);
+        assert!(app.terminal_focused());
+        assert_eq!(app.take_decode_jobs(), []);
+        assert_eq!(app.take_kitty_deletes(), None);
+        assert!(!app.take_clear_screen());
+
+        // Resize without width change does 0 deletes and 0 re-decodes.
+        assert_eq!(app.on_input(&Event::Resize(100, 26)), []);
+        draw(&mut app, 100, 26);
+        assert_eq!(app.take_decode_jobs(), []);
+        assert_eq!(app.take_kitty_deletes(), None);
+        assert!(!app.take_clear_screen());
+
+        // FocusLost -> second photo arrives and transmits while unfocused -> FocusGained
+        // retransmits ONLY photo 2, leaving photo 1 untouched.
+        assert_eq!(app.on_input(&Event::FocusLost), []);
+        let mut msg2 = message(11, "photo two");
+        let mut att2 = photo("b.jpg");
+        att2.preview = PreviewState::Ready(PathBuf::from("/tmp/b.jpg"));
+        msg2.attachments = vec![att2];
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![msg1, msg2],
+        ))));
+        draw(&mut app, 100, 25);
+        finish_decodes(&mut app, &backend);
+        draw(&mut app, 100, 25);
+        assert_eq!(app.take_kitty_deletes(), None);
+
         assert_eq!(app.on_input(&Event::FocusGained), []);
         let jobs = app.take_decode_jobs();
         assert_eq!(jobs.len(), 1);
-        assert!(app.take_kitty_deletes().is_some());
+        assert_eq!(jobs[0].key, (11, 0));
+        assert_eq!(
+            app.take_kitty_deletes(),
+            crate::images::kitty_delete_sequence(&[2], false)
+        );
         assert!(!app.take_clear_screen());
 
-        // Re-decode & draw, then Resize retransmits and emits kitty deletes.
         finish_jobs(&mut app, &backend, jobs);
         draw(&mut app, 100, 25);
-        assert_eq!(app.on_input(&Event::Resize(100, 26)), []);
-        assert_eq!(app.take_decode_jobs().len(), 1);
-        assert!(app.take_kitty_deletes().is_some());
-        assert!(!app.take_clear_screen());
 
-        // Ctrl-L retransmits, emits kitty deletes, and sets clear_screen in every focus.
+        // Ctrl-L forces a full retransmit of all photos, emits kitty deletes, and sets
+        // clear_screen in every focus.
         let ctrl_l = with(KeyCode::Char('l'), KeyModifiers::CONTROL);
         for focus in [Focus::List, Focus::Messages, Focus::Compose] {
             app.focus = focus;
             if focus == Focus::Compose {
                 typed(&mut app, "hi");
             }
-            // Queue a decode and draw before Ctrl-L so a transmitted kitty ID exists.
             app.retransmit_images();
             finish_decodes(&mut app, &backend);
             draw(&mut app, 100, 25);
             let _ = app.take_kitty_deletes();
 
             assert_eq!(app.on_input(&ctrl_l), [], "{focus:?}");
-            assert_eq!(app.take_decode_jobs().len(), 1, "{focus:?}");
+            assert_eq!(app.take_decode_jobs().len(), 2, "{focus:?}");
             assert!(app.take_kitty_deletes().is_some(), "{focus:?}");
             assert!(app.take_clear_screen(), "{focus:?}");
             assert!(!app.take_clear_screen(), "{focus:?}");

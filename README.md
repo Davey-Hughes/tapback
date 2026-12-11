@@ -156,10 +156,11 @@ keeping scrolled-up views anchored while photos above or below load.
   viewer.
 - **tmux.** At startup inside tmux, tapback temporarily sets `allow-passthrough` on its own pane
   only, probes the outer terminal, and restores that pane's previous setting on exit (including on
-  panic). Set `photos.inline = false` in `config.toml` to avoid touching tmux at all. Because
-  switching tmux panes or windows can clear drawn graphics without resizing the pane, add
-  `set -s focus-events on` to `~/.tmux.conf` so returning to tapback's pane redraws inline photos;
-  press `Ctrl-L` anywhere to clear the screen and redraw them at any time.
+  panic). Set `photos.inline = false` in `config.toml` to avoid touching tmux at all. Add
+  `set -s focus-events on` to `~/.tmux.conf` so tapback can detect photos that arrived while its
+  pane was unfocused and retransmit only those on return without re-decoding already-shown photos;
+  press `Ctrl-L` anywhere to clear the screen and reload all inline photos (for example, after
+  reattaching tmux in a new terminal window).
 
 ## Sending
 

@@ -220,6 +220,9 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
+        if let Some(images) = &mut app.images {
+            images.set_visible(std::iter::empty());
+        }
         return;
     }
     if let Some(images) = &mut app.images {
@@ -336,6 +339,7 @@ fn draw_photos(
     let Ok(top_offset) = isize::try_from(first_y.saturating_sub(inner.y)) else {
         return;
     };
+    let mut visible = Vec::new();
     for slot in photos {
         if slot.rows.end <= top || slot.rows.start >= bottom {
             continue;
@@ -351,10 +355,12 @@ fn draw_photos(
             continue;
         };
         if let Some(rect) = visible_image_rect(inner, (x, rel_y), slot.size, buf_area) {
+            visible.push(slot.key);
             images.render(slot.key, inner, (x, rel_y), frame.buffer_mut());
             app.areas.photos.push((rect, slot.key.0, slot.key.1));
         }
     }
+    images.set_visible(visible);
 }
 
 /// The scroll that puts the rows `span` on screen, or its first rows when it is taller than the

@@ -10,12 +10,14 @@ mod tmux;
 mod ui;
 mod wrap;
 
+use std::cell::Cell;
 use std::ffi::OsStr;
-use std::io::{self, Write, stdout};
+use std::io::{self, BufWriter, Stdout, Write, stdout};
 use std::iter;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,13 +25,17 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use ratatui::backend::Backend;
+use ratatui::Terminal;
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self as terminal_event, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
     EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event as TermEvent,
 };
-use ratatui::crossterm::execute;
-use ratatui::{DefaultTerminal, Terminal};
+use ratatui::crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode,
+};
+use ratatui::crossterm::{execute, queue};
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use tapback_core::config::{self, Mode, Overrides, Platform};
@@ -103,6 +109,108 @@ enum Stop {
     Ended(Option<String>),
 }
 
+/// Outcome of handling one loop input.
+enum Feed {
+    /// Stop the window loop.
+    Stop(Stop),
+    /// The visible state may have changed and needs a frame draw.
+    Redraw,
+    /// State updated off-screen or input was stale; no frame draw needed.
+    NoRedraw,
+}
+
+/// Shared flag that defers intermediate backend flushes while a synchronized frame is staged.
+#[derive(Clone, Default)]
+struct FrameGate(Rc<Cell<bool>>);
+
+impl FrameGate {
+    fn set(&self, buffering: bool) {
+        self.0.set(buffering);
+    }
+
+    fn is_buffering(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// Buffers terminal writes through `BufWriter` and stages an entire synchronized frame so cursor
+/// hide/show, clears, cell diffs, and Kitty deletes reach the terminal in one flush per frame.
+struct FrameBuffer<W: Write> {
+    writer: BufWriter<W>,
+    staging: Vec<u8>,
+    gate: FrameGate,
+}
+
+impl<W: Write> FrameBuffer<W> {
+    fn pair(writer: W) -> (Self, CrosstermFrameSync) {
+        let gate = FrameGate::default();
+        let buffer = Self {
+            writer: BufWriter::new(writer),
+            staging: Vec::new(),
+            gate: gate.clone(),
+        };
+        (buffer, CrosstermFrameSync { gate })
+    }
+}
+
+impl<W: Write> Write for FrameBuffer<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.gate.is_buffering() {
+            self.staging.extend_from_slice(buf);
+            Ok(buf.len())
+        } else {
+            self.writer.write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.gate.is_buffering() {
+            return Ok(());
+        }
+        if !self.staging.is_empty() {
+            let result = self.writer.write_all(&self.staging);
+            self.staging.clear();
+            result?;
+        }
+        self.writer.flush()
+    }
+}
+
+/// Coordinates DEC 2026 synchronized output framing and raw Kitty delete escapes with a `Backend`.
+trait FrameSync<B: Backend> {
+    fn begin_frame(&mut self, backend: &mut B) -> Result<(), B::Error>;
+    fn write_escape(&mut self, backend: &mut B, seq: &str) -> Result<(), B::Error>;
+    fn end_frame(&mut self, backend: &mut B) -> Result<(), B::Error>;
+}
+
+struct CrosstermFrameSync {
+    gate: FrameGate,
+}
+
+impl<W: Write> FrameSync<CrosstermBackend<FrameBuffer<W>>> for CrosstermFrameSync {
+    fn begin_frame(&mut self, backend: &mut CrosstermBackend<FrameBuffer<W>>) -> io::Result<()> {
+        self.gate.set(true);
+        queue!(backend, BeginSynchronizedUpdate)
+    }
+
+    fn write_escape(
+        &mut self,
+        backend: &mut CrosstermBackend<FrameBuffer<W>>,
+        seq: &str,
+    ) -> io::Result<()> {
+        backend.write_all(seq.as_bytes())
+    }
+
+    fn end_frame(&mut self, backend: &mut CrosstermBackend<FrameBuffer<W>>) -> io::Result<()> {
+        let ended = queue!(backend, EndSynchronizedUpdate);
+        self.gate.set(false);
+        let flushed = Write::flush(backend);
+        ended.and(flushed)
+    }
+}
+
+type AppTerminal = Terminal<CrosstermBackend<FrameBuffer<Stdout>>>;
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let path_var = std::env::var_os("PATH");
@@ -128,9 +236,9 @@ fn main() -> ExitCode {
         Err(error) => return fail(&error, 2),
     };
     let session = Arc::new(Session::open(options));
-    let mut terminal =
+    let (mut terminal, mut frame_sync) =
         match open_terminal(app.mouse, app.images_enabled(), tmux_guard.restore_handle()) {
-            Ok(terminal) => terminal,
+            Ok(opened) => opened,
             Err(error) => {
                 close_terminal();
                 drop(tmux_guard);
@@ -157,7 +265,7 @@ fn main() -> ExitCode {
         &inputs,
         &session,
         image_jobs.as_ref(),
-        &mut stdout(),
+        &mut frame_sync,
     );
     drop(image_jobs);
     close_terminal();
@@ -174,6 +282,17 @@ fn fail(message: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Terminal probe options for inline images: enables zlib Kitty compression (`o=z`) to shrink
+/// passthrough bursts while leaving shared-memory probing off so discarded decodes never leak
+/// `/dev/shm` files.
+fn query_stdio_options() -> QueryStdioOptions {
+    QueryStdioOptions {
+        timeout_ms: QUERY_TIMEOUT_MS,
+        kitty_compression: true,
+        ..Default::default()
+    }
+}
+
 /// Queries the terminal once before entering raw mode to decide whether inline photos are
 /// supported.
 fn probe_terminal(inline: bool) -> (Option<Arc<dyn ImageBackend>>, TmuxGuard) {
@@ -182,10 +301,7 @@ fn probe_terminal(inline: bool) -> (Option<Arc<dyn ImageBackend>>, TmuxGuard) {
     }
     let env = TmuxEnv::from_env();
     let (probe_result, guard) = tmux::probe_with_passthrough(Arc::new(CommandTmux), &env, || {
-        Picker::from_query_stdio_with_options(QueryStdioOptions {
-            timeout_ms: QUERY_TIMEOUT_MS,
-            ..Default::default()
-        })
+        Picker::from_query_stdio_with_options(query_stdio_options())
     });
     match probe_result {
         Ok(picker)
@@ -298,21 +414,24 @@ fn open_terminal(
     mouse: bool,
     focus_events: bool,
     restore_tmux: Arc<dyn Fn() + Send + Sync>,
-) -> io::Result<DefaultTerminal> {
-    let terminal = ratatui::try_init()?;
+) -> io::Result<(AppTerminal, CrosstermFrameSync)> {
     hook_panics(restore_tmux);
-    execute!(stdout(), EnableBracketedPaste)?;
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     if mouse {
         execute!(stdout(), EnableMouseCapture)?;
     }
     if focus_events {
         execute!(stdout(), EnableFocusChange)?;
     }
-    Ok(terminal)
+    let (frame_buf, sync) = FrameBuffer::pair(stdout());
+    let terminal = Terminal::new(CrosstermBackend::new(frame_buf))?;
+    Ok((terminal, sync))
 }
 
-/// Gives the terminal back. Focus, mouse reports and bracketed paste are turned off first: a
-/// shell left with them on prints escape codes for every focus change, click and paste.
+/// Gives the terminal back. Synchronized output, cursor visibility, focus, mouse reports and
+/// bracketed paste are restored first: a shell left with them on prints escape codes for every
+/// focus change, click and paste.
 fn close_terminal() {
     release_input();
     ratatui::restore();
@@ -323,25 +442,26 @@ fn release_input() {
     // and there is nothing better to do on the way out.
     let _ = execute!(
         stdout(),
+        EndSynchronizedUpdate,
+        Show,
         DisableFocusChange,
         DisableMouseCapture,
         DisableBracketedPaste
     );
 }
 
-/// For a panic on the window's thread, which ends tapback, the hook releases input reporting,
-/// restores tmux `allow-passthrough` if modified, and then runs the hook `try_init` installed,
-/// which restores the screen and prints the panic. A panic on any other thread prints nothing,
-/// since that would draw over the window. Of those, the session's thread, attachment copier,
-/// preview converter, and image decoder catch their panics and report them, and the terminal's
-/// reader reports its own end to the loop; any other thread's panic shows only through the
-/// channels it leaves behind.
+/// For a panic on the window's thread, which ends tapback, the hook restores the terminal and
+/// input modes, restores tmux `allow-passthrough` if modified, and then runs the previous panic
+/// hook to print the panic. A panic on any other thread prints nothing, since that would draw
+/// over the window. Of those, the session's thread, attachment copier, preview converter, and
+/// image decoder catch their panics and report them, and the terminal's reader reports its own
+/// end to the loop; any other thread's panic shows only through the channels it leaves behind.
 fn hook_panics(restore_tmux: Arc<dyn Fn() + Send + Sync>) {
     let restore = panic::take_hook();
     let window = thread::current().id();
     panic::set_hook(Box::new(move |info| {
         on_window_thread(window, || {
-            release_input();
+            close_terminal();
             restore_tmux();
             restore(info);
         });
@@ -448,12 +568,13 @@ fn run<B: Backend>(
     inputs: &Receiver<Input>,
     session: &Session,
     image_jobs: Option<&Sender<DecodeJob>>,
-    delete_writer: &mut impl Write,
+    frame_sync: &mut impl FrameSync<B>,
 ) -> Result<Option<String>, B::Error> {
-    let stopped = window(terminal, app, inputs, session, image_jobs, delete_writer);
+    let stopped = window(terminal, app, inputs, session, image_jobs, frame_sync);
     session.close();
     app.close_images();
-    flush_kitty_deletes(app, delete_writer);
+    let _ = write_kitty_deletes(terminal.backend_mut(), app, frame_sync);
+    let _ = terminal.backend_mut().flush();
     Ok(match stopped? {
         Stop::Ended(fatal) => fatal,
         Stop::Quit => wait_for_end(inputs),
@@ -467,15 +588,10 @@ fn window<B: Backend>(
     inputs: &Receiver<Input>,
     session: &Session,
     image_jobs: Option<&Sender<DecodeJob>>,
-    delete_writer: &mut impl Write,
+    frame_sync: &mut impl FrameSync<B>,
 ) -> Result<Stop, B::Error> {
     loop {
-        flush_kitty_deletes(app, delete_writer);
-        if app.take_clear_screen() {
-            terminal.clear()?;
-        }
-        terminal.draw(|frame| ui::render(app, frame))?;
-        flush_kitty_deletes(app, delete_writer);
+        draw_frame(terminal, app, frame_sync)?;
         if let Some(worker) = image_jobs {
             for job in app.take_decode_jobs() {
                 let _ = worker.send(job);
@@ -485,40 +601,84 @@ fn window<B: Backend>(
         for action in app.after_draw() {
             session.send(action);
         }
-        let Ok(first) = inputs.recv() else {
-            return Ok(Stop::Quit);
-        };
-        // Whatever else is queued goes in before the next frame, so a burst draws once.
-        for input in iter::once(first).chain(inputs.try_iter()) {
-            if let Some(stop) = feed(app, input, session) {
-                return Ok(stop);
+        loop {
+            let Ok(first) = inputs.recv() else {
+                return Ok(Stop::Quit);
+            };
+            // Whatever else is queued goes in before the next frame, so a burst draws once.
+            let mut redraw = false;
+            for input in iter::once(first).chain(inputs.try_iter()) {
+                match feed(app, input, session) {
+                    Feed::Stop(stop) => return Ok(stop),
+                    Feed::Redraw => redraw = true,
+                    Feed::NoRedraw => {}
+                }
+            }
+            if redraw {
+                break;
             }
         }
     }
 }
 
-fn flush_kitty_deletes(app: &mut App, writer: &mut impl Write) {
-    if let Some(seq) = app.take_kitty_deletes() {
-        let _ = writer.write_all(seq.as_bytes());
-        let _ = writer.flush();
-    }
+/// Draws one synchronized frame: hides the cursor so repaints never flash it sweeping from
+/// `(0, 0)`, emits pending Kitty deletes, optionally clears, draws the UI, emits any deletes
+/// queued during layout (such as width narrowing), and flushes once after `EndSynchronizedUpdate`.
+fn draw_frame<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    frame_sync: &mut impl FrameSync<B>,
+) -> Result<(), B::Error> {
+    frame_sync.begin_frame(terminal.backend_mut())?;
+    let outcome = (|| -> Result<(), B::Error> {
+        terminal.hide_cursor()?;
+        write_kitty_deletes(terminal.backend_mut(), app, frame_sync)?;
+        if app.take_clear_screen() {
+            terminal.clear()?;
+        }
+        terminal.draw(|frame| ui::render(app, frame))?;
+        write_kitty_deletes(terminal.backend_mut(), app, frame_sync)?;
+        Ok(())
+    })();
+    let ended = frame_sync.end_frame(terminal.backend_mut());
+    outcome.and(ended)
 }
 
-/// Hands one input to the window, and what it asks for to the session. Says why to stop, once
-/// the loop should.
-fn feed(app: &mut App, input: Input, session: &Session) -> Option<Stop> {
-    match input {
-        Input::Session(Event::Ended { fatal }) => return Some(Stop::Ended(fatal)),
-        Input::Session(event) => app.on_session(event),
+fn write_kitty_deletes<B: Backend>(
+    backend: &mut B,
+    app: &mut App,
+    frame_sync: &mut impl FrameSync<B>,
+) -> Result<(), B::Error> {
+    if let Some(seq) = app.take_kitty_deletes() {
+        frame_sync.write_escape(backend, &seq)?;
+    }
+    Ok(())
+}
+
+/// Hands one input to the window, and what it asks for to the session.
+fn feed(app: &mut App, input: Input, session: &Session) -> Feed {
+    let redraw = match input {
+        Input::Session(Event::Ended { fatal }) => return Feed::Stop(Stop::Ended(fatal)),
+        Input::Session(event) => {
+            app.on_session(event);
+            true
+        }
         Input::Terminal(event) => {
             for action in app.on_input(&event) {
                 session.send(action);
             }
+            true
         }
-        Input::TerminalEnded(why) => return Some(Stop::Ended(Some(why))),
+        Input::TerminalEnded(why) => return Feed::Stop(Stop::Ended(Some(why))),
         Input::ImageDecoded(result) => app.on_image_decoded(result),
+    };
+    if app.should_quit() {
+        Feed::Stop(Stop::Quit)
+    } else if redraw {
+        Feed::Redraw
+    } else {
+        Feed::NoRedraw
     }
-    app.should_quit().then_some(Stop::Quit)
 }
 
 /// Waits for the `Ended` that closing the session sent, and returns its reason: the session can
@@ -598,6 +758,24 @@ mod tests {
     /// keyboard: `user` sees each event before the window does and returns the keys pressed in
     /// answer, which reach the window right behind that event. When the session has not ended
     /// within `WAIT`, the window's inputs end and the test fails instead of hanging.
+    struct WriterFrameSync<'a, W: Write>(&'a mut W);
+
+    impl<B: Backend, W: Write> FrameSync<B> for WriterFrameSync<'_, W> {
+        fn begin_frame(&mut self, _backend: &mut B) -> Result<(), B::Error> {
+            Ok(())
+        }
+
+        fn write_escape(&mut self, _backend: &mut B, seq: &str) -> Result<(), B::Error> {
+            let _ = self.0.write_all(seq.as_bytes());
+            let _ = self.0.flush();
+            Ok(())
+        }
+
+        fn end_frame(&mut self, _backend: &mut B) -> Result<(), B::Error> {
+            Ok(())
+        }
+    }
+
     fn drive(
         session: &Arc<Session>,
         app: &mut App,
@@ -631,7 +809,16 @@ mod tests {
             }
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let fatal = run(&mut terminal, app, &inputs, session, None, &mut io::sink()).unwrap();
+        let mut sink = io::sink();
+        let fatal = run(
+            &mut terminal,
+            app,
+            &inputs,
+            session,
+            None,
+            &mut WriterFrameSync(&mut sink),
+        )
+        .unwrap();
         relay.join().expect("the session ended in time");
         forwarder.join().unwrap();
         (fatal, terminal)
@@ -734,13 +921,14 @@ mod tests {
         let (to_window, inputs) = mpsc::channel();
         drop(to_window);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut sink = io::sink();
         let fatal = run(
             &mut terminal,
             &mut app(),
             &inputs,
             &session,
             None,
-            &mut io::sink(),
+            &mut WriterFrameSync(&mut sink),
         )
         .unwrap();
         assert_eq!(fatal, None);
@@ -892,13 +1080,14 @@ mod tests {
         // below rather than hang.
         drop(to_window);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut sink = io::sink();
         let fatal = run(
             &mut terminal,
             &mut app(),
             &inputs,
             &session,
             None,
-            &mut io::sink(),
+            &mut WriterFrameSync(&mut sink),
         )
         .unwrap();
         assert_eq!(
@@ -1289,16 +1478,36 @@ mod tests {
         assert!(joined.contains("Here is the menu"), "{joined}");
         assert_eq!(observed_deletes.snapshot().0, "");
 
+        // Ordinary focus lost -> focus gained with no new transmissions does 0 deletes and 0
+        // re-decodes.
+        to_window
+            .send(Input::Terminal(TermEvent::FocusLost))
+            .unwrap();
+        wait_draw(draw_rx, "focus lost draw", |lines, _| {
+            lines.iter().any(|row| row.contains('▓'))
+        });
         to_window
             .send(Input::Terminal(TermEvent::FocusGained))
             .unwrap();
-        wait_draw(draw_rx, "focus gained retransmit", |lines, _| {
-            lines.iter().any(|row| row.contains('▓')) && observed_backend.prepare_calls().len() == 2
-        });
-        let (after_focus, focus_flushes) = observed_deletes.snapshot();
-        assert_eq!(after_focus, kitty_delete_sequence(&[1], false).unwrap());
-        assert!(focus_flushes >= 1);
+        wait_draw(
+            draw_rx,
+            "focus gained without unfocused transmits",
+            |lines, _| lines.iter().any(|row| row.contains('▓')),
+        );
+        assert_eq!(observed_backend.prepare_calls().len(), 1);
+        assert_eq!(observed_deletes.snapshot().0, "");
 
+        // Resize without width change also does 0 deletes and 0 re-decodes.
+        to_window
+            .send(Input::Terminal(TermEvent::Resize(100, 30)))
+            .unwrap();
+        wait_draw(draw_rx, "same-width resize draw", |lines, _| {
+            lines.iter().any(|row| row.contains('▓'))
+        });
+        assert_eq!(observed_backend.prepare_calls().len(), 1);
+        assert_eq!(observed_deletes.snapshot().0, "");
+
+        // Ctrl-L forces a full clear and retransmit.
         let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
         to_window
             .send(Input::Terminal(TermEvent::Key(ctrl_l)))
@@ -1306,11 +1515,11 @@ mod tests {
         wait_draw(draw_rx, "ctrl-l retransmit and clear", |lines, clears| {
             clears == 1
                 && lines.iter().any(|row| row.contains('▓'))
-                && observed_backend.prepare_calls().len() == 3
+                && observed_backend.prepare_calls().len() == 2
         });
         let (after_ctrl_l, ctrl_l_flushes) = observed_deletes.snapshot();
-        assert_eq!(after_ctrl_l, kitty_delete_sequence(&[1, 2], false).unwrap());
-        assert!(ctrl_l_flushes >= 2);
+        assert_eq!(after_ctrl_l, kitty_delete_sequence(&[1], false).unwrap());
+        assert!(ctrl_l_flushes >= 1);
 
         to_window
             .send(Input::Terminal(TermEvent::Key(ctrl_c())))
@@ -1372,7 +1581,7 @@ mod tests {
             &inputs,
             &session,
             Some(&image_jobs),
-            &mut delete_sink,
+            &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();
         drop(image_jobs);
@@ -1383,10 +1592,10 @@ mod tests {
         let (final_deletes, final_flushes) = delete_sink.snapshot();
         assert_eq!(
             final_deletes,
-            kitty_delete_sequence(&[1, 2, 3], false).unwrap()
+            kitty_delete_sequence(&[1, 2], false).unwrap()
         );
         assert!(!final_deletes.contains("d=a") && !final_deletes.contains("d=A"));
-        assert!(final_flushes >= 3);
+        assert!(final_flushes >= 2);
     }
 
     #[test]
@@ -1451,6 +1660,14 @@ mod tests {
         let (backend, guard) = probe_terminal(false);
         assert!(backend.is_none());
         drop(guard);
+    }
+
+    #[test]
+    fn query_stdio_options_enables_kitty_compression_without_shm() {
+        let opts = query_stdio_options();
+        assert_eq!(opts.timeout_ms, QUERY_TIMEOUT_MS);
+        assert!(opts.kitty_compression);
+        assert!(opts.kitty_shared_memory_object.is_none());
     }
 
     #[test]
@@ -1612,9 +1829,430 @@ mod tests {
             &inputs,
             &session,
             Some(&job_tx),
-            &mut delete_sink,
+            &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();
+        driver.join().unwrap();
+        assert_eq!(fatal, None);
+    }
+
+    /// Test-only `CrosstermBackend` wrapper with a fixed size so fullscreen `Terminal::new` and
+    /// `Terminal::clear` run against `FrameBuffer` without touching a real TTY.
+    struct FixedSizeCrossterm<W: Write> {
+        inner: CrosstermBackend<FrameBuffer<W>>,
+        size: Size,
+    }
+
+    impl<W: Write> Backend for FixedSizeCrossterm<W> {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Ok(Position::ORIGIN)
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            self.inner.clear_region(clear_type)
+        }
+
+        fn append_lines(&mut self, line_count: u16) -> io::Result<()> {
+            self.inner.append_lines(line_count)
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            Ok(self.size)
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            Ok(WindowSize {
+                columns_rows: self.size,
+                pixels: Size::new(0, 0),
+            })
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Backend::flush(&mut self.inner)
+        }
+    }
+
+    impl<W: Write> FrameSync<FixedSizeCrossterm<W>> for CrosstermFrameSync {
+        fn begin_frame(&mut self, backend: &mut FixedSizeCrossterm<W>) -> io::Result<()> {
+            FrameSync::begin_frame(self, &mut backend.inner)
+        }
+
+        fn write_escape(
+            &mut self,
+            backend: &mut FixedSizeCrossterm<W>,
+            seq: &str,
+        ) -> io::Result<()> {
+            FrameSync::write_escape(self, &mut backend.inner, seq)
+        }
+
+        fn end_frame(&mut self, backend: &mut FixedSizeCrossterm<W>) -> io::Result<()> {
+            FrameSync::end_frame(self, &mut backend.inner)
+        }
+    }
+
+    #[test]
+    fn synchronized_frame_buffers_output_hides_cursor_and_flushes_once() {
+        let (mut app, backend) = crate::test_support::app_with_images();
+        app.on_session(Event::Link(tapback_core::session::LinkState::Connected));
+        app.on_session(Event::Chats(vec![crate::test_support::chat(
+            1,
+            "Alex Example",
+        )]));
+        let mut att = crate::test_support::photo("sync.jpg");
+        att.preview =
+            tapback_core::session::PreviewState::Ready(PathBuf::from("/tmp/sync-photo.jpg"));
+        let mut msg = crate::test_support::message(10, "hello");
+        msg.attachments.push(att);
+        app.on_session(Event::Conversation(Some(
+            crate::test_support::conversation(1, vec![msg]),
+        )));
+        app.focus = crate::app::Focus::Compose;
+
+        let writer = SharedWriter::default();
+        let (frame_buf, mut sync) = FrameBuffer::pair(writer.clone());
+        let mut terminal = Terminal::new(FixedSizeCrossterm {
+            inner: CrosstermBackend::new(frame_buf),
+            size: Size::new(80, 24),
+        })
+        .unwrap();
+
+        // First frame draws with Compose focused: cursor is hidden before drawing, restored before
+        // EndSynchronizedUpdate, and flushed exactly once.
+        draw_frame(&mut terminal, &mut app, &mut sync).unwrap();
+        let (first_bytes, first_flushes) = writer.snapshot();
+        assert_eq!(first_flushes, 1);
+        assert!(
+            first_bytes.starts_with("\x1b[?2026h"),
+            "missing BeginSynchronizedUpdate: {first_bytes:?}"
+        );
+        assert!(
+            first_bytes.ends_with("\x1b[?2026l"),
+            "missing EndSynchronizedUpdate: {first_bytes:?}"
+        );
+        let hide_pos = first_bytes.find("\x1b[?25l").expect("cursor hide");
+        let show_pos = first_bytes.rfind("\x1b[?25h").expect("cursor show");
+        let begin_pos = first_bytes.find("\x1b[?2026h").unwrap();
+        let end_pos = first_bytes.rfind("\x1b[?2026l").unwrap();
+        assert!(begin_pos < hide_pos && hide_pos < show_pos && show_pos < end_pos);
+
+        // Decode, render so the image gets a Kitty ID, then force clear + retransmit:
+        // Kitty delete + clear + diff all land inside a single `?2026h`..`?2026l` flush.
+        crate::test_support::finish_decodes(&mut app, &backend);
+        draw_frame(&mut terminal, &mut app, &mut sync).unwrap();
+        assert_eq!(writer.snapshot().1, 2);
+
+        app.retransmit_images();
+        app.clear_screen = true;
+        let offset = writer.snapshot().0.len();
+        draw_frame(&mut terminal, &mut app, &mut sync).unwrap();
+        let (all_bytes, flushes) = writer.snapshot();
+        assert_eq!(flushes, 3);
+        let frame3 = &all_bytes[offset..];
+        let delete_seq = kitty_delete_sequence(&[1], false).unwrap();
+        let begin3 = frame3.find("\x1b[?2026h").expect("frame3 begin");
+        let hide3 = frame3.find("\x1b[?25l").expect("frame3 hide");
+        let del3 = frame3.find(&delete_seq).expect("frame3 kitty delete");
+        let clear3 = frame3.find("\x1b[2J").expect("frame3 clear");
+        let end3 = frame3.rfind("\x1b[?2026l").expect("frame3 end");
+        assert!(begin3 < hide3 && hide3 < del3 && del3 < clear3 && clear3 < end3);
+
+        // Outside a frame (shutdown path), direct writes pass through BufWriter and flush cleanly.
+        app.close_images();
+        write_kitty_deletes(terminal.backend_mut(), &mut app, &mut sync).unwrap();
+        Backend::flush(terminal.backend_mut()).unwrap();
+        assert_eq!(writer.snapshot().1, 4);
+    }
+
+    fn drive_offscreen_decode_scenario(
+        draw_rx: &Receiver<(Vec<String>, usize)>,
+        job_rx: &Receiver<DecodeJob>,
+        to_window: &Sender<Input>,
+        backend: &FakeImageBackend,
+    ) {
+        wait_draw(draw_rx, "initial empty frame", |_, _| true);
+
+        // Build a chat with 6 photo messages; at height 20 only the newest message(s) fit.
+        let messages: Vec<_> = (1..=6)
+            .map(|id| {
+                let mut att = crate::test_support::photo(&format!("p{id}.jpg"));
+                att.preview = tapback_core::session::PreviewState::Ready(PathBuf::from(format!(
+                    "/tmp/p{id}.jpg"
+                )));
+                let mut m = crate::test_support::message(id, &format!("msg {id}"));
+                m.attachments.push(att);
+                m
+            })
+            .collect();
+        to_window
+            .send(Input::Session(Event::Conversation(Some(
+                crate::test_support::conversation(1, messages),
+            ))))
+            .unwrap();
+        wait_draw(draw_rx, "conversation drawn", |lines, _| {
+            lines.iter().any(|row| row.contains("msg 6"))
+        });
+
+        // Only visible photos are queued, ordered newest-first.
+        let first_job = job_rx.recv_timeout(WAIT).expect("newest visible job");
+        assert_eq!(first_job.key, (6, 0));
+        let mut initial_jobs = vec![first_job];
+        while let Ok(job) = job_rx.try_recv() {
+            initial_jobs.push(job);
+        }
+        assert!(
+            initial_jobs.iter().all(|j| j.key.0 >= 4),
+            "off-screen older photos must not be queued on open: {initial_jobs:?}"
+        );
+        let keys: Vec<_> = initial_jobs.iter().map(|j| j.key.0).collect();
+        assert!(keys.windows(2).all(|w| w[0] >= w[1]), "{keys:?}");
+
+        // Scroll up to the oldest messages so message 6 moves off-screen.
+        for _ in 0..8 {
+            to_window
+                .send(Input::Terminal(TermEvent::Key(press(KeyCode::PageUp))))
+                .unwrap();
+        }
+        wait_draw(draw_rx, "scrolled to oldest", |lines, _| {
+            lines.iter().any(|row| row.contains("msg 1"))
+        });
+        while draw_rx.try_recv().is_ok() {}
+        let scrolled_job = job_rx.recv_timeout(WAIT).expect("scrolled visible job");
+
+        // Deliver a stale-generation decode AND the now-off-screen message 6 decode:
+        // neither should trigger a redraw.
+        let stale = backend
+            .prepare(&initial_jobs[0].path, initial_jobs[0].target)
+            .unwrap();
+        to_window
+            .send(Input::ImageDecoded(DecodeResult {
+                generation: initial_jobs[0].generation + 99,
+                key: initial_jobs[0].key,
+                result: Ok(stale),
+            }))
+            .unwrap();
+        let offscreen = backend
+            .prepare(&initial_jobs[0].path, initial_jobs[0].target)
+            .unwrap();
+        to_window
+            .send(Input::ImageDecoded(DecodeResult {
+                generation: initial_jobs[0].generation,
+                key: initial_jobs[0].key,
+                result: Ok(offscreen),
+            }))
+            .unwrap();
+        assert_eq!(
+            draw_rx.recv_timeout(Duration::from_millis(80)),
+            Err(RecvTimeoutError::Timeout),
+            "off-screen and stale decodes must not trigger a redraw"
+        );
+
+        // Delivering a currently visible photo DOES trigger a redraw with rendered cells.
+        let visible = backend
+            .prepare(&scrolled_job.path, scrolled_job.target)
+            .unwrap();
+        to_window
+            .send(Input::ImageDecoded(DecodeResult {
+                generation: scrolled_job.generation,
+                key: scrolled_job.key,
+                result: Ok(visible),
+            }))
+            .unwrap();
+        wait_draw(draw_rx, "visible decoded photo drawn", |lines, _| {
+            lines.iter().any(|row| row.contains('▓'))
+        });
+
+        to_window
+            .send(Input::Session(Event::Ended { fatal: None }))
+            .unwrap();
+    }
+
+    #[test]
+    fn offscreen_and_stale_image_decodes_skip_redraw_and_visible_decodes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::open(options(Arc::new(FakeImsg::new()), dir.path()));
+
+        let backend = Arc::new(FakeImageBackend::new());
+        let mut app = App::with_images(false, true, Some(ImageStore::new(backend.clone())));
+        app.tz = jiff::tz::TimeZone::UTC;
+        app.clock = crate::test_support::now;
+
+        let (to_window, inputs) = mpsc::channel();
+        let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
+        let (draw_tx, draw_rx) = mpsc::channel();
+        let mut delete_sink = SharedWriter::default();
+
+        let driver = {
+            let backend = Arc::clone(&backend);
+            thread::spawn(move || {
+                drive_offscreen_decode_scenario(&draw_rx, &job_rx, &to_window, &backend);
+            })
+        };
+
+        let mut terminal = Terminal::new(ObservedBackend {
+            inner: TestBackend::new(100, 20),
+            clears: 0,
+            on_flush: draw_tx,
+            target_size: None,
+        })
+        .unwrap();
+        let fatal = run(
+            &mut terminal,
+            &mut app,
+            &inputs,
+            &session,
+            Some(&job_tx),
+            &mut WriterFrameSync(&mut delete_sink),
+        )
+        .unwrap();
+        driver.join().unwrap();
+        assert_eq!(fatal, None);
+    }
+
+    fn drive_unfocused_retransmit_scenario(
+        draw_rx: &Receiver<(Vec<String>, usize)>,
+        to_window: &Sender<Input>,
+        observed_backend: &FakeImageBackend,
+        observed_deletes: &SharedWriter,
+    ) {
+        wait_draw(draw_rx, "initial empty frame", |_, _| true);
+
+        let make_msg = |id: i64, name: &str| {
+            let mut att = crate::test_support::photo(name);
+            att.preview =
+                tapback_core::session::PreviewState::Ready(PathBuf::from(format!("/tmp/{name}")));
+            let mut msg = crate::test_support::message(id, name);
+            msg.attachments.push(att);
+            msg
+        };
+        let msg1 = make_msg(10, "first.jpg");
+        to_window
+            .send(Input::Session(Event::Conversation(Some(
+                crate::test_support::conversation(1, vec![msg1.clone()]),
+            ))))
+            .unwrap();
+        wait_draw(draw_rx, "first photo rendered while focused", |lines, _| {
+            lines.iter().any(|row| row.contains('▓')) && observed_backend.prepare_calls().len() == 1
+        });
+        assert_eq!(observed_deletes.snapshot().0, "");
+
+        // Lose focus, then a second photo arrives and transmits while unfocused.
+        to_window
+            .send(Input::Terminal(TermEvent::FocusLost))
+            .unwrap();
+        wait_draw(draw_rx, "focus lost", |_, _| true);
+
+        let msg2 = make_msg(11, "second.jpg");
+        to_window
+            .send(Input::Session(Event::Conversation(Some(
+                crate::test_support::conversation(1, vec![msg1, msg2]),
+            ))))
+            .unwrap();
+        wait_draw(
+            draw_rx,
+            "second photo rendered while unfocused",
+            |lines, _| {
+                lines.iter().filter(|row| row.contains('▓')).count() == 12
+                    && observed_backend.prepare_calls().len() == 2
+            },
+        );
+        assert_eq!(observed_deletes.snapshot().0, "");
+
+        // Regaining focus retransmits ONLY photo 2 (id 2), leaving photo 1 (id 1) untouched.
+        to_window
+            .send(Input::Terminal(TermEvent::FocusGained))
+            .unwrap();
+        wait_draw(draw_rx, "only unfocused photo retransmitted", |lines, _| {
+            lines.iter().filter(|row| row.contains('▓')).count() == 12
+                && observed_backend.prepare_calls().len() == 3
+        });
+        assert_eq!(
+            observed_deletes.snapshot().0,
+            kitty_delete_sequence(&[2], false).unwrap()
+        );
+        assert_eq!(
+            observed_backend.prepare_calls()[2].0,
+            PathBuf::from("/tmp/second.jpg")
+        );
+
+        to_window
+            .send(Input::Session(Event::Ended { fatal: None }))
+            .unwrap();
+    }
+
+    #[test]
+    fn end_to_end_focus_gain_retransmits_only_unfocused_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::open(options(Arc::new(FakeImsg::new()), dir.path()));
+
+        let backend = Arc::new(FakeImageBackend::new());
+        let store = ImageStore::new(backend.clone());
+        let generation = store.generation_counter();
+        let mut app = App::with_images(false, true, Some(store));
+        app.tz = jiff::tz::TimeZone::UTC;
+        app.clock = crate::test_support::now;
+
+        let (to_window, inputs) = mpsc::channel();
+        let image_jobs = spawn_image_worker(backend.clone(), generation, &to_window);
+        let (draw_tx, draw_rx) = mpsc::channel();
+        let mut delete_sink = SharedWriter::default();
+        let observed_deletes = delete_sink.clone();
+        let observed_backend = backend.clone();
+
+        let driver = {
+            let to_window = to_window.clone();
+            thread::spawn(move || {
+                drive_unfocused_retransmit_scenario(
+                    &draw_rx,
+                    &to_window,
+                    &observed_backend,
+                    &observed_deletes,
+                );
+            })
+        };
+        drop(to_window);
+
+        let mut terminal = Terminal::new(ObservedBackend {
+            inner: TestBackend::new(100, 30),
+            clears: 0,
+            on_flush: draw_tx,
+            target_size: None,
+        })
+        .unwrap();
+        let fatal = run(
+            &mut terminal,
+            &mut app,
+            &inputs,
+            &session,
+            Some(&image_jobs),
+            &mut WriterFrameSync(&mut delete_sink),
+        )
+        .unwrap();
+        drop(image_jobs);
         driver.join().unwrap();
         assert_eq!(fatal, None);
     }
