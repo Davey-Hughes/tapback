@@ -28,8 +28,9 @@ cargo install --locked --path tui
 3. Allow Automation (controlling Messages) when macOS asks. Sending needs it; reading does not.
 
 For SSH mode, tapback runs `ssh` with `BatchMode`, so it never asks for a password. Use key or agent
-authentication. Aliases from `~/.ssh/config` work as the host. Homebrew's bin directory is not on
-`PATH` for commands run over ssh, so `imsg_path` defaults to the absolute `/opt/homebrew/bin/imsg`.
+authentication. Aliases from `~/.ssh/config`, `user@host`, and `ssh://[user@]host[:port]` (for
+custom ports) all work as the host. Homebrew's bin directory is not on `PATH` for commands run over
+ssh, so `imsg_path` defaults to the absolute `/opt/homebrew/bin/imsg`.
 
 ## Run
 
@@ -48,7 +49,7 @@ too. A missing file is the default config. An unknown key is an error.
 ```toml
 # Leave out [ssh] to run imsg on this machine.
 [ssh]
-host = "mac"                          # anything ssh accepts: an alias, user@host
+host = "mac"                          # alias, user@host, or ssh://[user@]host[:port]
 imsg_path = "/opt/homebrew/bin/imsg"  # the default
 
 [ui]
@@ -68,7 +69,7 @@ max_mb = 1024                         # the default
 
 | Key | Default | Meaning |
 |---|---|---|
-| `ssh.host` | none | The Mac to run imsg on. Required if `[ssh]` is present. |
+| `ssh.host` | none | The Mac to run imsg on (alias, `user@host`, or `ssh://[user@]host[:port]`). Required if `[ssh]` is present. |
 | `ssh.imsg_path` | `/opt/homebrew/bin/imsg` | Where imsg is on that Mac. |
 | `ui.mouse` | `true` | Capture the mouse. `false` leaves it to the terminal. |
 | `ui.vim` | `false` | Enable opt-in modal Vim editing in compose and Vim pane motions. |
@@ -87,7 +88,7 @@ a wrapper script.
 
 | Flag | Effect |
 |---|---|
-| `--host <host>` | Run imsg on this Mac over ssh, in place of `[ssh].host`. |
+| `--host <host>` | Run imsg on this Mac over ssh (accepts an SSH alias, `user@host`, or `ssh://[user@]host[:port]`), in place of `[ssh].host`. |
 | `--local` | Run imsg on this machine and set `[ssh]` aside. Cannot be combined with `--host`. |
 | `--read-only` | Turn the compose line off, so nothing can be sent. |
 | `--log <file>` | Append protocol events to the file. |

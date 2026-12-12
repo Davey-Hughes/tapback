@@ -62,7 +62,8 @@ struct Cli {
     #[arg(
         long,
         value_name = "HOST",
-        help = "The Mac to run imsg on over ssh, in place of [ssh].host"
+        help = "The Mac to run imsg on over ssh (alias, user@host, or ssh://[user@]host[:port]), \
+                in place of [ssh].host"
     )]
     host: Option<String>,
     #[arg(
@@ -1269,6 +1270,58 @@ mod tests {
         assert!(!app.mouse);
         assert!(options.fetcher.is_some(), "ssh mode copies attachments");
         assert!(options.log.is_some() && log.exists());
+    }
+
+    #[test]
+    fn startup_accepts_ssh_uri_and_rejects_bad_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let Start { options, app, .. } = start(
+            dir.path(),
+            &["--host", "ssh://user@mac.example.com:2222"],
+            None,
+            Platform::Other,
+            &nowhere,
+        )
+        .unwrap();
+        assert_eq!(
+            app.imsg_location.as_deref(),
+            Some("/opt/homebrew/bin/imsg on ssh://user@mac.example.com:2222")
+        );
+        assert!(options.fetcher.is_some());
+
+        let err = start(
+            dir.path(),
+            &["--host", "tcp://mac.example.com"],
+            None,
+            Platform::Other,
+            &nowhere,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("--host") && err.contains("ssh://"), "{err}");
+
+        let err = start(
+            dir.path(),
+            &[],
+            Some("[ssh]\nhost = \"ssh://mac.example.com/path\"\n"),
+            Platform::Other,
+            &nowhere,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("[ssh].host in") && err.contains("path"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cli_help_documents_ssh_uri() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(
+            help.contains("ssh://[user@]host[:port]"),
+            "long help missing ssh://[user@]host[:port]:\n{help}"
+        );
     }
 
     #[test]

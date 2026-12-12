@@ -234,9 +234,10 @@ pub fn resolve_mode(
         })
 }
 
-/// The host becomes an ssh argument: a leading `-` would be read as an option (`-oProxyCommand=…`
-/// runs a command), and whitespace or control characters never belong in a host name. The error
-/// says why.
+/// Validates both plain OpenSSH destinations and `ssh://[user@]host[:port]` URIs before
+/// passing them to ssh: a leading `-` would be read as an option (`-oProxyCommand=…` runs a
+/// command), whitespace or control characters never belong in a host, and malformed URIs would
+/// otherwise fail inconsistently or be rejected only after entering raw mode.
 fn check_host(host: &str) -> Result<(), &'static str> {
     if host.is_empty() {
         return Err("it is empty");
@@ -246,6 +247,64 @@ fn check_host(host: &str) -> Result<(), &'static str> {
     }
     if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("it contains whitespace or a control character");
+    }
+    if let Some((scheme, rest)) = host.split_once("://") {
+        return check_ssh_uri(scheme, rest);
+    }
+    Ok(())
+}
+
+/// Validates an `ssh://[user@]host[:port]` URI so malformed schemes, embedded credentials,
+/// paths/queries/fragments, bracketed IPv6 literals, option-like user/host segments, and
+/// out-of-range ports are rejected at startup.
+fn check_ssh_uri(scheme: &str, rest: &str) -> Result<(), &'static str> {
+    if scheme != "ssh" {
+        return Err("only lowercase ssh:// URIs are supported");
+    }
+    if rest.contains(['/', '?', '#']) {
+        return Err("ssh:// URIs cannot include a path, query, or fragment");
+    }
+    let host_port = if let Some((user, host_port)) = rest.split_once('@') {
+        if host_port.contains('@') {
+            return Err("it contains more than one `@`");
+        }
+        if user.is_empty() {
+            return Err("the user before `@` is empty");
+        }
+        if user.starts_with('-') {
+            return Err("the user starts with `-`, which ssh would reject");
+        }
+        if user.contains(':') {
+            return Err("passwords in ssh:// URIs are not supported");
+        }
+        host_port
+    } else {
+        rest
+    };
+    if host_port.contains(['[', ']']) {
+        return Err(
+            "bracketed IPv6 addresses are not supported in ssh:// URIs; use ~/.ssh/config instead",
+        );
+    }
+    let hostname = if let Some((hostname, port_str)) = host_port.split_once(':') {
+        if port_str.contains(':') {
+            return Err("it contains more than one `:`");
+        }
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+        {
+            return Err("the port must be a number between 1 and 65535");
+        }
+        hostname
+    } else {
+        host_port
+    };
+    if hostname.is_empty() {
+        return Err("the host name is empty");
+    }
+    if hostname.starts_with('-') {
+        return Err("the host name starts with `-`, which ssh would read as an option");
     }
     Ok(())
 }
@@ -414,6 +473,192 @@ open_command = "xdg-open"
                 text.contains("[ssh].host in /c/tapback/config.toml"),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_ssh_uris_and_plain_destinations() {
+        let valid = [
+            "mac",
+            "user@mac.example.com",
+            "::1",
+            "2001:db8::1",
+            "user@2001:db8::1",
+            "ssh://mac",
+            "ssh://user@mac.example.com",
+            "ssh://mac.example.com:2222",
+            "ssh://user@mac.example.com:2222",
+            "ssh://mac:1",
+            "ssh://mac:65535",
+        ];
+        for host in valid {
+            let overrides = Overrides {
+                host: Some(host.into()),
+                local: false,
+            };
+            let mode = resolve_mode(
+                &Config::default(),
+                path(),
+                &overrides,
+                Platform::Other,
+                &no_imsg,
+            )
+            .unwrap();
+            assert_eq!(
+                mode,
+                Mode::Ssh {
+                    host: host.into(),
+                    imsg_path: DEFAULT_IMSG_PATH.into(),
+                },
+                "flag {host:?}"
+            );
+
+            let config = parse(&format!("[ssh]\nhost = {host:?}\n")).unwrap();
+            let mode = resolve_mode(
+                &config,
+                path(),
+                &Overrides::default(),
+                Platform::Other,
+                &no_imsg,
+            )
+            .unwrap();
+            assert_eq!(
+                mode,
+                Mode::Ssh {
+                    host: host.into(),
+                    imsg_path: DEFAULT_IMSG_PATH.into(),
+                },
+                "config {host:?}"
+            );
+        }
+    }
+
+    const INVALID_SSH_URI_CASES: &[(&str, &str)] = &[
+        // Unsupported / uppercase scheme
+        ("tcp://mac", "only lowercase ssh:// URIs are supported"),
+        ("http://mac", "only lowercase ssh:// URIs are supported"),
+        ("://mac", "only lowercase ssh:// URIs are supported"),
+        (
+            "SSH://mac.example.com",
+            "only lowercase ssh:// URIs are supported",
+        ),
+        (
+            "Ssh://mac.example.com",
+            "only lowercase ssh:// URIs are supported",
+        ),
+        // Path, query, or fragment
+        (
+            "ssh://mac/",
+            "ssh:// URIs cannot include a path, query, or fragment",
+        ),
+        (
+            "ssh://mac/opt/homebrew/bin/imsg",
+            "ssh:// URIs cannot include a path, query, or fragment",
+        ),
+        (
+            "ssh://mac?foo=bar",
+            "ssh:// URIs cannot include a path, query, or fragment",
+        ),
+        (
+            "ssh://mac#frag",
+            "ssh:// URIs cannot include a path, query, or fragment",
+        ),
+        // Empty / malformed user or embedded password
+        ("ssh://@mac", "the user before `@` is empty"),
+        ("ssh://user@", "the host name is empty"),
+        ("ssh://a@b@mac", "it contains more than one `@`"),
+        (
+            "ssh://user:pass@mac",
+            "passwords in ssh:// URIs are not supported",
+        ),
+        (
+            "ssh://-user@mac",
+            "the user starts with `-`, which ssh would reject",
+        ),
+        // Empty / option-like host
+        ("ssh://", "the host name is empty"),
+        ("ssh://:2222", "the host name is empty"),
+        (
+            "ssh://-oProxyCommand=x",
+            "the host name starts with `-`, which ssh would read as an option",
+        ),
+        (
+            "ssh://user@-bad",
+            "the host name starts with `-`, which ssh would read as an option",
+        ),
+        // Bracketed or raw IPv6 in URI
+        (
+            "ssh://[::1]",
+            "bracketed IPv6 addresses are not supported in ssh:// URIs; use ~/.ssh/config instead",
+        ),
+        (
+            "ssh://[::1]:2222",
+            "bracketed IPv6 addresses are not supported in ssh:// URIs; use ~/.ssh/config instead",
+        ),
+        ("ssh://::1", "it contains more than one `:`"),
+        // Invalid port
+        (
+            "ssh://mac:",
+            "the port must be a number between 1 and 65535",
+        ),
+        (
+            "ssh://mac:0",
+            "the port must be a number between 1 and 65535",
+        ),
+        (
+            "ssh://mac:65536",
+            "the port must be a number between 1 and 65535",
+        ),
+        (
+            "ssh://mac:abc",
+            "the port must be a number between 1 and 65535",
+        ),
+        (
+            "ssh://mac:+22",
+            "the port must be a number between 1 and 65535",
+        ),
+        ("ssh://mac:22:22", "it contains more than one `:`"),
+    ];
+
+    #[test]
+    fn rejects_invalid_ssh_uris_from_flag_and_config() {
+        for &(bad, expected_why) in INVALID_SSH_URI_CASES {
+            let overrides = Overrides {
+                host: Some(bad.into()),
+                local: false,
+            };
+            let err = resolve_mode(
+                &Config::default(),
+                path(),
+                &overrides,
+                Platform::Other,
+                &no_imsg,
+            )
+            .unwrap_err();
+            match &err {
+                ConfigError::BadHost { origin, why } => {
+                    assert_eq!(origin, "--host", "{bad:?}");
+                    assert_eq!(*why, expected_why, "{bad:?}");
+                }
+                other => panic!("expected BadHost for flag {bad:?}, got {other:?}"),
+            }
+
+            let config = parse(&format!("[ssh]\nhost = {bad:?}\n")).unwrap();
+            let err = resolve_mode(
+                &config,
+                path(),
+                &Overrides::default(),
+                Platform::Other,
+                &no_imsg,
+            )
+            .unwrap_err();
+            match &err {
+                ConfigError::BadHost { origin, why } => {
+                    assert_eq!(origin, "[ssh].host in /c/tapback/config.toml", "{bad:?}");
+                    assert_eq!(*why, expected_why, "{bad:?}");
+                }
+                other => panic!("expected BadHost for config {bad:?}, got {other:?}"),
+            }
         }
     }
 
