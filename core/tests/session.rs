@@ -1355,3 +1355,47 @@ fn session_anchored_open_bidirectional_paging_and_jump_to_latest() {
     assert!(history_reqs[3].get("start").is_some() && history_reqs[3].get("end").is_some());
     assert!(history_reqs[4].get("start").is_none() && history_reqs[4].get("end").is_none());
 }
+
+#[test]
+fn background_prefetch_warms_chat_cache_for_instant_open() {
+    let fake = ready_fake()
+        .reply_once("messages.history", fixture("history-direct.json"))
+        .reply("messages.history", fixture("history-group.json"));
+    let run = Run::open(Arc::new(fake.clone()));
+    run.chats();
+
+    run.session.send(Action::OpenChat { chat_id: 1 });
+    let chat1 = run.conversation_where("chat 1 loaded", |view| {
+        view.chat_id == 1 && !view.messages.is_empty()
+    });
+    assert_eq!(msg_ids(&chat1), [101, 102, 103]);
+
+    run.session
+        .send(Action::PrefetchChats { chat_ids: vec![2] });
+    let deadline = Instant::now() + WAIT;
+    while !fake
+        .requests()
+        .iter()
+        .any(|req| req["method"] == "messages.history" && req["params"]["chat_id"] == 2)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "background prefetch for chat 2 did not start within {WAIT:?}"
+        );
+        thread::sleep(ms(5));
+    }
+
+    run.session.send(Action::OpenChat { chat_id: 2 });
+    let chat2 = run.conversation_where("chat 2 loaded", |view| {
+        view.chat_id == 2 && !view.messages.is_empty()
+    });
+    assert_eq!(msg_ids(&chat2), [201, 202, 203, 204]);
+
+    let history_chat_ids: Vec<i64> = fake
+        .requests()
+        .into_iter()
+        .filter(|req| req["method"] == "messages.history")
+        .filter_map(|req| req["params"]["chat_id"].as_i64())
+        .collect();
+    assert_eq!(history_chat_ids, [1, 2]);
+}

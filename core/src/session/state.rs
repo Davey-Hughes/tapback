@@ -2,7 +2,7 @@
 //! the runner passes the time in with every input and carries out the effects in order.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -221,6 +221,21 @@ pub(crate) enum Tag {
     Search {
         seq: u64,
     },
+    /// A low-priority background `messages.history` request to warm `ChatCache`.
+    Prefetch {
+        chat_id: i64,
+        epoch: u64,
+    },
+}
+
+struct InFlightPrefetch {
+    chat_id: i64,
+    epoch: u64,
+    /// Set when a live watch event touches `chat_id` while the request is in flight, preventing a
+    /// pre-event snapshot from entering `ChatCache` or being adopted later.
+    dirty: bool,
+    /// Generation of `self.open` if the user opened `chat_id` while this prefetch was in flight.
+    adopted_open: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,12 +369,22 @@ struct Open {
     newer_probe: Option<NewerProbe>,
 }
 
-/// A recently closed live-tail chat kept warm in memory and updated by live watch events.
+/// A recently closed or background-prefetched live-tail chat kept warm in memory and updated by
+/// live watch events.
 struct CachedChat {
     chat_id: i64,
     /// Oldest first.
     messages: Vec<Loaded>,
     has_older: bool,
+    prefetched: bool,
+}
+
+fn trim_cached_messages(messages: &mut Vec<Loaded>, has_older: &mut bool) {
+    if messages.len() > MAX_CACHED_MESSAGES_PER_CHAT {
+        let excess = messages.len() - MAX_CACHED_MESSAGES_PER_CHAT;
+        messages.drain(..excess);
+        *has_older = true;
+    }
 }
 
 /// Bounded LRU cache of recently closed live-tail chats (back = most recently used).
@@ -370,11 +395,7 @@ struct ChatCache {
 
 impl ChatCache {
     fn insert(&mut self, chat_id: i64, mut messages: Vec<Loaded>, mut has_older: bool) {
-        if messages.len() > MAX_CACHED_MESSAGES_PER_CHAT {
-            let excess = messages.len() - MAX_CACHED_MESSAGES_PER_CHAT;
-            messages.drain(..excess);
-            has_older = true;
-        }
+        trim_cached_messages(&mut messages, &mut has_older);
         if let Some(pos) = self.entries.iter().position(|c| c.chat_id == chat_id) {
             self.entries.remove(pos);
         }
@@ -382,10 +403,63 @@ impl ChatCache {
             chat_id,
             messages,
             has_older,
+            prefetched: false,
         });
         while self.entries.len() > CHAT_CACHE_CAPACITY {
-            self.entries.pop_front();
+            // `push_front` places newer prefetched entries ahead of older ones, so scanning from
+            // the back evicts the oldest prefetched entry first.
+            if let Some(pos) = self.entries.iter().rposition(|c| c.prefetched) {
+                self.entries.remove(pos);
+            } else {
+                self.entries.pop_front();
+            }
         }
+    }
+
+    fn contains_chat(&self, chat_id: i64) -> bool {
+        self.entries.iter().any(|c| c.chat_id == chat_id)
+    }
+
+    fn has_prefetch_room(&self, keep_targets: &[i64]) -> bool {
+        self.entries.len() < CHAT_CACHE_CAPACITY
+            || self
+                .entries
+                .iter()
+                .any(|c| c.prefetched && !keep_targets.contains(&c.chat_id))
+    }
+
+    fn insert_prefetch(
+        &mut self,
+        chat_id: i64,
+        mut messages: Vec<Loaded>,
+        mut has_older: bool,
+        keep_targets: &[i64],
+    ) {
+        trim_cached_messages(&mut messages, &mut has_older);
+        if let Some(pos) = self.entries.iter().position(|c| c.chat_id == chat_id) {
+            if !self.entries[pos].prefetched {
+                return;
+            }
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= CHAT_CACHE_CAPACITY {
+            // `push_front` places newer prefetched entries ahead of older ones, so scanning from
+            // the back evicts the oldest prefetched entry first.
+            let Some(pos) = self
+                .entries
+                .iter()
+                .rposition(|c| c.prefetched && !keep_targets.contains(&c.chat_id))
+            else {
+                return;
+            };
+            self.entries.remove(pos);
+        }
+        self.entries.push_front(CachedChat {
+            chat_id,
+            messages,
+            has_older,
+            prefetched: true,
+        });
     }
 
     fn take(&mut self, chat_id: i64) -> Option<CachedChat> {
@@ -415,11 +489,7 @@ impl CachedChat {
         }
         self.messages.push(Loaded::new(row));
         self.messages.sort_by_key(|m| (m.created_at, m.id));
-        if self.messages.len() > MAX_CACHED_MESSAGES_PER_CHAT {
-            let excess = self.messages.len() - MAX_CACHED_MESSAGES_PER_CHAT;
-            self.messages.drain(..excess);
-            self.has_older = true;
-        }
+        trim_cached_messages(&mut self.messages, &mut self.has_older);
     }
 }
 
@@ -506,6 +576,14 @@ pub(crate) struct State {
     open: Option<Open>,
     /// Recently closed live-tail chats kept in memory for instant reopening.
     chat_cache: ChatCache,
+    /// Closed chat ids to warm in `ChatCache` when idle, in priority order.
+    prefetch_targets: Vec<i64>,
+    /// Bumped whenever `chat_cache` is invalidated so late prefetch answers are discarded.
+    prefetch_epoch: u64,
+    /// Currently running background `messages.history` prefetch, if any.
+    prefetch_in_flight: Option<InFlightPrefetch>,
+    /// Chats whose last prefetch failed; cleared on cache invalidation or a fresh `chats.list`.
+    prefetch_failed: HashSet<i64>,
     /// Chat id (and optional anchor) waiting on `chats.get` to open when absent from `chats`.
     pending_open: Option<PendingOpen>,
     /// Whether this link's imsg lists `chats.get`, which an older one may not.
@@ -856,6 +934,10 @@ impl State {
             seeded_rowid: None,
             open: None,
             chat_cache: ChatCache::default(),
+            prefetch_targets: Vec::new(),
+            prefetch_epoch: 0,
+            prefetch_in_flight: None,
+            prefetch_failed: HashSet::new(),
             pending_open: None,
             chats_get: false,
             messages_search: false,
@@ -962,6 +1044,7 @@ impl State {
                 }
             }
         }
+        self.pump_prefetch(&mut out);
         // Neither a tick nor a copy's progress changes what the conversation shows, and building it
         // for each would cost more than the check saves.
         if !quiet {
@@ -1002,6 +1085,7 @@ impl State {
                 self.search_messages(query, *chat_id, out);
             }
             Action::ClearSearch => self.clear_search(),
+            Action::PrefetchChats { chat_ids } => self.set_prefetch_targets(chat_ids),
         }
     }
 
@@ -1535,6 +1619,16 @@ impl State {
             newer_probe: None,
         });
         self.shown_conversation = None;
+        if anchor.is_none()
+            && self.phase == Phase::Connected
+            && let Some(in_flight) = self.prefetch_in_flight.as_mut()
+            && in_flight.chat_id == chat.id
+            && in_flight.epoch == self.prefetch_epoch
+            && !in_flight.dirty
+        {
+            in_flight.adopted_open = Some(self.opened);
+            return;
+        }
         let (kind, end) = match anchor {
             Some((_, at)) => (HistoryKind::Anchor, Some(anchor_end(at))),
             None => (HistoryKind::Initial, None),
@@ -1857,20 +1951,10 @@ impl State {
         {
             return;
         }
-        let entries = result.and_then(|mut result| match result.get_mut("messages")?.take() {
-            Value::Array(entries) => Some(entries),
-            _ => None,
-        });
-        let Some(entries) = entries else {
+        let Some((full, rows)) = parse_message_batch(result) else {
             self.history_failed(kind);
             return;
         };
-        let full = entries.len() >= HISTORY_LIMIT;
-        // Row by row, so one that does not parse cannot fail the page.
-        let rows: Vec<Message> = entries
-            .iter()
-            .filter_map(|entry| Message::deserialize(entry).ok())
-            .collect();
         if kind == HistoryKind::Newer {
             self.newer_history_answered(chat_id, generation, full, rows, now, out);
             return;
@@ -2290,6 +2374,13 @@ impl State {
                 if matches!(
                     tag,
                     Tag::ChatsList { .. } | Tag::History { .. } | Tag::After { .. }
+                ) || matches!(
+                    tag,
+                    Tag::Prefetch { chat_id, epoch }
+                        if self
+                            .prefetch_in_flight
+                            .as_ref()
+                            .is_some_and(|f| f.chat_id == chat_id && f.epoch == epoch)
                 ) =>
             {
                 self.db_tries = 0;
@@ -2310,6 +2401,9 @@ impl State {
             Tag::ChatsGet { chat_id, seq } => self.chat_fetched(chat_id, seq, parse(result), out),
             Tag::Send { local } => self.send_answered(local, result, now, out),
             Tag::Search { seq } => self.search_answered(seq, result, out),
+            Tag::Prefetch { chat_id, epoch } => {
+                self.prefetch_answered(chat_id, epoch, result.ok(), out);
+            }
         }
     }
 
@@ -2338,6 +2432,34 @@ impl State {
             // named, and the startup that follows subscribes from the state's own.
             (Tag::Subscribe, _) if self.phase == Phase::Subscribing => {
                 self.startup_refused("watch.subscribe", code, now, out)
+            }
+            (Tag::Prefetch { chat_id, epoch }, DATABASE_UNAVAILABLE) => {
+                if let Some(in_flight) = self
+                    .prefetch_in_flight
+                    .as_ref()
+                    .filter(|f| f.chat_id == chat_id && f.epoch == epoch)
+                    && let Some(generation) = in_flight.adopted_open
+                    && self.open.as_ref().is_some_and(|o| {
+                        o.chat_id == chat_id
+                            && o.generation == generation
+                            && !o.loaded
+                            && !o.has_newer
+                    })
+                {
+                    self.prefetch_in_flight = None;
+                    let wait = self.database_unreadable(out);
+                    self.db_retries.push((
+                        now.mono + wait,
+                        Tag::History {
+                            chat_id,
+                            kind: HistoryKind::Initial,
+                            open: generation,
+                        },
+                    ));
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }
@@ -2510,6 +2632,7 @@ impl State {
             Tag::ChatsGet { chat_id, seq } => self.chat_fetched(chat_id, seq, None, out),
             Tag::Send { local } => self.send_not_taken(local, now, out),
             Tag::Search { seq } => self.search_not_sent(seq, out),
+            Tag::Prefetch { chat_id, epoch } => self.prefetch_answered(chat_id, epoch, None, out),
         }
     }
 
@@ -2581,7 +2704,7 @@ impl State {
             }
             // The list fetched before names loaded titles chats by handle, and the open chat's
             // messages carry handles where names now exist.
-            self.chat_cache.clear();
+            self.invalidate_cache();
             if let Some(open) = &mut self.open {
                 open.stale = true;
             }
@@ -2654,6 +2777,7 @@ impl State {
             return;
         };
         self.applied_chats_list_seq = seq;
+        self.prefetch_failed.clear();
         // Chat by chat, so one that does not parse cannot hide the rest.
         let chats: Vec<Chat> = entries
             .iter()
@@ -2742,7 +2866,7 @@ impl State {
             params["since_rowid"] = rowid.into();
         }
         out.push(request("watch.subscribe", Some(params), Tag::Subscribe));
-        self.chat_cache.clear();
+        self.invalidate_cache();
         if let Some(open) = &mut self.open {
             open.stale = true;
         }
@@ -2770,6 +2894,11 @@ impl State {
             self.opening.retain(|&(id, _), _| id != row.id);
         }
         let chat_id = row.chat_id;
+        if let Some(in_flight) = self.prefetch_in_flight.as_mut()
+            && in_flight.chat_id == chat_id
+        {
+            in_flight.dirty = true;
+        }
         let has_cached = self.chat_cache.get_mut(chat_id).is_some();
         if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
             if has_cached {
@@ -2794,6 +2923,11 @@ impl State {
             self.row_for_sends(&row, fresh);
         }
         let chat_id = row.chat_id;
+        if let Some(in_flight) = self.prefetch_in_flight.as_mut()
+            && in_flight.chat_id == chat_id
+        {
+            in_flight.dirty = true;
+        }
         let created_at = row.created_at;
         let unread = !row.is_from_me && row.is_read != Some(true);
         let is_live_open = self
@@ -3070,7 +3204,7 @@ impl State {
             self.tries = 0;
         }
         self.relinked = true;
-        self.chat_cache.clear();
+        self.invalidate_cache();
         // The next link lists the chats and reloads the open one anyway. It starts a streak of its
         // own: a window may take a connected link as a fresh start and drop what it was told,
         // so the next link that finds the database unreadable tells it again.
@@ -3115,6 +3249,120 @@ impl State {
         self.next_refresh = None;
         self.held.clear();
         self.chats_getting.clear();
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.chat_cache.clear();
+        self.prefetch_epoch = self.prefetch_epoch.wrapping_add(1);
+        self.prefetch_in_flight = None;
+        self.prefetch_failed.clear();
+    }
+
+    fn set_prefetch_targets(&mut self, chat_ids: &[i64]) {
+        self.prefetch_targets.clear();
+        for &chat_id in chat_ids {
+            if !self.prefetch_targets.contains(&chat_id) {
+                self.prefetch_targets.push(chat_id);
+                if self.prefetch_targets.len() >= CHAT_CACHE_CAPACITY {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn can_prefetch(&self) -> bool {
+        self.phase == Phase::Connected
+            && !self.blocked
+            && !matches!(self.contacts, Contacts::Unknown | Contacts::Polling { .. })
+            && !self.contacts_refresh_pending
+            && self.db_tries == 0
+            && self.db_retries.is_empty()
+            && self.prefetch_in_flight.is_none()
+            && self.lists_waiting == 0
+            && self.pending_open.is_none()
+            && self.chats_getting.is_empty()
+            && self.active_search.is_none()
+            && !self.sends.iter().any(|s| s.state == SendState::Sending)
+            && self.open.as_ref().is_none_or(|o| {
+                o.loaded && !o.stale && !o.loading_older && !o.loading_newer && !o.anchor_retrying
+            })
+    }
+
+    fn pump_prefetch(&mut self, out: &mut Vec<Effect>) {
+        if !self.can_prefetch() || !self.chat_cache.has_prefetch_room(&self.prefetch_targets) {
+            return;
+        }
+        let Some(&chat_id) = self.prefetch_targets.iter().find(|&&chat_id| {
+            self.chats.iter().any(|c| c.id == chat_id)
+                && self
+                    .open
+                    .as_ref()
+                    .is_none_or(|o| o.chat_id != chat_id || o.has_newer)
+                && !self.chat_cache.contains_chat(chat_id)
+                && !self.prefetch_failed.contains(&chat_id)
+        }) else {
+            return;
+        };
+        self.prefetch_in_flight = Some(InFlightPrefetch {
+            chat_id,
+            epoch: self.prefetch_epoch,
+            dirty: false,
+            adopted_open: None,
+        });
+        out.push(prefetch_request(chat_id, self.prefetch_epoch));
+    }
+
+    fn prefetch_answered(
+        &mut self,
+        chat_id: i64,
+        epoch: u64,
+        result: Option<Value>,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(in_flight) = self
+            .prefetch_in_flight
+            .take_if(|f| f.chat_id == chat_id && f.epoch == epoch)
+        else {
+            return;
+        };
+        let is_adopted = in_flight.adopted_open.is_some_and(|generation| {
+            self.open.as_ref().is_some_and(|open| {
+                open.chat_id == chat_id && open.generation == generation && !open.has_newer
+            })
+        });
+        let Some((full, rows)) = parse_message_batch(result) else {
+            if !is_adopted {
+                self.prefetch_failed.insert(chat_id);
+            }
+            return;
+        };
+        let names_changed = self.absorb_batch_meta(&rows);
+        if is_adopted {
+            if let Some(open) = &mut self.open {
+                open.merge_rows(rows);
+                if !open.loaded {
+                    open.has_older = full;
+                }
+                open.stale = false;
+                open.loaded = true;
+            }
+            self.schedule_initial_previews(out);
+        } else if !in_flight.dirty
+            && epoch == self.prefetch_epoch
+            && self
+                .open
+                .as_ref()
+                .is_none_or(|open| open.chat_id != chat_id || open.has_newer)
+            && !self.chat_cache.contains_chat(chat_id)
+        {
+            let mut loaded: Vec<Loaded> = rows.into_iter().map(Loaded::new).collect();
+            loaded.sort_by_key(|m| (m.created_at, m.id));
+            self.chat_cache
+                .insert_prefetch(chat_id, loaded, full, &self.prefetch_targets);
+        }
+        if names_changed {
+            self.emit_chats(out);
+        }
     }
 }
 
@@ -3586,6 +3834,27 @@ fn advance_bisect_left_empty(
     ));
 }
 
+fn parse_message_batch(result: Option<Value>) -> Option<(bool, Vec<Message>)> {
+    let Value::Array(entries) = result?.get_mut("messages")?.take() else {
+        return None;
+    };
+    let full = entries.len() >= HISTORY_LIMIT;
+    // Row by row, so one that does not parse cannot fail the page.
+    let rows = entries
+        .iter()
+        .filter_map(|entry| Message::deserialize(entry).ok())
+        .collect();
+    Some((full, rows))
+}
+
+fn history_params(chat_id: i64, end: Option<Timestamp>) -> Value {
+    let mut params = json!({"chat_id": chat_id, "limit": HISTORY_LIMIT, "attachments": true});
+    if let Some(end) = end {
+        params["end"] = format!("{end:.3}").into();
+    }
+    params
+}
+
 /// A `messages.history` request for a page; `end` pages back from a timestamp.
 fn history_request(
     chat_id: i64,
@@ -3593,18 +3862,22 @@ fn history_request(
     kind: HistoryKind,
     end: Option<Timestamp>,
 ) -> Effect {
-    let mut params = json!({"chat_id": chat_id, "limit": HISTORY_LIMIT, "attachments": true});
-    if let Some(end) = end {
-        params["end"] = format!("{end:.3}").into();
-    }
     request(
         "messages.history",
-        Some(params),
+        Some(history_params(chat_id, end)),
         Tag::History {
             chat_id,
             kind,
             open: generation,
         },
+    )
+}
+
+fn prefetch_request(chat_id: i64, epoch: u64) -> Effect {
+    request(
+        "messages.history",
+        Some(history_params(chat_id, None)),
+        Tag::Prefetch { chat_id, epoch },
     )
 }
 
@@ -10371,5 +10644,894 @@ mod tests {
             "closing before tail reload_open answers must not serve stale cache"
         );
         assert_eq!(requests(&effects)[0].0, "messages.history");
+    }
+
+    fn prefetch_chats(chat_ids: Vec<i64>) -> Input {
+        Input::Action(Action::PrefetchChats { chat_ids })
+    }
+
+    fn rewrite_chat_id(mut history: Value, chat_id: i64) -> Value {
+        for msg in history["messages"].as_array_mut().unwrap() {
+            msg["chat_id"] = json!(chat_id);
+        }
+        history
+    }
+
+    fn page_for_chat(chat_id: i64, range: std::ops::Range<i64>) -> Value {
+        let rows: Vec<Value> = range
+            .rev()
+            .map(|id| {
+                let mut m = row(id, &format!("c{chat_id}-m{id}"));
+                m["chat_id"] = json!(chat_id);
+                m
+            })
+            .collect();
+        json!({ "messages": rows })
+    }
+
+    fn prefetch_ready(
+        previews: Option<PreviewSettings>,
+        chat_ids: std::ops::RangeInclusive<i64>,
+    ) -> Run {
+        let mut run = Run {
+            state: State::new(StateConfig {
+                timing: Timing::default(),
+                read_only: false,
+                remote: true,
+                cache_dir: PathBuf::from("/synthetic/cache"),
+                seen: SeenMap::default(),
+                previews,
+            }),
+            t0: Instant::now(),
+            at: Duration::ZERO,
+            wall_base: Timestamp::UNIX_EPOCH,
+        };
+        run.connect(ready());
+        run.answer(run.list_tag(), chats_list_with_ids(chat_ids));
+        run
+    }
+
+    #[test]
+    fn prefetch_runs_one_at_a_time_when_idle_and_populates_cache_without_previews_or_events() {
+        let mut run = prefetch_ready(
+            Some(PreviewSettings {
+                prefetch_max_bytes: 10 * 1024 * 1024,
+            }),
+            1..=5,
+        );
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        let effects = run.handle(prefetch_chats(vec![2, 3, 2, 1, 999]));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({ "chat_id": 2, "limit": 50, "attachments": true }))
+            )]
+        );
+        let [Tag::Prefetch { chat_id: 2, epoch }] = tags(&effects)[..] else {
+            panic!("expected single Tag::Prefetch for chat 2: {effects:?}");
+        };
+
+        let photos_chat2 = rewrite_chat_id(fixture("history-photos.json"), 2);
+        let effects = run.answer(Tag::Prefetch { chat_id: 2, epoch }, photos_chat2);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConvertPreview(_))),
+            "background prefetch must not schedule photo previews: {effects:?}"
+        );
+        assert!(
+            !events(&effects)
+                .iter()
+                .any(|e| matches!(e, Event::Conversation(_))),
+            "background prefetch must not emit conversation event: {effects:?}"
+        );
+        assert_eq!(
+            tags(&effects),
+            [Tag::Prefetch { chat_id: 3, epoch }],
+            "next eligible prefetch target must start after previous completes"
+        );
+
+        let effects = run.answer(
+            Tag::Prefetch { chat_id: 3, epoch },
+            page_for_chat(3, 301..304),
+        );
+        assert!(
+            requests(&effects).is_empty(),
+            "duplicates, open chat 1, and unknown chat 999 must not be requested: {effects:?}"
+        );
+
+        let effects = run.handle(open(2));
+        assert_eq!(requests(&effects), []);
+        let view = conversation(&effects).expect("prefetched conversation emitted immediately");
+        assert_eq!(view.chat_id, 2);
+        assert_eq!(ids(&view), [101, 102, 103, 104, 105]);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConvertPreview(_))),
+            "opening prefetched chat must schedule initial photo previews: {effects:?}"
+        );
+    }
+
+    fn assert_prefetch_starts_for_chat(effects: &[Effect], chat_id: i64) -> u64 {
+        let [
+            Tag::Prefetch {
+                chat_id: got,
+                epoch,
+            },
+        ] = tags(effects)[..]
+        else {
+            panic!("expected single Tag::Prefetch for chat {chat_id}: {effects:?}");
+        };
+        assert_eq!(got, chat_id);
+        epoch
+    }
+
+    fn assert_no_prefetch_requests(effects: &[Effect], context: &str) {
+        assert!(
+            !tags(effects)
+                .iter()
+                .any(|t| matches!(t, Tag::Prefetch { .. })),
+            "{context}: {effects:?}"
+        );
+    }
+
+    fn assert_pauses_until(run: &mut Run, unblock: impl FnOnce(&mut Run) -> Vec<Effect>) {
+        let effects = run.handle(prefetch_chats(vec![2]));
+        assert_eq!(requests(&effects), []);
+        let effects = unblock(run);
+        assert_prefetch_starts_for_chat(&effects, 2);
+    }
+
+    fn assert_prefetch_waits_for_contacts_and_refresh() {
+        // Contacts::Polling and contacts_refresh_pending gate prefetch until settled.
+        let mut run = Run::new();
+        run.connect(pending());
+        run.answer(run.list_tag(), chats_list_with_ids(1..=5));
+        opened(&mut run, 1, fixture("history-direct.json"));
+        assert_eq!(requests(&run.handle(prefetch_chats(vec![2]))), []);
+
+        run.tick_at(Timing::default().contacts_poll);
+        let effects = run.answer(CONTACTS, ready());
+        assert_no_prefetch_requests(
+            &effects,
+            "paused while contacts_refresh_pending and reload_open",
+        );
+        let list_tag = run.list_tag();
+        let reload_tag = run.tag(1, false);
+        assert_eq!(
+            requests(&run.answer(reload_tag, fixture("history-direct.json"))),
+            []
+        );
+        let epoch =
+            assert_prefetch_starts_for_chat(&run.answer(list_tag, chats_list_with_ids(1..=5)), 2);
+        assert_eq!(epoch, 1);
+
+        // Also test chats.list finishing before reload_open finishes.
+        let mut run = Run::new();
+        run.connect(pending());
+        run.answer(run.list_tag(), chats_list_with_ids(1..=5));
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.handle(prefetch_chats(vec![2]));
+        run.tick_at(Timing::default().contacts_poll);
+        run.answer(CONTACTS, ready());
+        let list_tag = run.list_tag();
+        let reload_tag = run.tag(1, false);
+        assert_no_prefetch_requests(
+            &run.answer(list_tag, chats_list_with_ids(1..=5)),
+            "paused while reload_open still in flight",
+        );
+        assert_prefetch_starts_for_chat(&run.answer(reload_tag, fixture("history-direct.json")), 2);
+    }
+
+    fn assert_prefetch_waits_for_open_paging_gates() {
+        // Unloaded open chat (!open.loaded).
+        let mut run = prefetch_ready(None, 1..=5);
+        run.handle(open(1));
+        assert_pauses_until(&mut run, |r| {
+            r.answer(r.tag(1, false), fixture("history-direct.json"))
+        });
+
+        // loading_older.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, page_for_chat(1, 100..150));
+        run.handle(Input::Action(Action::LoadOlder));
+        assert_pauses_until(&mut run, |r| {
+            r.answer(r.tag(1, true), page_for_chat(1, 50..100))
+        });
+
+        // loading_newer.
+        let mut run = ready_with_messages_after();
+        run.answer(run.list_tag(), chats_list_with_ids(1..=5));
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        run.handle(open_at(1, 50, anchor_at));
+        run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, run.state.opened),
+            json!({ "messages": [row_ts(50, anchor_at, "anchor")] }),
+        );
+        assert_pauses_until(&mut run, |r| {
+            r.answer(
+                Tag::After {
+                    chat_id: 1,
+                    open: r.state.opened,
+                },
+                json!({ "messages": [row_ts(51, anchor_at, "newer")], "next_rowid": 51, "has_more": true }),
+            )
+        });
+
+        // anchor_retrying.
+        let mut run = prefetch_ready(None, 1..=5);
+        set_wall(&mut run, at_time("2026-06-01T12:30:00.000Z"));
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        let after_at = at_time("2026-06-02T12:00:00.000Z");
+        run.handle(open_at(1, 50, anchor_at));
+        let burst: Vec<Value> = (100..150)
+            .map(|id| row_ts(id, after_at, "newer burst"))
+            .collect();
+        run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, run.state.opened),
+            json!({ "messages": burst }),
+        );
+        assert_pauses_until(&mut run, |r| {
+            r.answer(
+                history_kind_tag(1, HistoryKind::AnchorRetry, r.state.opened),
+                json!({ "messages": [row_ts(50, anchor_at, "anchor")] }),
+            );
+            let newer_fx = r.answer(
+                history_kind_tag(1, HistoryKind::Newer, r.state.opened),
+                json!({ "messages": [] }),
+            );
+            assert_no_prefetch_requests(&newer_fx, "paused while tail reload_open runs");
+            r.answer(r.tag(1, false), fixture("history-direct.json"))
+        });
+
+        // open.stale (after overflow before reload_open answers).
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.handle(notify(&json!({
+            "jsonrpc": "2.0", "method": "watch.overflow", "params": { "resume_after_rowid": 103 }
+        })));
+        assert_pauses_until(&mut run, |r| {
+            r.answer(r.tag(1, false), fixture("history-direct.json"))
+        });
+    }
+
+    #[test]
+    fn prefetch_pauses_for_contacts_and_every_foreground_rpc() {
+        assert_prefetch_waits_for_contacts_and_refresh();
+        assert_prefetch_waits_for_open_paging_gates();
+
+        // lists_waiting > 0.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.tick_at(Timing::default().chats_refresh);
+        assert_pauses_until(&mut run, |r| {
+            r.answer(r.list_tag(), chats_list_with_ids(1..=5))
+        });
+
+        // pending_open / chats_getting.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.handle(open(99));
+        assert_pauses_until(&mut run, |r| r.refuse(r.get_tag(99)));
+
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.handle(live(incoming(98, 900, "2026-12-09T13:00:00.000Z")));
+        assert_pauses_until(&mut run, |r| r.refuse(r.get_tag(98)));
+
+        // active_search.is_some().
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        let search_fx = run.handle(Input::Action(Action::SearchMessages {
+            query: "lunch".to_owned(),
+            chat_id: None,
+        }));
+        let [Tag::Search { seq }] = tags(&search_fx)[..] else {
+            panic!("expected search tag: {search_fx:?}");
+        };
+        assert_pauses_until(&mut run, |r| {
+            r.answer(Tag::Search { seq }, fixture("search-messages.json"))
+        });
+
+        // SendState::Sending in flight.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.handle(say("hello"));
+        assert_pauses_until(&mut run, |r| {
+            r.answer(send_tag(1), json!({ "ok": true, "id": 500 }))
+        });
+
+        // db_tries > 0 and db_retries non-empty.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.tick_at(Timing::default().chats_refresh);
+        run.answer_error(run.list_tag(), rpc_error(DATABASE_UNAVAILABLE));
+        assert_pauses_until(&mut run, |r| {
+            let retry_fx =
+                r.tick_at(Timing::default().chats_refresh + Timing::default().backoff_start);
+            assert_no_prefetch_requests(&retry_fx, "db_tries > 0 blocks prefetch while retrying");
+            r.answer(r.list_tag(), chats_list_with_ids(1..=5))
+        });
+
+        // blocked == true (both via LANE_BLOCKED and directly without active sends).
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.handle(say("first"));
+        run.handle(say("second"));
+        run.answer_error(send_tag(1), rpc_error(LANE_BLOCKED));
+        assert_eq!(requests(&run.handle(prefetch_chats(vec![2]))), []);
+
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.state.blocked = true;
+        assert_pauses_until(&mut run, |r| {
+            r.state.blocked = false;
+            r.handle(Input::Tick)
+        });
+    }
+
+    #[test]
+    fn prefetch_adopts_in_flight_request_on_open_and_handles_leave_or_db_error() {
+        // 1. Adopting in-flight prefetch on OpenChat emits 0 new RPCs and completes open + previews.
+        let mut run = prefetch_ready(
+            Some(PreviewSettings {
+                prefetch_max_bytes: 10 * 1024 * 1024,
+            }),
+            1..=5,
+        );
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        let effects = run.handle(prefetch_chats(vec![2]));
+        let [Tag::Prefetch { chat_id: 2, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 2: {effects:?}");
+        };
+
+        let effects = run.handle(open(2));
+        assert_eq!(
+            requests(&effects),
+            [],
+            "opening chat 2 must adopt in-flight prefetch instead of sending duplicate RPC"
+        );
+
+        let photos_chat2 = rewrite_chat_id(fixture("history-photos.json"), 2);
+        let effects = run.answer(Tag::Prefetch { chat_id: 2, epoch }, photos_chat2);
+        let view = conversation(&effects).expect("adopted prefetch must emit conversation");
+        assert_eq!(view.chat_id, 2);
+        assert_eq!(ids(&view), [101, 102, 103, 104, 105]);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConvertPreview(_))),
+            "adopted prefetch must schedule initial photo previews: {effects:?}"
+        );
+
+        // 2. Leave before arrival: adopt chat 3, switch back to chat 1, then chat 3 answers.
+        let effects = run.handle(prefetch_chats(vec![3]));
+        let [Tag::Prefetch { chat_id: 3, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 3: {effects:?}");
+        };
+        assert_eq!(requests(&run.handle(open(3))), []);
+        let back_to_1 = run.handle(open(1));
+        assert_eq!(conversation(&back_to_1).unwrap().chat_id, 1);
+
+        let effects = run.answer(
+            Tag::Prefetch { chat_id: 3, epoch },
+            page_for_chat(3, 301..304),
+        );
+        assert!(
+            !events(&effects)
+                .iter()
+                .any(|e| matches!(e, Event::Conversation(_))),
+            "left adopted prefetch must not hijack open chat 1: {effects:?}"
+        );
+        let reopen_3 = run.handle(open(3));
+        assert_eq!(
+            requests(&reopen_3),
+            [],
+            "left prefetch must populate chat_cache"
+        );
+        let view3 = conversation(&reopen_3).unwrap();
+        assert_eq!(view3.chat_id, 3);
+        assert_eq!(ids(&view3), [301, 302, 303]);
+
+        // 3. DATABASE_UNAVAILABLE on adopted prefetch emits notice and retries HistoryKind::Initial.
+        run.handle(open(1));
+        let effects = run.handle(prefetch_chats(vec![4]));
+        let [Tag::Prefetch { chat_id: 4, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 4: {effects:?}");
+        };
+        assert_eq!(requests(&run.handle(open(4))), []);
+        let open_gen = run.state.opened;
+        let effects = run.answer_error(
+            Tag::Prefetch { chat_id: 4, epoch },
+            rpc_error(DATABASE_UNAVAILABLE),
+        );
+        assert!(
+            events(&effects).contains(&&Event::Notice(Notice::DatabaseUnavailable)),
+            "adopted prefetch DB error must notify user: {effects:?}"
+        );
+        let retry_fx = run.tick_at(Timing::default().backoff_start);
+        assert_eq!(
+            tags(&retry_fx),
+            [Tag::History {
+                chat_id: 4,
+                kind: HistoryKind::Initial,
+                open: open_gen
+            }]
+        );
+    }
+
+    #[test]
+    fn prefetch_discards_dirty_in_flight_on_live_watch_event_and_refetches() {
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        // 1. Live new message marks in-flight prefetch dirty, discards stale reply, and refetches.
+        let effects = run.handle(prefetch_chats(vec![2]));
+        let [Tag::Prefetch { chat_id: 2, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 2: {effects:?}");
+        };
+        run.handle(live(incoming(2, 205, "2026-12-09T12:10:00.000Z")));
+
+        let effects = run.answer(
+            Tag::Prefetch { chat_id: 2, epoch },
+            page_for_chat(2, 201..202),
+        );
+        assert!(
+            run.state.chat_cache.get_mut(2).is_none(),
+            "dirty prefetch must not cache stale snapshot"
+        );
+        assert_eq!(
+            tags(&effects),
+            [Tag::Prefetch { chat_id: 2, epoch }],
+            "dirty prefetch must immediately re-fetch chat 2"
+        );
+
+        run.answer(
+            Tag::Prefetch { chat_id: 2, epoch },
+            page_for_chat(2, 201..206),
+        );
+        let effects = run.handle(open(2));
+        assert_eq!(requests(&effects), []);
+        assert_eq!(
+            ids(&conversation(&effects).unwrap()),
+            [201, 202, 203, 204, 205]
+        );
+
+        // 2. Live edit marks dirty AND opening an already-dirty prefetch does NOT adopt it.
+        run.handle(open(1));
+        let effects = run.handle(prefetch_chats(vec![3]));
+        let [Tag::Prefetch { chat_id: 3, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 3: {effects:?}");
+        };
+        let mut edit_3 = incoming(3, 301, "2026-12-09T12:00:00.000Z");
+        edit_3["guid"] = json!("M301");
+        edit_3["type"] = json!("edited");
+        edit_3["text"] = json!("edited live");
+        edit_3["edited_at"] = json!("2026-12-09T12:25:00.000Z");
+        run.handle(live(edit_3));
+
+        let open_3_fx = run.handle(open(3));
+        assert_eq!(
+            tags(&open_3_fx),
+            [Tag::History {
+                chat_id: 3,
+                kind: HistoryKind::Initial,
+                open: run.state.opened
+            }],
+            "opening chat 3 while its prefetch is already dirty must send a fresh HistoryKind::Initial"
+        );
+        // Late dirty prefetch answer must neither hijack nor cache over the open chat.
+        run.answer(
+            Tag::Prefetch { chat_id: 3, epoch },
+            page_for_chat(3, 301..303),
+        );
+        run.answer(run.tag(3, false), page_for_chat(3, 301..304));
+
+        // 3. Live reaction marks dirty and triggers refetch on answer.
+        run.handle(open(1));
+        let effects = run.handle(prefetch_chats(vec![4]));
+        let [Tag::Prefetch { chat_id: 4, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 4: {effects:?}");
+        };
+        let mut react_4 = fixture("notify-reaction.json");
+        react_4["params"]["message"]["chat_id"] = json!(4);
+        run.handle(notify(&react_4));
+        let effects = run.answer(
+            Tag::Prefetch { chat_id: 4, epoch },
+            page_for_chat(4, 401..402),
+        );
+        assert!(run.state.chat_cache.get_mut(4).is_none());
+        assert_eq!(tags(&effects), [Tag::Prefetch { chat_id: 4, epoch }]);
+    }
+
+    #[test]
+    fn prefetch_errors_are_silent_never_loop_and_recover_after_chats_list_or_epoch() {
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        let effects = run.handle(prefetch_chats(vec![2, 3, 4]));
+        let [Tag::Prefetch { chat_id: 2, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 2: {effects:?}");
+        };
+
+        // DATABASE_UNAVAILABLE on unadopted prefetch is silent and advances to chat 3.
+        let effects = run.answer_error(
+            Tag::Prefetch { chat_id: 2, epoch },
+            rpc_error(DATABASE_UNAVAILABLE),
+        );
+        assert!(
+            !events(&effects)
+                .iter()
+                .any(|e| matches!(e, Event::Notice(Notice::DatabaseUnavailable))),
+            "background prefetch DB error must not emit notice: {effects:?}"
+        );
+        assert_eq!(run.state.db_retries, []);
+        assert_eq!(run.state.db_tries, 0);
+        assert_eq!(tags(&effects), [Tag::Prefetch { chat_id: 3, epoch }]);
+
+        // Input::RequestFailed on chat 3 does not loop and advances to chat 4.
+        let effects = run.handle(Input::RequestFailed {
+            tag: Tag::Prefetch { chat_id: 3, epoch },
+            error: LinkError::Closed,
+        });
+        assert_eq!(tags(&effects), [Tag::Prefetch { chat_id: 4, epoch }]);
+
+        // Malformed JSON on chat 4 does not loop when idle.
+        let effects = run.answer(
+            Tag::Prefetch { chat_id: 4, epoch },
+            json!({ "unexpected": true }),
+        );
+        assert_eq!(requests(&effects), []);
+        assert_eq!(requests(&run.tick_at(secs(1))), []);
+
+        // Successful chats.list refresh clears failed set and resumes from chat 2.
+        run.tick_at(Timing::default().chats_refresh);
+        let effects = run.answer(run.list_tag(), chats_list_with_ids(1..=5));
+        assert_eq!(tags(&effects), [Tag::Prefetch { chat_id: 2, epoch }]);
+
+        // Fail chat 2 again, then overflow (epoch bump) clears failed set too.
+        run.answer_error(
+            Tag::Prefetch { chat_id: 2, epoch },
+            rpc_error(DATABASE_UNAVAILABLE),
+        );
+        run.handle(notify(&json!({
+            "jsonrpc": "2.0",
+            "method": "watch.overflow",
+            "params": { "resume_after_rowid": 103 }
+        })));
+        let effects = run.answer(run.tag(1, false), fixture("history-direct.json"));
+        let [
+            Tag::Prefetch {
+                chat_id: 2,
+                epoch: new_epoch,
+            },
+        ] = tags(&effects)[..]
+        else {
+            panic!("expected epoch-cleared retry for chat 2: {effects:?}");
+        };
+        assert_ne!(new_epoch, epoch);
+    }
+
+    fn assert_invalidation_discards_old_epoch_and_resumes(
+        mut run: Run,
+        epoch0: u64,
+        invalidate: impl FnOnce(&mut Run),
+        settle: impl FnOnce(&mut Run) -> Vec<Effect>,
+    ) {
+        invalidate(&mut run);
+        let late = run.answer(
+            Tag::Prefetch {
+                chat_id: 2,
+                epoch: epoch0,
+            },
+            page_for_chat(2, 201..203),
+        );
+        assert_eq!(requests(&late), []);
+        assert!(run.state.chat_cache.get_mut(2).is_none());
+        let resumed = settle(&mut run);
+        let epoch1 = assert_prefetch_starts_for_chat(&resumed, 2);
+        assert_ne!(epoch1, epoch0);
+    }
+
+    #[test]
+    fn prefetch_invalidates_and_resumes_after_overflow_reconnect_and_contacts_ready() {
+        // 1. watch.overflow.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        let epoch0 = assert_prefetch_starts_for_chat(&run.handle(prefetch_chats(vec![2])), 2);
+        assert_invalidation_discards_old_epoch_and_resumes(
+            run,
+            epoch0,
+            |r| {
+                r.handle(notify(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "watch.overflow",
+                    "params": { "resume_after_rowid": 103 }
+                })));
+            },
+            |r| r.answer(r.tag(1, false), fixture("history-direct.json")),
+        );
+
+        // 2. Link drop + reconnect.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        let epoch0 = assert_prefetch_starts_for_chat(&run.handle(prefetch_chats(vec![2])), 2);
+        assert_invalidation_discards_old_epoch_and_resumes(
+            run,
+            epoch0,
+            |r| {
+                r.handle(ended());
+                r.tick_at(Timing::default().backoff_start);
+                link_up(r);
+            },
+            |r| {
+                r.answer(r.tag(1, false), fixture("history-direct.json"));
+                r.answer(r.list_tag(), chats_list_with_ids(1..=5))
+            },
+        );
+
+        // 3. Contacts::Ready (even via late poll after Contacts::GaveUp).
+        let mut run = Run::new();
+        run.connect(pending());
+        run.answer(run.list_tag(), chats_list_with_ids(1..=5));
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.handle(prefetch_chats(vec![2]));
+        for s in (2..60).step_by(2) {
+            let fx = run.tick_at(secs(s));
+            if tags(&fx).contains(&CONTACTS) && s < 58 {
+                run.answer(CONTACTS, pending());
+            }
+        }
+        let gave_up_fx = run.tick_at(Timing::default().contacts_give_up);
+        assert_no_prefetch_requests(&gave_up_fx, "paused while 60s chats.list is in flight");
+        let epoch0 = assert_prefetch_starts_for_chat(
+            &run.answer(run.list_tag(), chats_list_with_ids(1..=5)),
+            2,
+        );
+        assert_invalidation_discards_old_epoch_and_resumes(
+            run,
+            epoch0,
+            |r| {
+                r.answer(CONTACTS, ready());
+            },
+            |r| {
+                r.answer(r.tag(1, false), fixture("history-direct.json"));
+                r.answer(r.list_tag(), chats_list_with_ids(1..=5))
+            },
+        );
+    }
+
+    #[test]
+    fn prefetch_never_evicts_user_visited_chats_from_full_cache() {
+        // 1. 20 user-visited chats (1..=20) cached, chat 21 open: prefetching chat 22 must not run.
+        let mut run = prefetch_ready(None, 1..=23);
+        for cid in 1..=21 {
+            opened(&mut run, cid, page_for_chat(cid, 1..3));
+        }
+        let effects = run.handle(prefetch_chats(vec![22]));
+        assert_eq!(requests(&effects), []);
+        for cid in 1..=20 {
+            assert!(
+                run.state.chat_cache.get_mut(cid).is_some(),
+                "user-visited chat {cid} must remain cached"
+            );
+        }
+        assert_eq!(requests(&run.handle(open(1))), []);
+
+        // 2. 19 user-visited chats (1..=19) + 1 older prefetched chat (22), chat 21 open:
+        // prefetching chat 23 evicts older prefetched chat 22 and keeps all 19 user-visited chats.
+        let mut run = prefetch_ready(None, 1..=23);
+        for cid in 1..=19 {
+            opened(&mut run, cid, page_for_chat(cid, 1..3));
+        }
+        opened(&mut run, 21, page_for_chat(21, 1..3));
+
+        let effects = run.handle(prefetch_chats(vec![22]));
+        let [Tag::Prefetch { chat_id: 22, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 22: {effects:?}");
+        };
+        run.answer(
+            Tag::Prefetch { chat_id: 22, epoch },
+            page_for_chat(22, 1..3),
+        );
+        assert!(run.state.chat_cache.get_mut(22).is_some());
+
+        let effects = run.handle(prefetch_chats(vec![23]));
+        let [Tag::Prefetch { chat_id: 23, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 23: {effects:?}");
+        };
+        run.answer(
+            Tag::Prefetch { chat_id: 23, epoch },
+            page_for_chat(23, 1..3),
+        );
+        assert!(
+            run.state.chat_cache.get_mut(22).is_none(),
+            "older prefetched chat 22 must be evicted to make room for chat 23"
+        );
+        assert!(
+            run.state.chat_cache.get_mut(23).is_some(),
+            "chat 23 must be cached"
+        );
+        for cid in 1..=19 {
+            assert!(
+                run.state.chat_cache.get_mut(cid).is_some(),
+                "user-visited chat {cid} must remain cached"
+            );
+        }
+        assert_eq!(requests(&run.handle(open(23))), []);
+        assert_eq!(requests(&run.handle(open(1))), []);
+
+        // 3. 18 user-visited chats (1..=18) + 2 prefetched chats (22 older, 23 newer), chat 21
+        // open: opening chat 24 stashes user-visited chat 21 and evicts the oldest prefetched
+        // entry (22) while retaining the newer prefetched entry (23) and all user-visited chats.
+        let mut run = prefetch_ready(None, 1..=25);
+        for cid in 1..=18 {
+            opened(&mut run, cid, page_for_chat(cid, 1..3));
+        }
+        opened(&mut run, 21, page_for_chat(21, 1..3));
+
+        for cid in [22, 23] {
+            let effects = run.handle(prefetch_chats(vec![cid]));
+            let [Tag::Prefetch { chat_id, epoch }] = tags(&effects)[..] else {
+                panic!("expected prefetch for chat {cid}: {effects:?}");
+            };
+            assert_eq!(chat_id, cid);
+            run.answer(Tag::Prefetch { chat_id, epoch }, page_for_chat(cid, 1..3));
+        }
+
+        opened(&mut run, 24, page_for_chat(24, 1..3));
+        assert!(
+            run.state.chat_cache.get_mut(22).is_none(),
+            "oldest prefetched chat 22 must be evicted when stashing user-visited chat 21"
+        );
+        assert!(
+            run.state.chat_cache.get_mut(23).is_some(),
+            "newer prefetched chat 23 must remain cached"
+        );
+        for cid in (1..=18).chain(std::iter::once(21)) {
+            assert!(
+                run.state.chat_cache.get_mut(cid).is_some(),
+                "user-visited chat {cid} must remain cached"
+            );
+        }
+    }
+
+    #[test]
+    fn prefetch_ok_resets_db_tries_and_recovers_after_prior_db_error() {
+        // 1. Unadopted non-stale Tag::Prefetch Ok resets db_tries after a prior DATABASE_UNAVAILABLE
+        // on chats.list, so a later non-DB failure on the queued ChatsList retry does not stall.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        let effects = run.handle(prefetch_chats(vec![2, 3]));
+        let [Tag::Prefetch { chat_id: 2, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 2: {effects:?}");
+        };
+
+        run.tick_at(Timing::default().chats_refresh);
+        run.answer_error(run.list_tag(), rpc_error(DATABASE_UNAVAILABLE));
+        assert_eq!(run.state.db_tries, 1);
+
+        run.answer(
+            Tag::Prefetch { chat_id: 2, epoch },
+            page_for_chat(2, 201..203),
+        );
+        assert_eq!(
+            run.state.db_tries, 0,
+            "non-stale unadopted prefetch Ok must reset db_tries"
+        );
+
+        run.tick_at(Timing::default().chats_refresh + Timing::default().backoff_start);
+        let effects = run.answer_error(run.list_tag(), rpc_error(-32000));
+        assert_eq!(run.state.db_retries, []);
+        assert_eq!(
+            tags(&effects),
+            [Tag::Prefetch { chat_id: 3, epoch }],
+            "prefetching must resume once db_retries drains and db_tries is 0"
+        );
+
+        // 2. Adopted non-stale Tag::Prefetch Ok also resets db_tries.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        let effects = run.handle(prefetch_chats(vec![2]));
+        let [Tag::Prefetch { chat_id: 2, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 2: {effects:?}");
+        };
+        assert_eq!(requests(&run.handle(open(2))), []);
+
+        run.tick_at(Timing::default().chats_refresh);
+        run.answer_error(run.list_tag(), rpc_error(DATABASE_UNAVAILABLE));
+        assert_eq!(run.state.db_tries, 1);
+
+        run.answer(
+            Tag::Prefetch { chat_id: 2, epoch },
+            page_for_chat(2, 201..203),
+        );
+        assert_eq!(
+            run.state.db_tries, 0,
+            "non-stale adopted prefetch Ok must reset db_tries"
+        );
+
+        run.tick_at(Timing::default().chats_refresh + Timing::default().backoff_start);
+        run.answer_error(run.list_tag(), rpc_error(-32000));
+        let effects = run.handle(prefetch_chats(vec![3]));
+        assert_eq!(tags(&effects), [Tag::Prefetch { chat_id: 3, epoch }]);
+
+        // 3. Stale Tag::Prefetch Ok does not reset db_tries.
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+        let effects = run.handle(prefetch_chats(vec![2]));
+        let [
+            Tag::Prefetch {
+                chat_id: 2,
+                epoch: old_epoch,
+            },
+        ] = tags(&effects)[..]
+        else {
+            panic!("expected prefetch for chat 2: {effects:?}");
+        };
+        run.state.prefetch_epoch = old_epoch.wrapping_add(1);
+        run.state.prefetch_in_flight = None;
+        run.tick_at(Timing::default().chats_refresh);
+        run.answer_error(run.list_tag(), rpc_error(DATABASE_UNAVAILABLE));
+        assert_eq!(run.state.db_tries, 1);
+
+        run.answer(
+            Tag::Prefetch {
+                chat_id: 2,
+                epoch: old_epoch,
+            },
+            page_for_chat(2, 201..203),
+        );
+        assert_eq!(
+            run.state.db_tries, 1,
+            "stale prefetch Ok must not clear db_tries"
+        );
+    }
+
+    #[test]
+    fn late_prefetch_does_not_overwrite_existing_user_visited_chat_cache_entry() {
+        let mut run = prefetch_ready(None, 1..=5);
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        let effects = run.handle(prefetch_chats(vec![2]));
+        let [Tag::Prefetch { chat_id: 2, epoch }] = tags(&effects)[..] else {
+            panic!("expected prefetch for chat 2: {effects:?}");
+        };
+
+        // Open chat 2 via anchor, jump to latest, and leave so a user-visited entry is stashed.
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        run.handle(open_at(2, 150, anchor_at));
+        run.answer(
+            history_kind_tag(2, HistoryKind::Anchor, run.state.opened),
+            json!({ "messages": [row_ts(150, anchor_at, "anchor")] }),
+        );
+        run.handle(Input::Action(Action::JumpToLatest));
+        run.answer(run.tag(2, false), page_for_chat(2, 201..206));
+        run.handle(open(1));
+
+        // Late non-dirty prefetch reply must not overwrite the user-visited ChatCache entry.
+        run.answer(
+            Tag::Prefetch { chat_id: 2, epoch },
+            page_for_chat(2, 201..203),
+        );
+        let cached = run
+            .state
+            .chat_cache
+            .get_mut(2)
+            .expect("user-visited chat 2 must remain cached");
+        assert!(
+            !cached.prefetched,
+            "user-visited cache entry must not be replaced by a prefetched entry"
+        );
+        let reopen_fx = run.handle(open(2));
+        assert_eq!(requests(&reopen_fx), []);
+        let view = conversation(&reopen_fx).expect("reopen cached chat 2");
+        assert_eq!(ids(&view), [201, 202, 203, 204, 205]);
     }
 }

@@ -58,6 +58,9 @@ impl PendingKey {
 /// How long typing pauses before unified search dispatches a full-history RPC search.
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// Maximum number of visible non-open chats sent to the session's idle prefetch scheduler.
+pub(crate) const PREFETCH_CHAT_LIMIT: usize = 8;
+
 /// What selecting a row in the unified Search overlay opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchTarget {
@@ -234,6 +237,8 @@ pub struct App {
     pub(crate) pending_recenter: Option<(i64, MessageKey)>,
     /// Chat awaiting return to the live tail after `JumpToLatest` or sending from detached history.
     pub(crate) pending_jump_to_latest: Option<i64>,
+    /// Last prefetch target list emitted after draw, used to suppress duplicate actions.
+    pub(crate) last_prefetch_targets: Vec<i64>,
     pub(crate) quit: bool,
 }
 
@@ -293,6 +298,7 @@ impl App {
             pending_search_jump: None,
             pending_recenter: None,
             pending_jump_to_latest: None,
+            last_prefetch_targets: Vec::new(),
             quit: false,
         }
     }
@@ -449,6 +455,53 @@ impl App {
 
     pub fn take_clear_screen(&mut self) -> bool {
         std::mem::take(&mut self.clear_screen)
+    }
+
+    fn prefetch_candidates(&self) -> Vec<i64> {
+        let visible = self.visible_chats();
+        let open_id = self
+            .opened
+            .or_else(|| self.conversation.as_ref().map(|c| c.chat_id));
+        let mut targets = Vec::with_capacity(PREFETCH_CHAT_LIMIT);
+        let mut push_unique = |id: i64| {
+            if targets.len() < PREFETCH_CHAT_LIMIT && Some(id) != open_id && !targets.contains(&id)
+            {
+                targets.push(id);
+            }
+        };
+
+        for chat in &visible {
+            if chat.unread {
+                push_unique(chat.id);
+            }
+        }
+        for idx in [
+            self.chat_cursor.checked_sub(1),
+            Some(self.chat_cursor),
+            self.chat_cursor.checked_add(1),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(chat) = visible.get(idx) {
+                push_unique(chat.id);
+            }
+        }
+        for chat in &visible {
+            push_unique(chat.id);
+        }
+
+        targets
+    }
+
+    /// Returns an updated prefetch target list when the visible candidate set changes.
+    pub fn take_prefetch_action(&mut self) -> Option<Action> {
+        let targets = self.prefetch_candidates();
+        if targets == self.last_prefetch_targets {
+            return None;
+        }
+        self.last_prefetch_targets.clone_from(&targets);
+        Some(Action::PrefetchChats { chat_ids: targets })
     }
 
     pub fn close_images(&mut self) {
@@ -952,8 +1005,8 @@ mod tests {
     use std::time::Duration;
 
     use tapback_core::session::{
-        AttachmentKind, AttachmentState, AttachmentView, Event, LinkState, MessageKey, Notice,
-        PreviewState,
+        Action, AttachmentKind, AttachmentState, AttachmentView, Event, LinkState, MessageKey,
+        Notice, PreviewState,
     };
 
     use super::{ActivityState, App, Focus};
@@ -1565,5 +1618,84 @@ mod tests {
             app.activity.as_ref().map(|a| &a.state),
             Some(&ActivityState::ChatUnavailable)
         );
+    }
+
+    #[test]
+    fn prefetch_candidates_prioritize_unread_then_neighbors_then_top_recent_within_cap() {
+        let mut app = app();
+        let list = (1..=12)
+            .map(|id| {
+                let mut item = chat(id, &format!("Chat {id}"));
+                item.unread = matches!(id, 9 | 11);
+                item
+            })
+            .collect();
+        app.on_session(Event::Chats(list));
+        app.opened = Some(5);
+        app.chat_cursor = 4;
+
+        assert_eq!(
+            app.take_prefetch_action(),
+            Some(Action::PrefetchChats {
+                chat_ids: vec![9, 11, 4, 6, 1, 2, 3, 7],
+            })
+        );
+        assert_eq!(app.take_prefetch_action(), None);
+
+        app.chat_cursor = 6;
+        assert_eq!(
+            app.take_prefetch_action(),
+            Some(Action::PrefetchChats {
+                chat_ids: vec![9, 11, 6, 7, 8, 1, 2, 3],
+            })
+        );
+    }
+
+    #[test]
+    fn prefetch_candidates_respect_known_only_and_emit_when_toggled() {
+        use crate::test_support::unknown_chat;
+
+        let mut empty = app();
+        assert_eq!(empty.take_prefetch_action(), None);
+        empty.on_session(Event::Chats(vec![chat(1, "Chat 1")]));
+        empty.opened = Some(1);
+        assert_eq!(empty.take_prefetch_action(), None);
+
+        let mut app = app();
+        let mut c2 = unknown_chat(2, "unknown-2@example.com");
+        c2.unread = true;
+        app.on_session(Event::Chats(vec![
+            chat(1, "Chat 1"),
+            c2,
+            chat(3, "Chat 3"),
+            unknown_chat(4, "unknown-4@example.com"),
+            chat(5, "Chat 5"),
+            unknown_chat(6, "unknown-6@example.com"),
+        ]));
+        app.opened = Some(1);
+        app.chat_cursor = 0;
+        app.known_only = true;
+
+        assert_eq!(
+            app.take_prefetch_action(),
+            Some(Action::PrefetchChats {
+                chat_ids: vec![3, 5],
+            })
+        );
+
+        app.known_only = false;
+        assert_eq!(
+            app.take_prefetch_action(),
+            Some(Action::PrefetchChats {
+                chat_ids: vec![2, 3, 4, 5, 6],
+            })
+        );
+
+        app.on_session(Event::Chats(vec![chat(1, "Chat 1")]));
+        assert_eq!(
+            app.take_prefetch_action(),
+            Some(Action::PrefetchChats { chat_ids: vec![] })
+        );
+        assert_eq!(app.take_prefetch_action(), None);
     }
 }

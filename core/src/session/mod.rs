@@ -70,6 +70,10 @@ pub enum Action {
     },
     /// Cancel any in-flight search so a late response is ignored.
     ClearSearch,
+    /// Hints which closed chats the session may warm in `ChatCache` when idle, in priority order.
+    PrefetchChats {
+        chat_ids: Vec<i64>,
+    },
 }
 
 /// Settings governing automatic inline photo preview prefetching.

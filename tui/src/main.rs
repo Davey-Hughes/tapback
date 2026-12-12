@@ -611,6 +611,9 @@ fn window<B: Backend>(
         for action in app.after_draw() {
             session.send(action);
         }
+        if let Some(action) = app.take_prefetch_action() {
+            session.send(action);
+        }
         loop {
             let first = match app.next_timeout() {
                 Some(wait) => match inputs.recv_timeout(wait) {
@@ -2588,5 +2591,71 @@ mod tests {
         assert!(text.contains(" Search "), "{text}");
         assert!(text.contains("MESSAGES"), "{text}");
         assert_ne!(app.search.results.len(), 0);
+    }
+
+    #[test]
+    fn window_prefetches_visible_neighbor_after_startup_open_for_instant_switch() {
+        let fake = FakeImsg::new()
+            .reply("status", fixture("status-ready.json"))
+            .reply("watch.subscribe", json!({"subscription": 1}))
+            .reply("chats.list", fixture("chats.json"))
+            .reply_once("messages.history", fixture("history-direct.json"))
+            .reply("messages.history", fixture("history-group.json"));
+        let dir = tempfile::tempdir().unwrap();
+        let session = Arc::new(Session::open(options(Arc::new(fake.clone()), dir.path())));
+        let mut app = app();
+        let mut step = 0;
+        let observer = fake.clone();
+        let (fatal, mut terminal) =
+            drive(&session, &mut app, move |event| match (step, event) {
+                (0, Event::Conversation(Some(view)))
+                    if view.chat_id == 1 && !view.messages.is_empty() =>
+                {
+                    let deadline = Instant::now() + WAIT;
+                    while !observer.requests().iter().any(|req| {
+                        req["method"] == "messages.history" && req["params"]["chat_id"] == 2
+                    }) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "background prefetch for chat 2 did not start within {WAIT:?}"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    step = 1;
+                    vec![press(KeyCode::Down)]
+                }
+                (1, Event::Conversation(Some(view)))
+                    if view.chat_id == 2 && !view.messages.is_empty() =>
+                {
+                    step = 2;
+                    vec![ctrl_c()]
+                }
+                _ => Vec::new(),
+            });
+        assert_eq!(fatal, None);
+        assert_eq!(app.conversation.as_ref().map(|c| c.chat_id), Some(2));
+
+        terminal.draw(|frame| ui::render(&mut app, frame)).unwrap();
+        let whole = screen(&terminal).join("\n");
+        assert!(whole.contains("Weekend plans"), "{whole}");
+        assert!(whole.contains("Bringing snacks"), "{whole}");
+
+        let history_chat_ids: Vec<i64> = fake
+            .requests()
+            .into_iter()
+            .filter(|req| req["method"] == "messages.history")
+            .filter_map(|req| req["params"]["chat_id"].as_i64())
+            .collect();
+        assert_eq!(history_chat_ids.first(), Some(&1), "{history_chat_ids:?}");
+        assert_eq!(
+            history_chat_ids.iter().filter(|&&id| id == 1).count(),
+            1,
+            "{history_chat_ids:?}"
+        );
+        assert_eq!(
+            history_chat_ids.iter().filter(|&&id| id == 2).count(),
+            1,
+            "{history_chat_ids:?}"
+        );
     }
 }
