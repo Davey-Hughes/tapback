@@ -17,8 +17,10 @@ image.workspace = true
 jiff.workspace = true
 ratatui.workspace = true
 ratatui-image.workspace = true
+serde.workspace = true
 tapback-core = { path = "../core" }
 textwrap.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

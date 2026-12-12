@@ -11,6 +11,7 @@ use tapback_core::session::{
 
 use crate::app::{App, Focus, PendingKey, SEARCH_DEBOUNCE, SearchState, SearchTarget, VimMode};
 use crate::compose::Draft;
+use crate::state::UiState;
 
 /// How many rows a turn of the wheel scrolls.
 const WHEEL_ROWS: u16 = 3;
@@ -291,6 +292,12 @@ impl App {
         let selected = self.selected_chat_id();
         self.known_only = !self.known_only;
         self.reanchor_chat_cursor(selected);
+        if let Some(path) = &self.ui_state_path {
+            let _ = UiState {
+                known_only: self.known_only,
+            }
+            .save(path);
+        }
     }
 
     fn clear_message_search(&mut self) {
@@ -362,6 +369,7 @@ impl App {
         self.reveal_cursor = true;
         self.scroll_anchor = None;
         self.pending_recenter = None;
+        self.pending_jump_to_latest = None;
         self.center_cursor = false;
     }
 
@@ -456,6 +464,7 @@ impl App {
                 self.center_cursor = false;
                 self.scroll_anchor = None;
                 self.pending_recenter = None;
+                self.pending_jump_to_latest = None;
                 self.newer_asked = None;
                 self.older_asked = None;
                 actions.push(Action::OpenChatAt {
@@ -472,19 +481,21 @@ impl App {
         if self.vim && self.vim_mode == VimMode::Normal {
             return self.compose_normal_key(key);
         }
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let newline_enter = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         if key.code == KeyCode::Esc {
-            if self.vim {
+            if self.vim
+                && let Some(draft) = self.compose_draft()
+            {
+                draft.clamp_normal();
                 self.vim_mode = VimMode::Normal;
                 self.clear_vim_pending();
                 self.insert_undo_saved = false;
-                if let Some(draft) = self.compose_draft() {
-                    draft.clamp_normal();
-                }
             } else {
                 self.set_focus(Focus::Messages);
             }
-        } else if key.code == KeyCode::Enter && !alt {
+        } else if key.code == KeyCode::Enter && !newline_enter {
             self.clear_vim_pending();
             self.insert_undo_saved = false;
             return self.send();
@@ -539,15 +550,20 @@ impl App {
             }
             return Vec::new();
         }
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let newline_enter = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         if key.code == KeyCode::Esc {
             self.set_focus(Focus::Messages);
             return Vec::new();
         }
-        if key.code == KeyCode::Enter && !alt {
-            self.clear_vim_pending();
-            self.insert_undo_saved = false;
-            return self.send();
+        if key.code == KeyCode::Enter {
+            if !newline_enter {
+                self.clear_vim_pending();
+                self.insert_undo_saved = false;
+                return self.send();
+            }
+            return Vec::new();
         }
         if !plain(key) || self.compose_chat().is_none() {
             return Vec::new();
@@ -743,6 +759,7 @@ impl App {
         if has_newer {
             self.pending_search_jump = None;
             self.pending_recenter = None;
+            self.pending_jump_to_latest = shown;
             self.center_cursor = false;
             self.newer_asked = None;
         }
@@ -860,6 +877,7 @@ impl App {
         self.reveal_cursor = true;
         self.scroll_anchor = None;
         self.pending_recenter = None;
+        self.pending_jump_to_latest = None;
         self.center_cursor = false;
         self.sync_search_match_to_cursor();
     }
@@ -871,6 +889,11 @@ impl App {
         self.center_cursor = false;
         self.pending_search_jump = None;
         self.pending_recenter = None;
+        self.pending_jump_to_latest = self
+            .conversation
+            .as_ref()
+            .map(|conversation| conversation.chat_id)
+            .or(self.opened);
         self.newer_asked = None;
         vec![Action::JumpToLatest]
     }
@@ -900,6 +923,7 @@ impl App {
         self.reveal_cursor = true;
         self.scroll_anchor = None;
         self.pending_recenter = None;
+        self.pending_jump_to_latest = None;
         self.center_cursor = false;
         self.sync_search_match_to_cursor();
     }
@@ -926,6 +950,7 @@ impl App {
         self.reveal_cursor = true;
         self.scroll_anchor = None;
         self.pending_recenter = None;
+        self.pending_jump_to_latest = None;
         self.center_cursor = false;
         self.sync_search_match_to_cursor();
     }
@@ -1013,18 +1038,19 @@ impl App {
         else {
             return;
         };
-        let typed = self
-            .drafts
-            .get(&conversation.chat_id)
-            .map_or("", Draft::text);
-        let copy = if typed.trim().is_empty() {
-            text.clone()
+        let chat_id = conversation.chat_id;
+        let text = text.clone();
+        let save_undo = self.vim;
+        let draft = self.drafts.entry(chat_id).or_default();
+        if save_undo {
+            draft.save_undo();
+        }
+        let copy = if draft.text().trim().is_empty() {
+            text
         } else {
-            format!("{typed}\n{text}")
+            format!("{}\n{text}", draft.text())
         };
-        let mut draft = Draft::default();
-        draft.insert(&copy);
-        self.drafts.insert(conversation.chat_id, draft);
+        draft.replace(&copy);
         self.enter_compose_insert();
     }
 
@@ -1045,6 +1071,9 @@ impl App {
     fn scroll_messages(&mut self, toward: Toward, rows: u16) {
         self.scroll_anchor = None;
         self.pending_recenter = None;
+        self.pending_jump_to_latest = None;
+        self.reveal_loading_older = false;
+        self.reveal_loading_newer = false;
         self.center_cursor = false;
         // Drawing clamps the scroll to the conversation's height.
         self.scroll_from_bottom = match toward {
@@ -1139,11 +1168,17 @@ impl App {
             self.enter_compose_insert();
             return Vec::new();
         }
-        if let Some(&(_, index)) = self.areas.message_rows.iter().find(|(rect, _)| hit(rect)) {
+        if let Some(&(_, index)) = self.areas.message_rows.iter().find(|(rect, _)| hit(rect))
+            && self
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| index < conversation.messages.len())
+        {
             // What was clicked is on screen already: revealing it could move the view under the
             // pointer.
             self.message_cursor = Some(index);
             self.pending_recenter = None;
+            self.pending_jump_to_latest = None;
             self.center_cursor = false;
             self.sync_search_match_to_cursor();
             self.set_focus(Focus::Messages);
@@ -1503,6 +1538,7 @@ mod tests {
     #[test]
     fn alt_enter_and_ctrl_j_insert_a_newline() {
         for newline in [
+            with(KeyCode::Enter, KeyModifiers::SHIFT),
             with(KeyCode::Enter, KeyModifiers::ALT),
             // Ctrl-J as raw mode reads it.
             with(KeyCode::Char('j'), KeyModifiers::CONTROL),
@@ -3865,5 +3901,179 @@ mod tests {
         app.center_cursor = true;
         press(&mut app, KeyCode::End);
         assert!(!app.center_cursor);
+    }
+
+    #[test]
+    fn shift_enter_in_vim_insert_inserts_newline_with_undo_and_normal_does_not_send() {
+        let mut app = connected();
+        app.vim = true;
+        open(&mut app, 1, Vec::new());
+
+        typed(&mut app, "first");
+        assert_eq!(app.on_input(&with(KeyCode::Enter, KeyModifiers::SHIFT)), []);
+        typed(&mut app, "second");
+        assert_eq!(draft(&app, 1), "first\nsecond");
+
+        // Esc enters Normal mode; Shift-Enter and Alt-Enter do NOT send in Normal mode.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.vim_mode, VimMode::Normal);
+        assert_eq!(app.on_input(&with(KeyCode::Enter, KeyModifiers::SHIFT)), []);
+        assert_eq!(app.on_input(&with(KeyCode::Enter, KeyModifiers::ALT)), []);
+        assert_eq!(draft(&app, 1), "first\nsecond");
+
+        // Undo reverts the insert session cleanly.
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(draft(&app, 1), "");
+
+        // Plain Enter in Normal mode still sends.
+        press(&mut app, KeyCode::Char('i'));
+        typed(&mut app, "go");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendText {
+                text: "go".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn vim_esc_on_disabled_compose_leaves_compose_without_unclamped_normal() {
+        // Disconnected compose: typing then disconnecting and pressing Esc leaves Compose cleanly.
+        let mut app = connected();
+        app.vim = true;
+        let mut view = conversation(1, Vec::new());
+        open_view(&mut app, view.clone());
+        typed(&mut app, "hello");
+        assert_eq!(app.drafts[&1].cursor(), 5);
+
+        view.can_send = false;
+        app.on_session(SessionEvent::Conversation(Some(view.clone())));
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(press(&mut app, KeyCode::Esc), []);
+        assert_eq!(app.focus, Focus::Messages);
+
+        // Reconnecting and returning to Compose starts in Insert mode (where EOL cursor is valid).
+        view.can_send = true;
+        app.on_session(SessionEvent::Conversation(Some(view)));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!((app.focus, app.vim_mode), (Focus::Compose, VimMode::Insert));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((app.focus, app.vim_mode), (Focus::Compose, VimMode::Normal));
+        assert_eq!(app.drafts[&1].cursor(), 4);
+
+        // Read-only compose: Esc leaves Compose directly without entering Normal mode.
+        let mut ro = App::new(true, true);
+        ro.vim = true;
+        ro.on_session(SessionEvent::Link(LinkState::Connected));
+        let mut ro_view = conversation(1, Vec::new());
+        ro_view.can_send = false;
+        ro.opened = Some(1);
+        ro.on_session(SessionEvent::Conversation(Some(ro_view)));
+        ro.focus = Focus::Compose;
+        assert_eq!(press(&mut ro, KeyCode::Esc), []);
+        assert_eq!(ro.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn e_copy_failed_send_preserves_vim_undo_stack() {
+        let mut app = connected();
+        app.vim = true;
+        let mut failed = mine(5, "retry me");
+        failed.send_state = Some(SendState::NotSent);
+        open(&mut app, 1, vec![failed]);
+
+        // Build two undo entries: "" -> "first" -> "first second".
+        typed(&mut app, "first");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('A'));
+        typed(&mut app, " second");
+        assert_eq!(draft(&app, 1), "first second");
+
+        // Leave compose, select the failed message, and press `e`.
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Focus::Messages);
+        app.message_cursor = Some(0);
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!((app.focus, app.vim_mode), (Focus::Compose, VimMode::Insert));
+        assert_eq!(draft(&app, 1), "first second\nretry me");
+
+        // Undoing steps back through `e`, then through prior draft edits.
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(draft(&app, 1), "first second");
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(draft(&app, 1), "first");
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(draft(&app, 1), "");
+    }
+
+    #[test]
+    fn click_ignores_stale_out_of_bounds_message_row() {
+        let mut app = connected();
+        open(
+            &mut app,
+            1,
+            (1..=5)
+                .map(|id| message(id, &format!("msg {id}")))
+                .collect(),
+        );
+        draw(&mut app, 80, 20);
+        let stale_rect = app
+            .areas
+            .message_rows
+            .iter()
+            .find(|(_, idx)| *idx == 4)
+            .map(|(rect, _)| *rect)
+            .expect("message 4 rendered");
+
+        // Conversation shrinks before the next draw (same burst as click).
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![message(1, "only one")],
+        ))));
+        app.message_cursor = None;
+        app.on_input(&click(stale_rect));
+        assert_eq!(app.message_cursor, None);
+
+        // Conversation closed before click is also ignored safely.
+        app.on_session(SessionEvent::Conversation(None));
+        app.on_input(&click(stale_rect));
+        assert_eq!(app.message_cursor, None);
+    }
+
+    #[test]
+    fn known_only_persists_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join(crate::state::UI_STATE_FILE);
+
+        let mut app = connected();
+        app.set_ui_state_path(state_path.clone());
+        assert!(!app.known_only);
+        app.focus = Focus::List;
+
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.known_only);
+        assert!(state_path.exists());
+
+        // Fresh App instance loads `known_only = true` from disk.
+        let mut restarted = connected();
+        restarted.set_ui_state_path(state_path.clone());
+        assert!(restarted.known_only);
+
+        // Toggling off persists `false`.
+        restarted.focus = Focus::List;
+        press(&mut restarted, KeyCode::Char('f'));
+        assert!(!restarted.known_only);
+        let mut third = connected();
+        third.set_ui_state_path(state_path.clone());
+        assert!(!third.known_only);
+
+        // Malformed file defaults safely to `false`.
+        std::fs::write(&state_path, "known_only = broken\n").unwrap();
+        let mut fourth = connected();
+        fourth.set_ui_state_path(state_path);
+        assert!(!fourth.known_only);
     }
 }

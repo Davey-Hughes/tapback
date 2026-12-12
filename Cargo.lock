@@ -2039,10 +2039,12 @@ dependencies = [
  "jiff",
  "ratatui",
  "ratatui-image",
+ "serde",
  "serde_json",
  "tapback-core",
  "tempfile",
  "textwrap",
+ "toml",
 ]
 
 [[package]]

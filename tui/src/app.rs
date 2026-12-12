@@ -1,6 +1,7 @@
 //! The window's state: what the session last said, and where the user is in it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -14,6 +15,7 @@ use tapback_core::session::{
 
 use crate::compose::Draft;
 use crate::images::{DecodeJob, DecodeOutcome, DecodeResult, ImageStore};
+use crate::state::UiState;
 use crate::wrap::find_matches;
 
 /// The pane that keys go to.
@@ -160,6 +162,10 @@ pub struct App {
     pub(crate) reveal_cursor: bool,
     /// The next frame centers the selected message vertically, then clears this.
     pub(crate) center_cursor: bool,
+    /// The next frame reveals the `loading older messages…` banner at row 0, then clears this.
+    pub(crate) reveal_loading_older: bool,
+    /// The next frame reveals the `loading newer messages…` banner at the bottom, then clears this.
+    pub(crate) reveal_loading_newer: bool,
     /// The next loop iteration clears and redraws the full terminal (set by Ctrl-L).
     pub(crate) clear_screen: bool,
     /// The first chat on screen.
@@ -212,6 +218,8 @@ pub struct App {
     pub(crate) insert_undo_saved: bool,
     /// When true, the chat list hides unknown handles/unnamed groups without known participants.
     pub known_only: bool,
+    /// Where persisted UI toggles (`ui.toml`) are loaded from and saved to, when configured.
+    pub(crate) ui_state_path: Option<PathBuf>,
     /// True while imsg is still warming up contact names.
     pub(crate) contacts_loading: bool,
     /// Active post-jump highlight query in the open conversation (`n`/`N` step, `Esc` clears).
@@ -224,6 +232,8 @@ pub struct App {
     pub(crate) pending_search_jump: Option<(i64, i64, Timestamp, String)>,
     /// Search hit waiting for initial `loading_newer` completion so the cursor stays on it.
     pub(crate) pending_recenter: Option<(i64, MessageKey)>,
+    /// Chat awaiting return to the live tail after `JumpToLatest` or sending from detached history.
+    pub(crate) pending_jump_to_latest: Option<i64>,
     pub(crate) quit: bool,
 }
 
@@ -246,6 +256,8 @@ impl App {
             areas: Areas::default(),
             reveal_cursor: false,
             center_cursor: false,
+            reveal_loading_older: false,
+            reveal_loading_newer: false,
             clear_screen: false,
             list_offset: 0,
             chats: Vec::new(),
@@ -256,7 +268,7 @@ impl App {
             activity: None,
             read_only,
             mouse,
-            message_style: MessageStyle::Rail,
+            message_style: MessageStyle::default(),
             imsg_location: None,
             tz: TimeZone::system(),
             clock: Timestamp::now,
@@ -273,14 +285,23 @@ impl App {
             vim_desired_col: None,
             insert_undo_saved: false,
             known_only: false,
+            ui_state_path: None,
             contacts_loading: false,
             active_message_search: None,
             message_search_match: None,
             search: SearchState::default(),
             pending_search_jump: None,
             pending_recenter: None,
+            pending_jump_to_latest: None,
             quit: false,
         }
+    }
+
+    /// Loads persisted UI toggles from `path` and remembers it for subsequent toggles.
+    pub fn set_ui_state_path(&mut self, path: PathBuf) {
+        let state = UiState::load(&path);
+        self.known_only = state.known_only;
+        self.ui_state_path = Some(path);
     }
 
     /// Clears any in-flight two-key Vim sequence and vertical-motion preferred column.
@@ -573,9 +594,14 @@ impl App {
             .is_some_and(|(cid, ..)| *cid == chat_id)
         {
             self.pending_search_jump = None;
+            self.active_message_search = None;
+            self.message_search_match = None;
         }
         if self.pending_recenter.is_some_and(|(cid, _)| cid == chat_id) {
             self.pending_recenter = None;
+        }
+        if self.pending_jump_to_latest == Some(chat_id) {
+            self.pending_jump_to_latest = None;
         }
         self.activity = Some(Activity {
             message_id: 0,
@@ -651,19 +677,41 @@ impl App {
         let previous = self.conversation.take();
         match (&previous, &next, self.message_cursor) {
             (Some(old), Some(new), cursor) if old.chat_id == new.chat_id => {
-                self.message_cursor = cursor.and_then(|cursor| {
-                    let key = old.messages.get(cursor).map(|message| message.key);
-                    key.and_then(|key| new.messages.iter().position(|m| m.key == key))
-                        .or_else(|| new.messages.len().checked_sub(1).map(|l| cursor.min(l)))
-                });
+                if self.pending_jump_to_latest == Some(new.chat_id) && !new.has_newer {
+                    self.pending_jump_to_latest = None;
+                    self.scroll_from_bottom = 0;
+                    self.scroll_anchor = None;
+                    self.message_cursor = None;
+                    self.reveal_loading_older = false;
+                    self.reveal_loading_newer = false;
+                } else {
+                    self.message_cursor = cursor.and_then(|cursor| {
+                        let key = old.messages.get(cursor).map(|message| message.key);
+                        key.and_then(|key| new.messages.iter().position(|m| m.key == key))
+                            .or_else(|| new.messages.len().checked_sub(1).map(|l| cursor.min(l)))
+                    });
+                    if !old.loading_older && new.loading_older && self.areas.oldest_on_screen {
+                        self.reveal_loading_older = true;
+                    } else if !new.loading_older {
+                        self.reveal_loading_older = false;
+                    }
+                    if !old.loading_newer && new.loading_newer && self.areas.newest_on_screen {
+                        self.reveal_loading_newer = true;
+                    } else if !new.loading_newer {
+                        self.reveal_loading_newer = false;
+                    }
+                }
             }
             _ => {
                 self.message_cursor = None;
                 self.center_cursor = false;
+                self.reveal_loading_older = false;
+                self.reveal_loading_newer = false;
                 self.scroll_from_bottom = 0;
                 self.scroll_anchor = None;
                 self.newer_asked = None;
                 self.pending_recenter = None;
+                self.pending_jump_to_latest = None;
                 self.clear_vim_pending();
                 self.insert_undo_saved = false;
                 let keep_jump = next.as_ref().is_some_and(|new| {
@@ -1494,5 +1542,27 @@ mod tests {
         assert!(app.center_cursor);
         assert_eq!(app.scroll_anchor, None);
         assert_eq!(app.pending_search_jump, None);
+    }
+
+    #[test]
+    fn failed_search_jump_clears_active_message_search_on_previous_chat() {
+        let mut app = app();
+        open(&mut app, 2, &[10, 11]);
+        app.opened = Some(99);
+        app.active_message_search = Some("lunch".to_owned());
+        app.message_search_match = Some(0);
+        app.pending_search_jump = Some((99, 500, now(), "lunch".to_owned()));
+        app.pending_jump_to_latest = Some(99);
+
+        app.on_session(Event::OpenChatFailed { chat_id: 99 });
+        assert_eq!(app.opened, Some(2));
+        assert_eq!(app.pending_search_jump, None);
+        assert_eq!(app.pending_jump_to_latest, None);
+        assert_eq!(app.active_message_search, None);
+        assert_eq!(app.message_search_match, None);
+        assert_eq!(
+            app.activity.as_ref().map(|a| &a.state),
+            Some(&ActivityState::ChatUnavailable)
+        );
     }
 }

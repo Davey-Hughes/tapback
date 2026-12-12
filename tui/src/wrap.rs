@@ -95,8 +95,22 @@ fn styled_line(text: String, style: Style) -> Line<'static> {
 /// The header shown above the first message of a consecutive-sender group, fit to `width` cells:
 /// `<sender> · HH:MM` for others in group chats, `HH:MM` for others in 1:1 chats, and `HH:MM · You`
 /// for the user's own messages.
+#[cfg(test)]
 #[must_use]
 pub fn header_line(view: &MessageView, width: u16, is_group: bool, time: &str) -> Line<'static> {
+    header_line_with(view, width, is_group, time, None)
+}
+
+/// Like `header_line`, optionally highlighting search matches within the sender name only (never
+/// in the timestamp suffix).
+#[must_use]
+pub(crate) fn header_line_with(
+    view: &MessageView,
+    width: u16,
+    is_group: bool,
+    time: &str,
+    highlight: Option<(&str, Style)>,
+) -> Line<'static> {
     let width = usize::from(width.max(1));
     if view.from_me {
         return styled_line(cut(&format!("{time} · You"), width), META);
@@ -109,12 +123,19 @@ pub fn header_line(view: &MessageView, width: u16, is_group: bool, time: &str) -
         let suffix = format!(" · {time}");
         let suffix_cells = cells(&suffix);
         if width > suffix_cells + 1 {
-            return Line::from(vec![
-                Span::styled(cut(&name, width - suffix_cells), style),
-                Span::styled(suffix, META),
-            ]);
+            let mut spans = styled_cut(&name, width - suffix_cells, style, highlight);
+            spans.push(Span::styled(suffix, META));
+            return Line::from(spans);
         }
-        return styled_line(cut(&format!("{name}{suffix}"), width), style);
+        let full = format!("{name}{suffix}");
+        let ranges = highlight.map_or_default(|(needle, _)| find_matches(&name, needle));
+        return Line::from(styled_cut_ranges(
+            &full,
+            width,
+            style,
+            &ranges,
+            highlight.map(|(_, s)| s),
+        ));
     }
     styled_line(cut(time, width), META)
 }
@@ -125,19 +146,22 @@ pub fn header_line(view: &MessageView, width: u16, is_group: bool, time: &str) -
 #[cfg(test)]
 #[must_use]
 pub fn wrap_message(view: &MessageView, width: u16) -> WrappedMessage {
-    wrap_message_with(view, width, false, |_| false)
+    wrap_message_with(view, width, false, |_| false, None)
 }
 
 /// Like `wrap_message`, with inline photo captions reflecting preview state and any local decode
-/// failure reported by `decode_failed`.
+/// failure reported by `decode_failed`, plus optional search-match highlighting applied strictly
+/// to message content (body text, reply quotes, and attachment names — never UI chrome).
 pub(crate) fn wrap_message_with(
     view: &MessageView,
     width: u16,
     inline: bool,
     decode_failed: impl Fn(usize) -> bool,
+    highlight: Option<(&str, Style)>,
 ) -> WrappedMessage {
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
+    let content_highlight = highlight.filter(|_| matches!(view.body, Body::Text(_)));
     let body =
         match &view.body {
             // Unsending withdraws the whole message, attachments and all.
@@ -150,12 +174,12 @@ pub(crate) fn wrap_message_with(
                 }));
                 return WrappedMessage { lines };
             }
-            Body::Text(text) => text_lines(text, view.edited, width),
+            Body::Text(text) => text_lines(text, view.edited, width, content_highlight),
             Body::Unsupported => fill("[message tapback can't show]", width, NOTE),
         };
     if let Some(reply) = &view.reply {
         lines.push(WrappedLine {
-            line: reply_line(reply, width),
+            line: reply_line(reply, width, content_highlight),
             kind: LineKind::Reply,
         });
     }
@@ -164,7 +188,13 @@ pub(crate) fn wrap_message_with(
             .iter()
             .enumerate()
             .map(|(index, attachment)| WrappedLine {
-                line: caption_line(attachment, width, inline, decode_failed(index)),
+                line: caption_line_with(
+                    attachment,
+                    width,
+                    inline,
+                    decode_failed(index),
+                    content_highlight,
+                ),
                 kind: LineKind::Attachment(index),
             }),
     );
@@ -194,7 +224,7 @@ pub(crate) fn wrap_message_with(
     WrappedMessage { lines }
 }
 
-fn reply_line(reply: &ReplyView, width: usize) -> Line<'static> {
+fn reply_line(reply: &ReplyView, width: usize, highlight: Option<(&str, Style)>) -> Line<'static> {
     let marker_cells = cells(REPLY_MARKER);
     match reply {
         ReplyView::Quote(quote) => {
@@ -206,20 +236,29 @@ fn reply_line(reply: &ReplyView, width: usize) -> Line<'static> {
                 );
             }
             let room = width - marker_cells;
-            let body = if room >= 3 {
-                let inner = if cells(&quoted) + 2 <= room {
-                    quoted
+            let mut spans = vec![Span::styled(REPLY_MARKER, REPLY_PREFIX)];
+            if room >= 3 {
+                if let Some((needle, hl)) = highlight {
+                    spans.push(Span::styled("\"", REPLY_QUOTE));
+                    spans.extend(styled_cut(
+                        &quoted,
+                        room - 2,
+                        REPLY_QUOTE,
+                        Some((needle, hl)),
+                    ));
+                    spans.push(Span::styled("\"", REPLY_QUOTE));
                 } else {
-                    cut(&quoted, room - 2)
-                };
-                format!("\"{inner}\"")
+                    let inner = if cells(&quoted) + 2 <= room {
+                        quoted
+                    } else {
+                        cut(&quoted, room - 2)
+                    };
+                    spans.push(Span::styled(format!("\"{inner}\""), REPLY_QUOTE));
+                }
             } else {
-                cut(&quoted, room)
-            };
-            Line::from(vec![
-                Span::styled(REPLY_MARKER, REPLY_PREFIX),
-                Span::styled(body, REPLY_QUOTE),
-            ])
+                spans.extend(styled_cut(&quoted, room, REPLY_QUOTE, highlight));
+            }
+            Line::from(spans)
         }
         ReplyView::Unknown => {
             const UNKNOWN: &str = "replying to earlier message";
@@ -237,13 +276,18 @@ fn reply_line(reply: &ReplyView, width: usize) -> Line<'static> {
     }
 }
 
-fn text_lines(text: &str, edited: bool, width: usize) -> Vec<Line<'static>> {
+fn text_lines(
+    text: &str,
+    edited: bool,
+    width: usize,
+    highlight: Option<(&str, Style)>,
+) -> Vec<Line<'static>> {
     let text = clean(text);
     // An attachment-only message has empty text, which gets no row of its own.
     let mut lines = if text.trim().is_empty() {
         Vec::new()
     } else {
-        fill_body(&text, width)
+        fill_body(&text, width, highlight)
     };
     if edited {
         match lines.last_mut() {
@@ -257,20 +301,26 @@ fn text_lines(text: &str, edited: bool, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Body text wrapped to `width` cells with `http://` and `https://` URLs highlighted across
-/// line breaks.
-fn fill_body(text: &str, width: usize) -> Vec<Line<'static>> {
+/// Body text wrapped to `width` cells with `http://` and `https://` URLs and optional search
+/// matches highlighted across line breaks.
+fn fill_body(text: &str, width: usize, highlight: Option<(&str, Style)>) -> Vec<Line<'static>> {
     text.split('\n')
-        .flat_map(|paragraph| wrap_styled_paragraph(paragraph, width))
+        .flat_map(|paragraph| wrap_styled_paragraph(paragraph, width, highlight))
         .collect()
 }
 
-fn wrap_styled_paragraph(paragraph: &str, width: usize) -> Vec<Line<'static>> {
+fn wrap_styled_paragraph(
+    paragraph: &str,
+    width: usize,
+    highlight: Option<(&str, Style)>,
+) -> Vec<Line<'static>> {
     let urls = find_url_ranges(paragraph);
+    let matches = highlight.map_or_default(|(needle, _)| find_matches(paragraph, needle));
+    let hl_style = highlight.map(|(_, style)| style);
     wrap_paragraph_ranges(paragraph, width)
         .into_iter()
         .flat_map(|range| split_range(paragraph, range, width))
-        .map(|range| styled_slice(paragraph, range, &urls, Style::new()))
+        .map(|range| styled_slice(paragraph, range, &urls, &matches, Style::new(), hl_style))
         .collect()
 }
 
@@ -425,45 +475,114 @@ fn styled_slice(
     paragraph: &str,
     range: Range<usize>,
     urls: &[Range<usize>],
+    matches: &[Range<usize>],
     base: Style,
+    highlight: Option<Style>,
 ) -> Line<'static> {
     if range.is_empty() {
         return styled_line(String::new(), base);
     }
-    let mut spans = Vec::new();
-    let mut pos = range.start;
+    let mut points = vec![range.start, range.end];
     for url in urls {
-        if url.end <= pos {
-            continue;
+        if url.end > range.start && url.start < range.end {
+            points.push(url.start.max(range.start));
+            points.push(url.end.min(range.end));
         }
-        if url.start >= range.end {
-            break;
-        }
-        let seg_start = url.start.max(pos);
-        let seg_end = url.end.min(range.end);
-        if seg_start > pos {
-            spans.push(Span::styled(paragraph[pos..seg_start].to_owned(), base));
-        }
-        if seg_end > seg_start {
-            spans.push(Span::styled(paragraph[seg_start..seg_end].to_owned(), URL));
-        }
-        pos = seg_end;
     }
-    if pos < range.end {
-        spans.push(Span::styled(paragraph[pos..range.end].to_owned(), base));
+    if highlight.is_some() {
+        for m in matches {
+            if m.end > range.start && m.start < range.end {
+                points.push(m.start.max(range.start));
+                points.push(m.end.min(range.end));
+            }
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut spans = Vec::with_capacity(points.len().saturating_sub(1));
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let in_url = urls.iter().any(|u| u.start <= a && b <= u.end);
+        let mut style = if in_url { URL } else { base };
+        if let Some(hl) = highlight
+            && matches.iter().any(|m| m.start <= a && b <= m.end)
+        {
+            style = style.patch(hl);
+        }
+        spans.push(Span::styled(paragraph[a..b].to_owned(), style));
     }
     Line::from(spans)
+}
+
+/// Cuts `text` to `width` cells (appending an unhighlighted `"…"` when cut) and applies optional
+/// search match highlighting to the retained portion.
+fn styled_cut(
+    text: &str,
+    width: usize,
+    base: Style,
+    highlight: Option<(&str, Style)>,
+) -> Vec<Span<'static>> {
+    let Some((needle, hl)) = highlight else {
+        return vec![Span::styled(cut(text, width), base)];
+    };
+    let ranges = find_matches(text, needle);
+    styled_cut_ranges(text, width, base, &ranges, Some(hl))
+}
+
+fn styled_cut_ranges(
+    text: &str,
+    width: usize,
+    base: Style,
+    matches: &[Range<usize>],
+    highlight: Option<Style>,
+) -> Vec<Span<'static>> {
+    let Some(hl) = highlight.filter(|_| !matches.is_empty()) else {
+        return vec![Span::styled(cut(text, width), base)];
+    };
+    if cells(text) <= width {
+        return styled_slice(text, 0..text.len(), &[], matches, base, Some(hl)).spans;
+    }
+    let room = width.saturating_sub(1);
+    let mut end = 0;
+    let mut used = 0;
+    for (at, grapheme, wide) in graphemes(text) {
+        if used + wide > room {
+            break;
+        }
+        end = at + grapheme.len();
+        used += wide;
+    }
+    let mut spans = if end > 0 {
+        styled_slice(text, 0..end, &[], matches, base, Some(hl)).spans
+    } else {
+        Vec::new()
+    };
+    if width > 0 {
+        spans.push(Span::styled("…", base));
+    }
+    spans
 }
 
 /// One attachment's caption line at `width` cells. When `inline` is true, photos show their
 /// preview status after the size; a name too long for the line is cut before the size and status
 /// suffix.
+#[cfg(test)]
 #[must_use]
 pub fn caption_line(
     attachment: &AttachmentView,
     width: usize,
     inline: bool,
     decode_failed: bool,
+) -> Line<'static> {
+    caption_line_with(attachment, width, inline, decode_failed, None)
+}
+
+fn caption_line_with(
+    attachment: &AttachmentView,
+    width: usize,
+    inline: bool,
+    decode_failed: bool,
+    highlight: Option<(&str, Style)>,
 ) -> Line<'static> {
     let kind = match attachment.kind {
         AttachmentKind::Missing => {
@@ -493,24 +612,44 @@ pub fn caption_line(
         None => format!("{status}]"),
     };
     let room = width.saturating_sub(cells(&head) + cells(&tail));
-    let text = if room == 0 {
-        cut(&format!("{head}{name}{tail}"), width)
-    } else {
-        format!("{head}{}{tail}", cut(&name, room))
-    };
-    styled_line(text, PLACEHOLDER)
+    if room == 0 {
+        let full = format!("{head}{name}{tail}");
+        let shifted: Vec<Range<usize>> = highlight.map_or_default(|(needle, _)| {
+            find_matches(&name, needle)
+                .into_iter()
+                .map(|r| (head.len() + r.start)..(head.len() + r.end))
+                .collect()
+        });
+        return Line::from(styled_cut_ranges(
+            &full,
+            width,
+            PLACEHOLDER,
+            &shifted,
+            highlight.map(|(_, s)| s),
+        ));
+    }
+    if highlight.is_none() {
+        return styled_line(format!("{head}{}{tail}", cut(&name, room)), PLACEHOLDER);
+    }
+    let mut spans = vec![Span::styled(head, PLACEHOLDER)];
+    spans.extend(styled_cut(&name, room, PLACEHOLDER, highlight));
+    spans.push(Span::styled(tail, PLACEHOLDER));
+    Line::from(spans)
 }
 
-/// Reactions as emoji with counts, two spaces apart, a reaction never split across lines.
+/// Reactions as emoji with counts when greater than 1, two spaces apart, a reaction never split
+/// across lines.
 fn reaction_lines(reactions: &[ReactionCount], width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut line = Line::default();
     let mut used = 0;
     for reaction in reactions {
-        let shown = cut(
-            &format!("{} {}", emoji(&reaction.kind), reaction.count),
-            width,
-        );
+        let label = if reaction.count == 1 {
+            emoji(&reaction.kind)
+        } else {
+            format!("{} {}", emoji(&reaction.kind), reaction.count)
+        };
+        let shown = cut(&label, width);
         let wide = cells(&shown);
         if used > 0 && used + 2 + wide > width {
             lines.push(std::mem::take(&mut line));
@@ -674,39 +813,55 @@ pub(crate) fn find_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// Applies `highlight` to every case-insensitive occurrence of `needle` within `line`'s spans,
-/// preserving existing styles and line alignment.
+/// Applies `highlight` to every case-insensitive occurrence of `needle` across `line`'s
+/// concatenated text, preserving each span's existing style and line alignment.
 pub(crate) fn highlight_line(line: Line<'static>, needle: &str, highlight: Style) -> Line<'static> {
-    if needle.is_empty() {
+    if needle.is_empty() || line.spans.is_empty() {
         return line;
     }
     let alignment = line.alignment;
     let line_style = line.style;
+    let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let matches = find_matches(&full, needle);
+    if matches.is_empty() {
+        return line;
+    }
     let mut spans = Vec::with_capacity(line.spans.len());
+    let mut span_start = 0;
     for span in line.spans {
         let content = span.content.as_ref();
-        let ranges = find_matches(content, needle);
-        if ranges.is_empty() {
-            spans.push(span);
-            continue;
-        }
-        let mut cursor = 0;
-        for range in ranges {
-            if cursor < range.start {
+        let span_end = span_start + content.len();
+        let mut cursor = span_start;
+        for m in &matches {
+            if m.end <= cursor {
+                continue;
+            }
+            if m.start >= span_end {
+                break;
+            }
+            let seg_start = m.start.max(cursor);
+            let seg_end = m.end.min(span_end);
+            if seg_start > cursor {
                 spans.push(Span::styled(
-                    content[cursor..range.start].to_owned(),
+                    content[(cursor - span_start)..(seg_start - span_start)].to_owned(),
                     span.style,
                 ));
             }
+            if seg_end > seg_start {
+                spans.push(Span::styled(
+                    content[(seg_start - span_start)..(seg_end - span_start)].to_owned(),
+                    span.style.patch(highlight),
+                ));
+            }
+            cursor = seg_end;
+        }
+        if cursor < span_end {
             spans.push(Span::styled(
-                content[range.start..range.end].to_owned(),
-                span.style.patch(highlight),
+                content[(cursor - span_start)..].to_owned(),
+                span.style,
             ));
-            cursor = range.end;
         }
-        if cursor < content.len() {
-            spans.push(Span::styled(content[cursor..].to_owned(), span.style));
-        }
+        span_start = span_end;
     }
     let mut out = Line::from(spans).style(line_style);
     out.alignment = alignment;
@@ -913,7 +1068,7 @@ mod tests {
         let wrapped = wrap_message(&view, 80);
         assert_eq!(
             text(&wrapped),
-            ["hi", "❤ 1  👍 2  👎 3  😂 4  ‼ 5  ❓ 6  🎉 7"]
+            ["hi", "❤  👍 2  👎 3  😂 4  ‼ 5  ❓ 6  🎉 7"]
         );
         assert_eq!(kinds(&wrapped), [LineKind::Body, LineKind::Reaction]);
         for span in &wrapped.lines[1].line.spans {
@@ -925,7 +1080,7 @@ mod tests {
         }
         assert_eq!(
             text(&wrap_message(&view, 12)),
-            ["hi", "❤ 1  👍 2", "👎 3  😂 4", "‼ 5  ❓ 6", "🎉 7"]
+            ["hi", "❤  👍 2", "👎 3  😂 4", "‼ 5  ❓ 6", "🎉 7"]
         );
     }
 
@@ -1285,5 +1440,113 @@ mod tests {
         assert_eq!(highlighted.spans[1].style.bg, Some(Color::Yellow));
         assert_eq!(highlighted.spans[1].style.fg, Some(Color::Black));
         assert_eq!(highlighted.spans[0].style.bg, None);
+
+        // Cross-span match preserves each span's underlying style while patching highlight.
+        let cross = Line::from(vec![
+            Span::raw("visit "),
+            Span::styled("https://example.com", URL),
+            Span::raw(" today"),
+        ]);
+        let cross_hi = highlight_line(cross, "visit https", hi);
+        let highlighted_text: String = cross_hi
+            .spans
+            .iter()
+            .filter(|s| s.style.bg == Some(Color::Yellow))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(highlighted_text, "visit https");
+        let url_part = cross_hi
+            .spans
+            .iter()
+            .find(|s| s.content == "https")
+            .unwrap();
+        assert!(url_part.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn wrap_message_highlight_handles_wrapped_cross_url_and_skips_chrome() {
+        use super::{header_line_with, wrap_message_with};
+        use ratatui::style::Style;
+
+        let hi = Style::new().bg(Color::Yellow).fg(Color::Black);
+        let highlighted_text = |line: &Line<'_>| -> String {
+            line.spans
+                .iter()
+                .filter(|s| s.style.bg == Some(Color::Yellow))
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+
+        // Wrapped match across line break and across URL boundary.
+        let mut msg = message(1, "visit https://example.com today");
+        msg.edited = true;
+        let wrapped_wide = wrap_message_with(&msg, 40, false, |_| false, Some(("visit https", hi)));
+        assert_eq!(highlighted_text(&wrapped_wide.lines[0].line), "visit https");
+        let wrapped = wrap_message_with(&msg, 12, false, |_| false, Some(("visit https", hi)));
+        assert_eq!(highlighted_text(&wrapped.lines[0].line), "visit");
+        assert_eq!(highlighted_text(&wrapped.lines[1].line), "https");
+
+        // Multi-word wrapped match highlights both lines even across the wrap break.
+        let msg2 = message(2, "dinner at seven");
+        let wrapped2 = wrap_message_with(&msg2, 10, false, |_| false, Some(("at seven", hi)));
+        assert_eq!(text(&wrapped2), ["dinner at", "seven"]);
+        assert_eq!(highlighted_text(&wrapped2.lines[0].line), "at");
+        assert_eq!(highlighted_text(&wrapped2.lines[1].line), "seven");
+
+        // UI chrome is never highlighted: "(edited)", reply marker/unknown, attachment chrome.
+        let mut chrome = message(3, "plain body");
+        chrome.edited = true;
+        chrome.reply = Some(ReplyView::Unknown);
+        chrome.attachments = vec![
+            attachment(AttachmentKind::Photo, "sunset.jpg", Some(2_100_000)),
+            attachment(AttachmentKind::Missing, "gone.png", None),
+        ];
+        for chrome_needle in [
+            "edited",
+            "replying",
+            "earlier",
+            "↪",
+            "photo",
+            "MB",
+            "click",
+            "load",
+            "missing",
+            "attachment",
+        ] {
+            let w = wrap_message_with(&chrome, 50, true, |_| false, Some((chrome_needle, hi)));
+            for line in &w.lines {
+                assert_eq!(
+                    highlighted_text(&line.line),
+                    "",
+                    "chrome {chrome_needle:?} falsely highlighted in {:?}",
+                    line.line
+                );
+            }
+        }
+
+        // Attachment name itself IS highlighted without highlighting surrounding chrome.
+        let w = wrap_message_with(&chrome, 50, true, |_| false, Some(("sunset", hi)));
+        assert_eq!(highlighted_text(&w.lines[1].line), "sunset");
+        // Narrow attachment caption still highlights only the name, never "[photo ".
+        let w_narrow = wrap_message_with(&chrome, 10, true, |_| false, Some(("photo", hi)));
+        assert_eq!(highlighted_text(&w_narrow.lines[1].line), "");
+
+        // Quote text is highlighted, but enclosing quotes and prefix are not.
+        let mut quoted = message(4, "ok");
+        quoted.reply = Some(ReplyView::Quote("meet at noon".to_owned()));
+        let wq = wrap_message_with(&quoted, 40, false, |_| false, Some(("\"", hi)));
+        assert_eq!(highlighted_text(&wq.lines[0].line), "");
+        let wq2 = wrap_message_with(&quoted, 40, false, |_| false, Some(("noon", hi)));
+        assert_eq!(highlighted_text(&wq2.lines[0].line), "noon");
+
+        // Header highlights sender name, never the timestamp suffix, even when narrow.
+        let mut group_msg = message(5, "hi");
+        group_msg.sender = Some("Alex".to_owned());
+        let hdr = header_line_with(&group_msg, 20, true, "12:00", Some(("12:00", hi)));
+        assert_eq!(highlighted_text(&hdr), "");
+        let hdr_narrow = header_line_with(&group_msg, 6, true, "12:00", Some(("12", hi)));
+        assert_eq!(highlighted_text(&hdr_narrow), "");
+        let hdr_hit = header_line_with(&group_msg, 20, true, "12:00", Some(("alex", hi)));
+        assert_eq!(highlighted_text(&hdr_hit), "Alex");
     }
 }

@@ -167,22 +167,34 @@ pub fn probe_with_passthrough<T>(
                 })
         });
 
-    let guard = if effective == "on" || effective == "all" {
-        TmuxGuard::noop()
+    let (guard, own_after_probe) = if effective == "on" || effective == "all" {
+        // `ratatui-image`'s probe unconditionally runs `tmux set -p allow-passthrough on`, which
+        // overwrites pane-local `all` or pins a pane-local `on` over an inherited setting. Restore
+        // `own` right after probing unless the pane was already explicitly set to `on`.
+        let post_probe = (own != "on").then(|| Restore {
+            tmux: Arc::clone(&tmux),
+            pane_id: pane_id.to_owned(),
+            original: own,
+        });
+        (TmuxGuard::noop(), RestoreOnDrop(post_probe))
     } else {
         let _ = tmux.run(&["set", "-p", "-t", pane_id, "allow-passthrough", "on"]);
-        TmuxGuard {
-            restore: Arc::new(Mutex::new(Some(Restore {
-                tmux,
-                pane_id: pane_id.to_owned(),
-                original: own,
-            }))),
-        }
+        (
+            TmuxGuard {
+                restore: Arc::new(Mutex::new(Some(Restore {
+                    tmux,
+                    pane_id: pane_id.to_owned(),
+                    original: own,
+                }))),
+            },
+            RestoreOnDrop(None),
+        )
     };
 
     let focused_guard = RestoreOnDrop(focused_restore);
     let result = probe();
     drop(focused_guard);
+    drop(own_after_probe);
     (result, guard)
 }
 
@@ -313,8 +325,43 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_already_on_or_all_or_inherited_makes_no_change() {
-        for (own, effective) in [("", "on"), ("all", "all")] {
+    fn passthrough_explicit_on_makes_no_change() {
+        let tmux = Arc::new(FakeTmux::new());
+        tmux.reply(
+            &["show", "-pv", "-t", "%1", "allow-passthrough"],
+            Some("on"),
+        );
+        tmux.reply(
+            &["show", "-pvA", "-t", "%1", "allow-passthrough"],
+            Some("on"),
+        );
+        tmux.reply(&["display", "-p", "#{pane_id}"], Some("%1"));
+
+        let ((), guard) = probe_with_passthrough(tmux.clone(), &env_in_tmux("%1"), || {});
+        assert_eq!(tmux.set_calls(), Vec::<Vec<String>>::new());
+        drop(guard);
+        assert_eq!(tmux.set_calls(), Vec::<Vec<String>>::new());
+    }
+
+    #[test]
+    fn passthrough_all_or_inherited_restores_own_after_probe_and_on_panic() {
+        for (own, effective, expected_restore) in [
+            (
+                "",
+                "on",
+                vec!["set", "-pu", "-t", "%1", "allow-passthrough"],
+            ),
+            (
+                "",
+                "all",
+                vec!["set", "-pu", "-t", "%1", "allow-passthrough"],
+            ),
+            (
+                "all",
+                "all",
+                vec!["set", "-p", "-t", "%1", "allow-passthrough", "all"],
+            ),
+        ] {
             let tmux = Arc::new(FakeTmux::new());
             tmux.reply(&["show", "-pv", "-t", "%1", "allow-passthrough"], Some(own));
             tmux.reply(
@@ -323,10 +370,31 @@ mod tests {
             );
             tmux.reply(&["display", "-p", "#{pane_id}"], Some("%1"));
 
-            let ((), guard) = probe_with_passthrough(tmux.clone(), &env_in_tmux("%1"), || {});
-            assert_eq!(tmux.set_calls(), Vec::<Vec<String>>::new());
+            let mut during_probe = Vec::new();
+            let ((), guard) = probe_with_passthrough(tmux.clone(), &env_in_tmux("%1"), || {
+                during_probe = tmux.set_calls();
+            });
+            assert_eq!(during_probe, Vec::<Vec<String>>::new());
+            assert_eq!(tmux.set_calls(), vec![expected_restore.clone()]);
             drop(guard);
-            assert_eq!(tmux.set_calls(), Vec::<Vec<String>>::new());
+            assert_eq!(tmux.set_calls(), vec![expected_restore.clone()]);
+
+            // Panic inside probe still restores `own`.
+            let tmux = Arc::new(FakeTmux::new());
+            tmux.reply(&["show", "-pv", "-t", "%1", "allow-passthrough"], Some(own));
+            tmux.reply(
+                &["show", "-pvA", "-t", "%1", "allow-passthrough"],
+                Some(effective),
+            );
+            tmux.reply(&["display", "-p", "#{pane_id}"], Some("%1"));
+
+            let res = panic::catch_unwind(AssertUnwindSafe(|| {
+                probe_with_passthrough(tmux.clone(), &env_in_tmux("%1"), || {
+                    panic!("synthetic probe panic");
+                });
+            }));
+            assert!(res.is_err());
+            assert_eq!(tmux.set_calls(), vec![expected_restore]);
         }
     }
 
@@ -420,18 +488,30 @@ mod tests {
 
     #[test]
     fn restores_other_focused_pane_when_own_already_allows_passthrough() {
-        for (own, effective, focused_own, expected_restore) in [
+        for (own, effective, focused_own, expected_restores) in [
+            (
+                "on",
+                "on",
+                "",
+                vec![vec!["set", "-pu", "-t", "%2", "allow-passthrough"]],
+            ),
             (
                 "",
                 "on",
                 "",
-                vec!["set", "-pu", "-t", "%2", "allow-passthrough"],
+                vec![
+                    vec!["set", "-pu", "-t", "%2", "allow-passthrough"],
+                    vec!["set", "-pu", "-t", "%1", "allow-passthrough"],
+                ],
             ),
             (
                 "all",
                 "all",
                 "off",
-                vec!["set", "-p", "-t", "%2", "allow-passthrough", "off"],
+                vec![
+                    vec!["set", "-p", "-t", "%2", "allow-passthrough", "off"],
+                    vec!["set", "-p", "-t", "%1", "allow-passthrough", "all"],
+                ],
             ),
         ] {
             let tmux = Arc::new(FakeTmux::new());
@@ -451,10 +531,10 @@ mod tests {
                 during_probe = tmux.set_calls();
             });
             assert_eq!(during_probe, Vec::<Vec<String>>::new());
-            assert_eq!(tmux.set_calls(), vec![expected_restore.clone()]);
+            assert_eq!(tmux.set_calls(), expected_restores);
 
             drop(guard);
-            assert_eq!(tmux.set_calls(), vec![expected_restore]);
+            assert_eq!(tmux.set_calls(), expected_restores);
         }
     }
 

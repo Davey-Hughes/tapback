@@ -4,6 +4,7 @@ mod app;
 mod compose;
 mod images;
 mod input;
+mod state;
 #[cfg(test)]
 mod test_support;
 mod tmux;
@@ -45,6 +46,7 @@ use tapback_core::session::{Event, Session, SessionOptions};
 
 use crate::app::App;
 use crate::images::{DecodeJob, DecodeResult, ImageBackend, ImageStore, RatatuiBackend};
+use crate::state::UI_STATE_FILE;
 use crate::tmux::{CommandTmux, QUERY_TIMEOUT_MS, TmuxEnv, TmuxGuard, accepts_protocol};
 
 /// The config file's name in the config directory.
@@ -222,6 +224,7 @@ fn main() -> ExitCode {
             startup(
                 &cli,
                 &dir.join(CONFIG_FILE),
+                None,
                 Platform::current(),
                 &find,
                 &probe_terminal,
@@ -326,6 +329,7 @@ fn probe_terminal(inline: bool) -> (Option<Arc<dyn ImageBackend>>, TmuxGuard) {
 fn startup(
     cli: &Cli,
     config_path: &Path,
+    state_dir: Option<&Path>,
     platform: Platform,
     find: &dyn Fn(&str) -> Option<PathBuf>,
     probe_images: &dyn Fn(bool) -> (Option<Arc<dyn ImageBackend>>, TmuxGuard),
@@ -350,7 +354,7 @@ fn startup(
     } else {
         (None, TmuxGuard::noop())
     };
-    let options = SessionOptions::for_mode(
+    let mut options = SessionOptions::for_mode(
         &mode,
         &config,
         platform,
@@ -359,11 +363,15 @@ fn startup(
         image_backend.is_some(),
     )
     .map_err(|e| format!("cannot find the state and cache directories: {e}"))?;
+    if let Some(dir) = state_dir {
+        options.state_dir = dir.to_path_buf();
+    }
     let images = image_backend.clone().map(ImageStore::new);
     let mut app = App::with_images(cli.read_only, config.ui.mouse, images);
     app.message_style = config.ui.message_style;
     app.vim = config.ui.vim;
     app.imsg_location = Some(imsg_location(&mode));
+    app.set_ui_state_path(options.state_dir.join(UI_STATE_FILE));
     Ok(Start {
         options,
         app,
@@ -912,7 +920,7 @@ mod tests {
         let &(sent, index) = app.areas.message_rows.last().unwrap();
         assert_eq!(index, 3, "{whole}");
         let rows = text_in(&terminal, sent);
-        assert!(rows.iter().any(|row| row.trim() == "hi ▕"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.trim() == "│ hi │"), "{rows:#?}");
         // The chat was drawn with its newest message on screen, and the loop told the session.
         assert!(dir.path().join("seen.toml").exists());
     }
@@ -1190,7 +1198,7 @@ mod tests {
             fs::write(&path, text).unwrap();
         }
         let cli = Cli::try_parse_from(iter::once("tapback").chain(args.iter().copied())).unwrap();
-        startup(&cli, &path, platform, find, probe_images)
+        startup(&cli, &path, None, platform, find, probe_images)
     }
 
     #[test]
@@ -1774,22 +1782,80 @@ mod tests {
         .unwrap();
         assert_eq!(
             default_start.app.message_style,
-            tapback_core::config::MessageStyle::Rail
+            tapback_core::config::MessageStyle::Box
         );
 
-        let boxed_start = start_with_probe(
+        let rail_start = start_with_probe(
             dir.path(),
             &["--local"],
-            Some("[ui]\nmessage_style = \"box\"\n"),
+            Some("[ui]\nmessage_style = \"rail\"\n"),
             Platform::Other,
             &find,
             &|_| (None, TmuxGuard::noop()),
         )
         .unwrap();
         assert_eq!(
-            boxed_start.app.message_style,
-            tapback_core::config::MessageStyle::Box
+            rail_start.app.message_style,
+            tapback_core::config::MessageStyle::Rail
         );
+    }
+
+    #[test]
+    fn startup_wires_ui_state_path_and_loads_persisted_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let find = |program: &str| (program == "imsg").then(|| PathBuf::from("/x/bin/imsg"));
+
+        // Default startup points ui_state_path at options.state_dir/ui.toml.
+        let default_start = start_with_probe(
+            dir.path(),
+            &["--local"],
+            None,
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert_eq!(
+            default_start.app.ui_state_path,
+            Some(default_start.options.state_dir.join(UI_STATE_FILE))
+        );
+
+        // Pre-existing ui.toml in state_dir is loaded at startup.
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        let cli = Cli::try_parse_from(["tapback", "--local"]).unwrap();
+
+        let empty_start = startup(
+            &cli,
+            &config_path,
+            Some(&state_dir),
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert_eq!(
+            empty_start.app.ui_state_path,
+            Some(state_dir.join(UI_STATE_FILE))
+        );
+        assert!(!empty_start.app.known_only);
+
+        fs::write(state_dir.join(UI_STATE_FILE), "known_only = true\n").unwrap();
+        let loaded_start = startup(
+            &cli,
+            &config_path,
+            Some(&state_dir),
+            Platform::Other,
+            &find,
+            &|_| (None, TmuxGuard::noop()),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_start.app.ui_state_path,
+            Some(loaded_start.options.state_dir.join(UI_STATE_FILE))
+        );
+        assert!(loaded_start.app.known_only);
     }
 
     #[test]

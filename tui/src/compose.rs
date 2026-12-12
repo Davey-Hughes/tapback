@@ -421,6 +421,13 @@ impl Draft {
         }
     }
 
+    /// Replaces the text and puts the cursor at the end without discarding the undo stack.
+    pub fn replace(&mut self, s: &str) {
+        self.text.clear();
+        self.text.push_str(s);
+        self.cursor = self.text.len();
+    }
+
     /// The text, leaving the draft empty.
     pub fn take(&mut self) -> String {
         std::mem::take(self).text

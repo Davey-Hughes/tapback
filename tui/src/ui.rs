@@ -21,12 +21,14 @@ use crate::app::{Activity, ActivityState, App, Areas, Focus, SearchTarget, VimMo
 use crate::compose::Draft;
 use crate::images::{ImageStore, MAX_IMAGE_COLS, PhotoKey, visible_image_rect};
 use crate::wrap::{
-    LineKind, META, WrappedLine, cells, cut, find_matches, graphemes, header_line, highlight_line,
-    line_cells, one_line, size, wrap_message_with,
+    LineKind, META, WrappedLine, cells, cut, find_matches, graphemes, header_line_with,
+    highlight_line, line_cells, one_line, size, wrap_message_with,
 };
 
 /// The most rows the compose box grows to; a longer draft scrolls inside it.
 const COMPOSE_ROWS: usize = 5;
+/// Rows of vertical context kept above and below the selected message when stepping with keys.
+const SCROLLOFF: usize = 3;
 /// Consecutive messages from the same sender within this gap share one visual group.
 const GROUP_WINDOW_SECS: i64 = 300;
 const FOCUSED: Style = Style::new().fg(Color::Cyan);
@@ -273,8 +275,12 @@ fn frame_chrome(style: MessageStyle, width: u16) -> u16 {
 }
 
 fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
-    let reveal = std::mem::take(&mut app.reveal_cursor);
-    let center = std::mem::take(&mut app.center_cursor);
+    let flags = ScrollFlags {
+        reveal: std::mem::take(&mut app.reveal_cursor),
+        center: std::mem::take(&mut app.center_cursor),
+        reveal_older: std::mem::take(&mut app.reveal_loading_older),
+        reveal_newer: std::mem::take(&mut app.reveal_loading_newer),
+    };
     let focused = app.focus == Focus::Messages && !modal_open(app);
     let Some(conversation) = &app.conversation else {
         app.scroll_anchor = None;
@@ -338,7 +344,7 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     );
     let height = usize::from(inner.height);
     let total = rows.len();
-    let scroll = compute_scroll(app, conversation, &spans, total, height, reveal, center);
+    let scroll = compute_scroll(app, conversation, &spans, total, height, flags);
     app.scroll_from_bottom = to_u16(scroll);
     let bottom = total - scroll;
     let top = bottom.saturating_sub(height);
@@ -419,15 +425,27 @@ fn draw_visible_rows(
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one-shot scroll overrides consumed on each draw"
+)]
+#[derive(Clone, Copy)]
+struct ScrollFlags {
+    reveal: bool,
+    center: bool,
+    reveal_older: bool,
+    reveal_newer: bool,
+}
+
 fn compute_scroll(
     app: &App,
     conversation: &ConversationView,
     spans: &[Range<usize>],
     total: usize,
     height: usize,
-    reveal: bool,
-    center: bool,
+    flags: ScrollFlags,
 ) -> usize {
+    let max_scroll = total.saturating_sub(height);
     // Preserve the anchored top message's screen row whenever an anchor is active (scrolled up
     // or viewing detached history); when no anchor is set (`scroll == 0` at the live tail), follow
     // new messages at the bottom.
@@ -441,17 +459,33 @@ fn compute_scroll(
     } else {
         usize::from(app.scroll_from_bottom)
     }
-    .min(total.saturating_sub(height));
-    if let Some(span) = app.message_cursor.and_then(|index| spans.get(index)) {
-        if center {
+    .min(max_scroll);
+    if let Some(span) = app.message_cursor.and_then(|index| spans.get(index))
+        && (flags.center || flags.reveal)
+    {
+        if flags.center {
             let target_top = span
                 .start
                 .saturating_sub(height.saturating_sub(span.len()) / 2)
-                .min(total.saturating_sub(height));
+                .min(max_scroll);
             scroll = total.saturating_sub(target_top.saturating_add(height));
-        } else if reveal {
+        } else {
             scroll = revealing(span, total, height, scroll);
+            // At boundary messages, keep a newly shown loading banner in view when cursor reveal
+            // fires in the same batch; Box framing pushes message 0 past scrolloff.
+            if flags.reveal_older && conversation.loading_older && app.message_cursor == Some(0) {
+                scroll = max_scroll;
+            } else if flags.reveal_newer
+                && conversation.loading_newer
+                && app.message_cursor == conversation.messages.len().checked_sub(1)
+            {
+                scroll = 0;
+            }
         }
+    } else if flags.reveal_older && conversation.loading_older {
+        scroll = max_scroll;
+    } else if flags.reveal_newer && conversation.loading_newer {
+        scroll = 0;
     }
     scroll
 }
@@ -514,15 +548,31 @@ fn draw_photos(
     images.set_visible(visible);
 }
 
-/// The scroll that puts the rows `span` on screen, or its first rows when it is taller than the
-/// pane, moving the view no further than that takes.
+/// The scroll that puts `span` on screen with up to `SCROLLOFF` rows of vertical context above
+/// and below when the viewport allows, or its first rows when taller than the pane, moving the
+/// view no further than needed and never oscillating.
 fn revealing(span: &Range<usize>, total: usize, height: usize, scroll: usize) -> usize {
+    let max_scroll = total.saturating_sub(height);
+    if max_scroll == 0 {
+        return 0;
+    }
+    let scroll = scroll.min(max_scroll);
+    if span.len() >= height {
+        return total
+            .saturating_sub(span.start.saturating_add(height))
+            .min(max_scroll);
+    }
+    // Cap the margin to half the remaining viewport slack so keeping one edge in view can never
+    // push the opposite edge out of bounds.
+    let margin = SCROLLOFF.min((height - span.len()) / 2);
     let bottom = total - scroll;
-    let top = bottom.saturating_sub(height);
-    if span.start < top || span.len() > height {
-        total.saturating_sub(span.start + height)
-    } else if span.end > bottom {
-        total - span.end
+    let top = bottom - height;
+    let want_top = span.start.saturating_sub(margin);
+    let want_bottom = span.end.saturating_add(margin).min(total);
+    if top > want_top {
+        total.saturating_sub(want_top.saturating_add(height))
+    } else if bottom < want_bottom {
+        total.saturating_sub(want_bottom)
     } else {
         scroll
     }
@@ -580,29 +630,26 @@ fn prepare_group_messages(
                 MessageKey::Row(id) => Some(id),
                 MessageKey::Local(_) => None,
             };
-            let mut lines = if let Some(store) = images {
-                wrap_message_with(message, wrap_width, true, |idx| {
-                    message_id.is_some_and(|id| store.failed((id, idx)))
-                })
-                .lines
-            } else {
-                wrap_message_with(message, wrap_width, false, |_| false).lines
-            };
-            if let Some((needle, current)) = highlight
-                && matches!(message.body, Body::Text(_))
-            {
+            let msg_highlight = highlight.map(|(needle, current)| {
                 let style = if current == Some(msg_index) {
                     CURRENT_MATCH
                 } else {
                     SEARCH_MATCH
                 };
-                for item in &mut lines {
-                    if is_framed(item.kind) {
-                        let line = std::mem::take(&mut item.line);
-                        item.line = highlight_line(line, needle, style);
-                    }
-                }
-            }
+                (needle, style)
+            });
+            let mut lines = if let Some(store) = images {
+                wrap_message_with(
+                    message,
+                    wrap_width,
+                    true,
+                    |idx| message_id.is_some_and(|id| store.failed((id, idx))),
+                    msg_highlight,
+                )
+                .lines
+            } else {
+                wrap_message_with(message, wrap_width, false, |_| false, msg_highlight).lines
+            };
             // A message always has a row, so a cursor on it has somewhere to be.
             if lines.is_empty() {
                 lines.push(WrappedLine {
@@ -676,7 +723,7 @@ fn conversation_rows(
             end += 1;
         }
         let group = &conversation.messages[start..end];
-        if !rows.is_empty() {
+        if start > 0 {
             rows.push(Row::across(Line::default(), width));
         }
         let day = tz.to_datetime(group[0].at).date();
@@ -685,24 +732,29 @@ fn conversation_rows(
             last_day = Some(day);
         }
         let time = tz.to_datetime(group[0].at).strftime("%H:%M").to_string();
-        let mut header = header_line(&group[0], max_block, conversation.is_group, &time);
-        if conversation.is_group
+        let header_highlight = if conversation.is_group
             && !group[0].from_me
             && group[0].sender.is_some()
-            && let Some((needle, current)) = highlight
             && group.iter().any(|msg| matches!(msg.body, Body::Text(_)))
         {
-            let style = if current.is_some_and(|idx| (start..end).contains(&idx)) {
-                CURRENT_MATCH
-            } else {
-                SEARCH_MATCH
-            };
-            if let Some(first) = header.spans.first().cloned() {
-                let mut highlighted = highlight_line(Line::from(vec![first]), needle, style);
-                highlighted.spans.extend(header.spans.into_iter().skip(1));
-                header = highlighted;
-            }
-        }
+            highlight.map(|(needle, current)| {
+                let style = if current.is_some_and(|idx| (start..end).contains(&idx)) {
+                    CURRENT_MATCH
+                } else {
+                    SEARCH_MATCH
+                };
+                (needle, style)
+            })
+        } else {
+            None
+        };
+        let header = header_line_with(
+            &group[0],
+            max_block,
+            conversation.is_group,
+            &time,
+            header_highlight,
+        );
         let header_width = line_cells(&header).min(usize::from(width));
         let header_x = if group[0].from_me {
             usize::from(width).saturating_sub(header_width)
@@ -1091,7 +1143,7 @@ fn compose_text(app: &App, width: u16) -> Compose {
     if text.is_empty() {
         return Compose {
             cursor: Some((0, 0)),
-            ..Compose::hint("Enter sends · Alt-Enter or Ctrl-J starts a new line")
+            ..Compose::hint("Enter sends · Shift/Alt-Enter or Ctrl-J: new line")
         };
     }
     let (rows, cursor) = lay_out_draft(text, cursor, usize::from(width));
@@ -1102,15 +1154,31 @@ fn compose_text(app: &App, width: u16) -> Compose {
 }
 
 /// A draft in rows of at most `width` cells, broken at its line breaks and between graphemes, and
-/// the row and column of the cursor at byte `cursor`.
+/// the row and column of the cursor at byte `cursor`. Control characters other than `\n` render as
+/// spaces so pasted tabs and control bytes stay visible and keep the cursor aligned.
 fn lay_out_draft(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, u16)) {
     let width = width.max(1);
+    let mut cleaned = String::with_capacity(text.len());
+    let mut mapped_cursor = 0;
+    for (idx, ch) in text.char_indices() {
+        if idx == cursor {
+            mapped_cursor = cleaned.len();
+        }
+        cleaned.push(if ch.is_control() && ch != '\n' {
+            ' '
+        } else {
+            ch
+        });
+    }
+    if cursor >= text.len() {
+        mapped_cursor = cleaned.len();
+    }
     let mut rows = Vec::new();
     let mut current = String::new();
     let mut column = 0;
     let mut at = None;
     let mut offset = 0;
-    for (number, line) in text.split('\n').enumerate() {
+    for (number, line) in cleaned.split('\n').enumerate() {
         if number > 0 {
             rows.push(std::mem::take(&mut current));
             column = 0;
@@ -1120,13 +1188,13 @@ fn lay_out_draft(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usiz
                 rows.push(std::mem::take(&mut current));
                 column = 0;
             }
-            if at.is_none() && cursor <= offset + start {
+            if at.is_none() && mapped_cursor <= offset + start {
                 at = Some((rows.len(), column));
             }
             current.push_str(grapheme);
             column += wide;
         }
-        if at.is_none() && cursor <= offset + line.len() {
+        if at.is_none() && mapped_cursor <= offset + line.len() {
             at = Some((rows.len(), column));
         }
         offset += line.len() + 1;
@@ -1151,7 +1219,10 @@ fn compose_title(app: &App, focused: bool) -> Option<String> {
 
 fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
     let focused = app.focus == Focus::Compose && !modal_open(app);
-    let block = pane(compose_title(app, focused), focused);
+    let mut block = pane(None, focused);
+    if let Some(title) = compose_title(app, focused) {
+        block = block.title_bottom(title);
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let height = usize::from(inner.height);
@@ -1223,27 +1294,47 @@ fn draw_search_input(
         let rel_x = prefix_cells.min(total_width - 1);
         return Some(Position::new(area.x + to_u16(rel_x), area.y));
     }
-    let text = one_line(draft.text());
+    // Map control characters (including multi-byte C1 controls) to spaces while remapping
+    // `draft.cursor()` so grapheme offsets stay in sync with the cursor position.
+    let mut text = String::with_capacity(draft.text().len());
+    let mut cursor_byte = 0;
+    for (idx, ch) in draft.text().char_indices() {
+        if idx == draft.cursor() {
+            cursor_byte = text.len();
+        }
+        text.push(if ch.is_control() { ' ' } else { ch });
+    }
+    if draft.cursor() >= draft.text().len() {
+        cursor_byte = text.len();
+    }
     let gs = graphemes(&text);
     let cursor_col: usize = gs
         .iter()
-        .take_while(|(start, _, _)| *start < draft.cursor())
+        .take_while(|(start, _, _)| *start < cursor_byte)
         .map(|(_, _, wide)| *wide)
         .sum();
-    let scroll_cols = (cursor_col + 1).saturating_sub(input_width);
+    let cursor_room = gs
+        .iter()
+        .find(|(start, _, _)| *start >= cursor_byte)
+        .map_or(1, |(_, _, wide)| (*wide).max(1))
+        .min(input_width);
+    let min_scroll = (cursor_col + cursor_room).saturating_sub(input_width);
     let mut visible = String::new();
     let mut col = 0;
     let mut shown_cols = 0;
+    let mut actual_scroll = None;
     for (_, grapheme, wide) in gs {
-        if col + wide > scroll_cols {
+        if col >= min_scroll {
             if shown_cols + wide > input_width {
                 break;
             }
+            actual_scroll.get_or_insert(col);
             visible.push_str(grapheme);
             shown_cols += wide;
         }
         col += wide;
     }
+    let scroll_cols = actual_scroll.unwrap_or(cursor_col);
     frame.render_widget(
         Line::from(vec![
             Span::styled(prefix.to_owned(), FOCUSED),
@@ -1400,9 +1491,9 @@ fn draw_search(app: &mut App, frame: &mut Frame, area: Rect) {
     app.search.cursor = cursor;
     let mut offset = app.search.offset.min(total_rows.saturating_sub(viewport));
     if let Some(span) = spans.get(cursor) {
-        if cursor == 0 {
+        if cursor == 0 && span.end <= viewport {
             offset = 0;
-        } else if span.start < offset {
+        } else if span.start < offset || span.len() > viewport {
             offset = span.start;
         } else if span.end > offset + viewport {
             offset = span.end.saturating_sub(viewport);
@@ -1465,15 +1556,51 @@ fn search_hit_header(
     fit(spans, width)
 }
 
+/// Parts of a single-line match snippet, keeping synthetic truncation ellipses separate from
+/// message text so match highlighting never colors chrome.
+struct Snippet {
+    leading_ellipsis: bool,
+    body: String,
+    trailing_ellipsis: bool,
+}
+
+/// Prefix of `text` fitting in `width` cells, plus whether a synthetic trailing `"…"` follows
+/// (reserving one cell for it when truncated and `width > 0`).
+fn cut_parts(text: &str, width: usize) -> (String, bool) {
+    if cells(text) <= width {
+        return (text.to_owned(), false);
+    }
+    let room = width.saturating_sub(1);
+    let mut shown = String::new();
+    let mut used = 0;
+    for (_, grapheme, wide) in graphemes(text) {
+        if used + wide > room {
+            break;
+        }
+        shown.push_str(grapheme);
+        used += wide;
+    }
+    (shown, width > 0)
+}
+
 /// Returns a single-line snippet of `text` within `room` cells, windowing around the first match
 /// of `needle` when it would otherwise fall past the right edge.
-fn snippet_for_match(text: &str, needle: &str, room: usize) -> String {
+fn snippet_for_match(text: &str, needle: &str, room: usize) -> Snippet {
     let clean = one_line(text);
     if cells(&clean) <= room {
-        return clean;
+        return Snippet {
+            leading_ellipsis: false,
+            body: clean,
+            trailing_ellipsis: false,
+        };
     }
     let Some(first) = find_matches(&clean, needle).into_iter().next() else {
-        return cut(&clean, room);
+        let (body, trailing_ellipsis) = cut_parts(&clean, room);
+        return Snippet {
+            leading_ellipsis: false,
+            body,
+            trailing_ellipsis,
+        };
     };
     let gs = graphemes(&clean);
     let match_end_col: usize = gs
@@ -1482,7 +1609,12 @@ fn snippet_for_match(text: &str, needle: &str, room: usize) -> String {
         .map(|(_, _, wide)| *wide)
         .sum();
     if match_end_col <= room.saturating_sub(1) || room <= 3 {
-        return cut(&clean, room);
+        let (body, trailing_ellipsis) = cut_parts(&clean, room);
+        return Snippet {
+            leading_ellipsis: false,
+            body,
+            trailing_ellipsis,
+        };
     }
     let match_start_col: usize = gs
         .iter()
@@ -1499,8 +1631,33 @@ fn snippet_for_match(text: &str, needle: &str, room: usize) -> String {
         }
         col += wide;
     }
+    if byte_start == 0 {
+        let (body, trailing_ellipsis) = cut_parts(&clean, room);
+        return Snippet {
+            leading_ellipsis: false,
+            body,
+            trailing_ellipsis,
+        };
+    }
     let tail = &clean[byte_start..];
-    format!("…{}", cut(tail, room - 1))
+    let (body, trailing_ellipsis) = cut_parts(tail, room - 1);
+    Snippet {
+        leading_ellipsis: true,
+        body,
+        trailing_ellipsis,
+    }
+}
+
+fn push_highlighted_snippet(spans: &mut Vec<Span<'static>>, snippet: Snippet, needle: &str) {
+    if snippet.leading_ellipsis {
+        spans.push(Span::raw("…"));
+    }
+    if !snippet.body.is_empty() {
+        spans.extend(highlight_line(Line::raw(snippet.body), needle, SEARCH_MATCH).spans);
+    }
+    if snippet.trailing_ellipsis {
+        spans.push(Span::raw("…"));
+    }
 }
 
 fn search_hit_snippet(hit: &SearchHitView, needle: &str, width: usize) -> Line<'static> {
@@ -1510,16 +1667,24 @@ fn search_hit_snippet(hit: &SearchHitView, needle: &str, width: usize) -> Line<'
         return Line::raw(cut(&format!("{indent}\"{raw}\""), width));
     }
     let room = width - cells(indent);
-    let quoted = if raw.is_empty() {
-        cut("[attachment]", room)
-    } else if room >= 3 {
-        let inner = snippet_for_match(&raw, needle, room - 2);
-        format!("\"{inner}\"")
+    if raw.is_empty() {
+        return Line::from(vec![
+            Span::raw(indent),
+            Span::raw(cut("[attachment]", room)),
+        ]);
+    }
+    if room >= 3 {
+        let snippet = snippet_for_match(&raw, needle, room - 2);
+        let mut spans = vec![Span::raw(indent), Span::raw("\"")];
+        push_highlighted_snippet(&mut spans, snippet, needle);
+        spans.push(Span::raw("\""));
+        Line::from(spans)
     } else {
-        snippet_for_match(&raw, needle, room)
-    };
-    let line = Line::from(vec![Span::raw(indent), Span::raw(quoted)]);
-    highlight_line(line, needle, SEARCH_MATCH)
+        let snippet = snippet_for_match(&raw, needle, room);
+        let mut spans = vec![Span::raw(indent)];
+        push_highlighted_snippet(&mut spans, snippet, needle);
+        Line::from(spans)
+    }
 }
 
 /// The link's state, then the notice that matters most with the time it came, then the
@@ -1820,7 +1985,8 @@ mod tests {
             "may not have sent — check your phone",
         ] {
             assert!(
-                pane.iter().any(|row| row.trim() == label),
+                pane.iter()
+                    .any(|row| row.trim().trim_matches('│').trim() == label),
                 "{label} missing from {pane:#?}"
             );
         }
@@ -2178,7 +2344,7 @@ mod tests {
         let terminal = draw(&mut app, 80, 12);
         assert_eq!(
             inside(&terminal, app.areas.compose)[0].trim(),
-            "Enter sends · Alt-Enter or Ctrl-J starts a new line"
+            "Enter sends · Shift/Alt-Enter or Ctrl-J: new line"
         );
         app.drafts.insert(1, Draft::with_text("hello there", 5));
         app.focus = Focus::Compose;
@@ -2264,6 +2430,7 @@ mod tests {
     #[test]
     fn mine_sits_right_and_theirs_left() {
         let mut app = app();
+        app.message_style = MessageStyle::Rail;
         let mut theirs = message(10, "from them");
         theirs.reactions = vec![ReactionCount {
             kind: "love".to_owned(),
@@ -2282,8 +2449,13 @@ mod tests {
             pane.iter().any(|row| row.starts_with("▎ from them")),
             "{pane:#?}"
         );
-        // Incoming reactions align under body text (2 cells from left edge, inside `▎ `).
-        assert!(pane.iter().any(|row| row.starts_with("  ❤ 1")), "{pane:#?}");
+        // Incoming reactions align under body text (2 cells from left edge, inside `▎ `), and
+        // count == 1 omits the "1".
+        assert!(
+            pane.iter()
+                .any(|row| row.starts_with("  ❤") && !row.contains("❤ 1")),
+            "{pane:#?}"
+        );
         assert!(
             pane.iter().any(|row| row.ends_with("from me ▕")),
             "{pane:#?}"
@@ -2320,7 +2492,8 @@ mod tests {
         app.scroll_from_bottom = 500;
         let terminal = draw(&mut app, 100, 20);
         let pane = inside(&terminal, app.areas.messages);
-        assert_eq!(pane.last().map(|row| row.trim()), Some("▎ only one"));
+        assert_eq!(pane[pane.len() - 2].trim(), "│ only one │");
+        assert_eq!(pane.last().map(|row| row.trim()), Some("╰──────────╯"));
         assert_eq!(pane[0].trim(), "");
         assert_eq!(app.scroll_from_bottom, 0);
         assert!(app.areas.newest_on_screen);
@@ -2374,7 +2547,8 @@ mod tests {
         many(&mut app, 32);
         let terminal = draw(&mut app, 100, 20);
         let pane = inside(&terminal, app.areas.messages);
-        assert_eq!(pane.last().map(|row| row.trim()), Some("▎ message 32"));
+        assert_eq!(pane[pane.len() - 2].trim(), "│ message 32 │");
+        assert_eq!(pane.last().map(|row| row.trim()), Some("╰────────────╯"));
         assert_eq!(app.scroll_from_bottom, 0);
         assert!(app.areas.newest_on_screen);
     }
@@ -2396,16 +2570,16 @@ mod tests {
             .expect("the selected message on screen");
         assert_eq!(
             rect.y,
-            app.areas.messages.y + 1,
-            "scrolled no further than needed"
+            app.areas.messages.y + 1 + super::to_u16(super::SCROLLOFF),
+            "keeps vertical scrolloff buffer above the selected message"
         );
         app.message_cursor = Some(29);
         app.reveal_cursor = true;
         draw(&mut app, 100, 20);
         assert_eq!(app.scroll_from_bottom, 0);
-        // A message already on screen leaves the view where it is.
+        // A message already inside the scrolloff margins leaves the view where it is.
         app.scroll_from_bottom = 3;
-        app.message_cursor = Some(25);
+        app.message_cursor = Some(22);
         app.reveal_cursor = true;
         draw(&mut app, 100, 20);
         assert_eq!(app.scroll_from_bottom, 3);
@@ -2417,7 +2591,10 @@ mod tests {
         app.message_cursor = Some(0);
         app.reveal_cursor = true;
         let terminal = draw(&mut app, 100, 20);
-        assert_eq!(inside(&terminal, app.areas.messages)[0].trim(), "▎ row 1");
+        assert_eq!(
+            inside(&terminal, app.areas.messages)[0].trim(),
+            "│ row 1  │"
+        );
     }
 
     #[test]
@@ -2650,6 +2827,7 @@ mod tests {
             make_messages(PreviewState::Loading, PreviewState::Loading),
         ))));
         // Scroll up so message 10 is visible while message 3 sits above and message 18 sits below.
+        app.message_style = MessageStyle::Rail;
         app.scroll_from_bottom = 4;
         let before = inside(&draw(&mut app, 100, 20), app.areas.messages);
         let row_before = row_of(&before, "message 10");
@@ -2713,7 +2891,7 @@ mod tests {
             .unwrap_or_else(|| panic!("couldn't load caption missing from {pane:#?}"));
         // Zero reserved rows between caption and grouped message 11.
         assert!(pane[cap0 + 1].contains("[photo pruned.jpg · 1 KB · couldn't load]"));
-        assert_eq!(pane[cap0 + 2].trim(), "▎ after");
+        assert!(pane[cap0 + 2].contains("│ after"), "{pane:#?}");
         assert_eq!(app.areas.photos, []);
 
         let status_row = &screen(&terminal)[19];
@@ -2820,6 +2998,7 @@ mod tests {
     #[test]
     fn groups_consecutive_messages_within_five_minutes_and_splits_otherwise() {
         let mut app = app();
+        app.message_style = MessageStyle::Rail;
         let mut m1 = message(1, "first");
         m1.at = at("2026-12-09T14:00:00Z");
         let mut m2 = message(2, "within 5m");
@@ -3030,33 +3209,45 @@ mod tests {
         app.on_session(Event::Conversation(Some(conversation(1, vec![]))));
         app.focus = Focus::Compose;
 
-        // vim = false: no mode label on compose border.
-        let top_border = |app: &mut App| {
+        let borders = |app: &mut App| {
             let terminal = draw(app, 80, 20);
-            text_in(&terminal, app.areas.compose)[0].clone()
+            let lines = text_in(&terminal, app.areas.compose);
+            (lines[0].clone(), lines.last().unwrap().clone())
         };
-        let plain = top_border(&mut app);
+
+        // vim = false: no mode label on compose border.
+        let (top, bottom) = borders(&mut app);
         assert!(
-            !plain.contains("INSERT") && !plain.contains("NORMAL"),
-            "{plain}"
+            !top.contains("INSERT")
+                && !top.contains("NORMAL")
+                && !bottom.contains("INSERT")
+                && !bottom.contains("NORMAL"),
+            "top={top:?} bottom={bottom:?}"
         );
 
         // vim = true, unfocused compose: no mode label.
         app.vim = true;
         app.focus = Focus::Messages;
-        let unfocused = top_border(&mut app);
+        let (top, bottom) = borders(&mut app);
         assert!(
-            !unfocused.contains("INSERT") && !unfocused.contains("NORMAL"),
-            "{unfocused}"
+            !top.contains("INSERT")
+                && !top.contains("NORMAL")
+                && !bottom.contains("INSERT")
+                && !bottom.contains("NORMAL"),
+            "top={top:?} bottom={bottom:?}"
         );
 
-        // vim = true, focused compose: INSERT, NORMAL, and NORMAL (<pending>).
+        // vim = true, focused compose: INSERT, NORMAL, and NORMAL (<pending>) on bottom border only.
         app.focus = Focus::Compose;
         app.vim_mode = VimMode::Insert;
-        assert!(top_border(&mut app).contains(" INSERT "));
+        let (top, bottom) = borders(&mut app);
+        assert!(!top.contains("INSERT"), "{top:?}");
+        assert!(bottom.contains(" INSERT "), "{bottom:?}");
 
         app.vim_mode = VimMode::Normal;
-        assert!(top_border(&mut app).contains(" NORMAL "));
+        let (top, bottom) = borders(&mut app);
+        assert!(!top.contains("NORMAL"), "{top:?}");
+        assert!(bottom.contains(" NORMAL "), "{bottom:?}");
 
         for (pending, expected) in [
             (PendingKey::D, " NORMAL (d) "),
@@ -3065,8 +3256,9 @@ mod tests {
             (PendingKey::G, " NORMAL (g) "),
         ] {
             app.pending_key = Some(pending);
-            let border = top_border(&mut app);
-            assert!(border.contains(expected), "{pending:?}: {border}");
+            let (top, bottom) = borders(&mut app);
+            assert!(!top.contains("NORMAL"), "{pending:?}: {top:?}");
+            assert!(bottom.contains(expected), "{pending:?}: {bottom:?}");
         }
     }
 
@@ -3539,13 +3731,16 @@ mod tests {
 
         let term_after = draw(&mut app, 100, 18);
         let after = inside(&term_after, app.areas.messages);
-        assert_eq!(after, before);
+        // Previously visible message rows stay on the exact same rows (in box mode the former
+        // closing border row is replaced by message 31 as the same-sender group extends).
+        assert_eq!(after[..after.len() - 1], before[..before.len() - 1]);
         assert!(app.scroll_from_bottom > 0);
         assert!(!app.areas.newest_on_screen);
 
         // Also when LoadNewer reaches the live tail (has_newer flips true -> false) while at the
         // bottom of the detached slice, the previously visible rows remain stationary.
         let mut tail_app = self::app();
+        tail_app.message_style = MessageStyle::Rail;
         let mut tail_view = conversation(
             1,
             (1..=30)
@@ -3614,6 +3809,481 @@ mod tests {
         // Tiny terminals never panic when has_newer and loading_newer are true.
         for (w, h) in [(1, 1), (10, 5)] {
             draw(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn revealing_keeps_scrolloff_clamps_and_never_oscillates() {
+        use super::{SCROLLOFF, revealing};
+
+        // Stepping up leaves SCROLLOFF rows above span.start when room permits.
+        let total = 50;
+        let height = 16;
+        // Viewport currently at bottom: top=34, bottom=50 (scroll=0).
+        let scroll = revealing(&(20..21), total, height, 0);
+        let top = total - scroll - height;
+        assert_eq!(top, 20 - SCROLLOFF);
+
+        // Stepping down leaves SCROLLOFF rows below span.end when room permits.
+        let scroll = revealing(&(40..41), total, height, total - height);
+        let bottom = total - scroll;
+        assert_eq!(bottom, 41 + SCROLLOFF);
+
+        // Clamps cleanly near top and bottom edges.
+        let scroll_top = revealing(&(1..2), total, height, 0);
+        assert_eq!(total - scroll_top - height, 0);
+        let scroll_bot = revealing(&(48..49), total, height, total - height);
+        assert_eq!(scroll_bot, 0);
+
+        // Message taller than viewport shows its first row at the top.
+        let tall = revealing(&(10..30), total, 8, 0);
+        assert_eq!(total - tall - 8, 10);
+
+        // Exhaustive idempotence check across small viewports, tall spans, and all positions:
+        // revealing twice must never oscillate.
+        for h in 1usize..=10 {
+            for len in 1usize..=12 {
+                let tot: usize = 25;
+                for start in 0..=(tot - len) {
+                    let span = start..(start + len);
+                    let max_scroll = tot.saturating_sub(h);
+                    for initial in [0, max_scroll / 2, max_scroll] {
+                        let s1 = revealing(&span, tot, h, initial);
+                        assert!(s1 <= max_scroll, "out of range for h={h} len={len}");
+                        let s2 = revealing(&span, tot, h, s1);
+                        assert_eq!(
+                            s1, s2,
+                            "oscillated for span={span:?} h={h} initial={initial}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loading_older_and_newer_banners_stay_visible_on_tall_conversations_without_stray_blank_row()
+    {
+        // Tall conversation exceeding viewport: scrolling to top and flipping loading_older = true
+        // reveals the top banner with no stray blank row before the first day separator.
+        let mut app = app();
+        let msgs: Vec<_> = (1..=30)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+        let mut view = conversation(1, msgs);
+        view.has_older = true;
+        app.on_session(Event::Conversation(Some(view.clone())));
+        app.scroll_from_bottom = u16::MAX;
+        draw(&mut app, 100, 18);
+        assert!(app.areas.oldest_on_screen);
+        assert!(app.scroll_anchor.is_some());
+
+        view.loading_older = true;
+        app.on_session(Event::Conversation(Some(view.clone())));
+        let term = draw(&mut app, 100, 18);
+        let pane = inside(&term, app.areas.messages);
+        assert_eq!(pane[0].trim(), "loading older messages…", "{pane:#?}");
+        assert!(
+            pane[1].contains("Today"),
+            "no stray blank row after loading_older banner: {pane:#?}"
+        );
+
+        // Scrolling down while loading_older remains true is not snapped back to row 0.
+        app.on_input(&TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: app.areas.messages.x + 2,
+            row: app.areas.messages.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let scrolled = inside(&draw(&mut app, 100, 18), app.areas.messages);
+        assert_ne!(scrolled[0].trim(), "loading older messages…");
+
+        // Batched loading_older true -> false (older page arrives before a draw) preserves anchor.
+        app.scroll_from_bottom = u16::MAX;
+        view.loading_older = false;
+        app.on_session(Event::Conversation(Some(view.clone())));
+        let before_batch = inside(&draw(&mut app, 100, 18), app.areas.messages);
+        let mut loading_batch = view.clone();
+        loading_batch.loading_older = true;
+        app.on_session(Event::Conversation(Some(loading_batch)));
+        let loaded_msgs: Vec<_> = (-19..=30)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+        let mut after_batch_view = conversation(1, loaded_msgs);
+        after_batch_view.has_older = true;
+        app.on_session(Event::Conversation(Some(after_batch_view)));
+        let after_batch = inside(&draw(&mut app, 100, 18), app.areas.messages);
+        assert!(
+            after_batch.iter().any(|r| r.contains("message 1")),
+            "batch preserved anchor near message 1: before={before_batch:#?}\nafter={after_batch:#?}"
+        );
+
+        // Tall detached history: at bottom (scroll_anchor active), flipping loading_newer = true
+        // reveals "loading newer messages…" on the bottom row.
+        let mut detached = self::app();
+        let mut dview = conversation(
+            1,
+            (1..=30)
+                .map(|id| message(id, &format!("message {id}")))
+                .collect(),
+        );
+        dview.has_newer = true;
+        detached.on_session(Event::Conversation(Some(dview.clone())));
+        draw(&mut detached, 100, 18);
+        assert!(detached.areas.newest_on_screen);
+        assert!(detached.scroll_anchor.is_some());
+
+        dview.loading_newer = true;
+        detached.on_session(Event::Conversation(Some(dview)));
+        let dterm = draw(&mut detached, 100, 18);
+        let dpane = inside(&dterm, detached.areas.messages);
+        assert_eq!(
+            dpane.last().map(|r| r.trim()),
+            Some("loading newer messages…"),
+            "{dpane:#?}"
+        );
+    }
+
+    #[test]
+    fn jump_to_latest_and_send_from_detached_history_clear_stale_scroll_anchor_after_draw() {
+        // Case 1: JumpToLatest (End) with an intermediate draw before overlapping live tail arrives.
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        let mut detached = conversation(
+            1,
+            (1..=30)
+                .map(|id| message(id, &format!("message {id}")))
+                .collect(),
+        );
+        detached.has_newer = true;
+        app.opened = Some(1);
+        app.on_session(Event::Conversation(Some(detached)));
+        app.focus = Focus::Messages;
+        draw(&mut app, 100, 18);
+        assert!(app.scroll_anchor.is_some());
+
+        // Press End -> JumpToLatest, then draw while detached view is still shown (re-anchors!).
+        assert_eq!(
+            app.on_input(&TermEvent::Key(KeyEvent::new(
+                KeyCode::End,
+                KeyModifiers::NONE
+            ))),
+            [Action::JumpToLatest]
+        );
+        draw(&mut app, 100, 18);
+        assert!(app.scroll_anchor.is_some());
+
+        // Overlapping live tail arrives (messages 15..=45, has_newer = false).
+        let live = conversation(
+            1,
+            (15..=45)
+                .map(|id| message(id, &format!("message {id}")))
+                .collect(),
+        );
+        app.on_session(Event::Conversation(Some(live)));
+        assert_eq!(app.scroll_anchor, None);
+        assert_eq!(app.scroll_from_bottom, 0);
+        let pane = inside(&draw(&mut app, 100, 18), app.areas.messages);
+        assert!(
+            pane.iter().any(|r| r.contains("message 45")),
+            "expected live tail at bottom: {pane:#?}"
+        );
+
+        // Case 2: SendText from detached history with intermediate draw before overlapping live tail.
+        let mut send_app = self::app();
+        send_app.on_session(Event::Link(LinkState::Connected));
+        let mut detached2 = conversation(
+            1,
+            (1..=30)
+                .map(|id| message(id, &format!("message {id}")))
+                .collect(),
+        );
+        detached2.has_newer = true;
+        send_app.opened = Some(1);
+        send_app.on_session(Event::Conversation(Some(detached2)));
+        send_app.focus = Focus::Compose;
+        draw(&mut send_app, 100, 18);
+        send_app
+            .drafts
+            .insert(1, Draft::with_text("back to live", 12));
+        assert_eq!(
+            send_app.on_input(&TermEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE
+            ))),
+            [Action::SendText {
+                text: "back to live".to_owned()
+            }]
+        );
+        draw(&mut send_app, 100, 18);
+        assert!(send_app.scroll_anchor.is_some());
+
+        let mut live_with_send: Vec<_> = (15..=45)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+        live_with_send.push(mine(46, "back to live"));
+        send_app.on_session(Event::Conversation(Some(conversation(1, live_with_send))));
+        assert_eq!(send_app.scroll_anchor, None);
+        let pane2 = inside(&draw(&mut send_app, 100, 18), send_app.areas.messages);
+        assert!(
+            pane2.iter().any(|r| r.contains("back to live")),
+            "expected sent message at live tail: {pane2:#?}"
+        );
+    }
+
+    #[test]
+    fn search_input_cursor_and_clipping_handle_wide_cjk_emoji_and_c1_controls() {
+        use super::draw_search_input;
+
+        let render_input = |draft: &Draft, width: u16| -> (String, Position) {
+            let backend = TestBackend::new(width, 1);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut pos = None;
+            terminal
+                .draw(|frame| {
+                    pos = draw_search_input(frame, Rect::new(0, 0, width, 1), "> ", draft, "hint");
+                })
+                .unwrap();
+            (screen(&terminal)[0].clone(), pos.unwrap())
+        };
+
+        // "a漢ab" (a=0..1, 漢=1..3, a=3..4, b=4..5): cursor on 'b' (byte 5), input_width = 3 (width 5).
+        // 'b' must NOT be clipped and cursor must sit directly on 'b'.
+        let d1 = Draft::with_text("a漢ab", 5);
+        let (row1, pos1) = render_input(&d1, 5);
+        assert_eq!(row1.trim_end(), "> ab");
+        assert_eq!(pos1, Position::new(3, 0));
+
+        // "a漢b漢": cursor on second '漢' (byte 5), input_width = 4 (width 6).
+        // Second '漢' (2 cells) must NOT be clipped and cursor sits on it.
+        let d2 = Draft::with_text("a漢b漢", 5);
+        let (row2, pos2) = render_input(&d2, 6);
+        assert_eq!(row2.trim_end(), "> b漢");
+        assert_eq!(pos2, Position::new(3, 0));
+
+        // C1 control char '\u{85}' (2 UTF-8 bytes) turns into 1-byte space; cursor on 'c' (byte 4)
+        // must land at column 2 (prefix) + 3 = 5, NOT shifted right to 6.
+        let d3 = Draft::with_text("a\u{85}bc", 4);
+        let (row3, pos3) = render_input(&d3, 12);
+        assert_eq!(row3.trim_end(), "> a bc");
+        assert_eq!(pos3, Position::new(5, 0));
+
+        // Multi-codepoint wide emoji grapheme "👍🏻" (8 UTF-8 bytes, 2 cells): cursor alignment
+        // and whole-grapheme clipping across cursor positions. `screen()` reads a wide grapheme's
+        // second cell as a space, so "👍🏻" at cells 2..4 followed by 'b' at cell 4 reads "> 👍🏻 b".
+        let emoji = "a👍🏻b";
+        let on_b = Draft::with_text(emoji, "a👍🏻".len());
+        let (row4, pos4) = render_input(&on_b, 5);
+        assert_eq!(row4.trim_end(), "> 👍🏻 b");
+        assert_eq!(pos4, Position::new(4, 0));
+
+        let at_end = Draft::with_text(emoji, emoji.len());
+        let (row5, pos5) = render_input(&at_end, 5);
+        assert_eq!(row5.trim_end(), "> b");
+        assert_eq!(pos5, Position::new(3, 0));
+
+        let on_emoji = Draft::with_text(emoji, 1);
+        let (row6, pos6) = render_input(&on_emoji, 4);
+        assert_eq!(row6.trim_end(), "> 👍🏻");
+        assert_eq!(pos6, Position::new(2, 0));
+    }
+
+    #[test]
+    fn compose_renders_tabs_and_control_chars_visibly_with_aligned_cursor() {
+        use super::lay_out_draft;
+
+        let (rows, pos_on_tab) = lay_out_draft("a\tb", 1, 20);
+        assert_eq!(rows, ["a b"]);
+        assert_eq!(pos_on_tab, (0, 1));
+        assert_eq!(lay_out_draft("a\tb", 2, 20).1, (0, 2));
+        assert_eq!(lay_out_draft("a\tb", 3, 20).1, (0, 3));
+
+        // 2-byte C1 control character keeps cursor byte mapping exact.
+        let (c1_rows, c1_pos) = lay_out_draft("a\u{85}b", 3, 20);
+        assert_eq!(c1_rows, ["a b"]);
+        assert_eq!(c1_pos, (0, 2));
+    }
+
+    #[test]
+    fn snippet_for_match_omits_spurious_leading_ellipsis_and_skips_chrome_highlights() {
+        use super::{SEARCH_MATCH, search_hit_snippet, snippet_for_match};
+        use crate::test_support::search_hit;
+
+        // Match starts near index 0 so window starts at byte 0: must not prepend "…".
+        let snip = snippet_for_match("hi superlongmatchedword here", "superlongmatchedword", 15);
+        assert!(
+            !snip.leading_ellipsis,
+            "spurious leading ellipsis: {:?}",
+            snip.body
+        );
+        assert!(snip.body.starts_with("hi super"), "{:?}", snip.body);
+        assert!(snip.trailing_ellipsis);
+
+        // search_hit_snippet never highlights "[attachment]" or enclosing quotes.
+        let empty_hit = search_hit(1, "Alex", 10, "");
+        let att_line = search_hit_snippet(&empty_hit, "attach", 40);
+        assert!(
+            att_line.spans.iter().all(|s| s.style.bg.is_none()),
+            "falsely highlighted attachment placeholder: {att_line:?}"
+        );
+
+        let text_hit = search_hit(1, "Alex", 11, "plain text");
+        let quote_line = search_hit_snippet(&text_hit, "\"", 40);
+        assert!(
+            quote_line.spans.iter().all(|s| s.style.bg.is_none()),
+            "falsely highlighted enclosing quotes: {quote_line:?}"
+        );
+
+        // Searching literally for "…" does not highlight synthetic leading or trailing truncation
+        // ellipses, while still highlighting a literal "…" inside the message text.
+        let truncated_no_match = search_hit(1, "Alex", 12, "abcdefghijklmnopqrstuvwxyz0123456789");
+        let trunc_line = search_hit_snippet(&truncated_no_match, "…", 20);
+        let trunc_text: String = trunc_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(trunc_text.ends_with("…\""), "{trunc_text:?}");
+        assert!(
+            trunc_line.spans.iter().all(|s| s.style.bg.is_none()),
+            "falsely highlighted synthetic trailing ellipsis: {trunc_line:?}"
+        );
+
+        let literal_ellipsis = search_hit(
+            1,
+            "Alex",
+            13,
+            "alpha beta gamma delta … epsilon zeta eta theta iota kappa",
+        );
+        let lit_line = search_hit_snippet(&literal_ellipsis, "…", 30);
+        let lit_text: String = lit_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(lit_text.starts_with("    \"…"), "{lit_text:?}");
+        assert!(lit_text.ends_with("…\""), "{lit_text:?}");
+        let ellipsis_spans: Vec<_> = lit_line
+            .spans
+            .iter()
+            .filter(|s| s.content.as_ref() == "…")
+            .collect();
+        assert_eq!(ellipsis_spans.len(), 3, "{lit_line:?}");
+        assert!(
+            ellipsis_spans[0].style.bg.is_none(),
+            "leading synthetic ellipsis highlighted: {lit_line:?}"
+        );
+        assert_eq!(
+            ellipsis_spans[1].style.bg, SEARCH_MATCH.bg,
+            "literal ellipsis not highlighted: {lit_line:?}"
+        );
+        assert!(
+            ellipsis_spans[2].style.bg.is_none(),
+            "trailing synthetic ellipsis highlighted: {lit_line:?}"
+        );
+    }
+
+    #[test]
+    fn simultaneous_cursor_reveal_and_loading_banners_stay_visible_at_boundaries() {
+        // Box mode places message 0 at row 4 (loading banner, day separator, header, top border),
+        // past scrolloff; simultaneous reveal_cursor + reveal_loading_older must still show row 0.
+        let mut app = app();
+        app.message_style = MessageStyle::Box;
+        let msgs: Vec<_> = (1..=30)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+        let mut view = conversation(1, msgs);
+        view.has_older = true;
+        app.on_session(Event::Conversation(Some(view.clone())));
+        app.scroll_from_bottom = u16::MAX;
+        draw(&mut app, 100, 18);
+        assert!(app.areas.oldest_on_screen);
+
+        view.loading_older = true;
+        app.on_session(Event::Conversation(Some(view.clone())));
+        assert!(app.reveal_loading_older);
+        app.message_cursor = Some(0);
+        app.reveal_cursor = true;
+        let pane = inside(&draw(&mut app, 100, 18), app.areas.messages);
+        assert_eq!(pane[0].trim(), "loading older messages…", "{pane:#?}");
+
+        // Non-boundary cursor with reveal_cursor + reveal_loading_older reveals the cursor instead
+        // of jumping to the top banner.
+        app.scroll_from_bottom = 0;
+        app.scroll_anchor = None;
+        app.message_cursor = Some(15);
+        app.reveal_cursor = true;
+        app.reveal_loading_older = true;
+        let mid_pane = inside(&draw(&mut app, 100, 18), app.areas.messages);
+        assert!(
+            mid_pane.iter().any(|r| r.contains("message 16")),
+            "expected cursor message 16 in view: {mid_pane:#?}"
+        );
+        assert_ne!(mid_pane[0].trim(), "loading older messages…");
+
+        // Detached history with a multi-line last message in a short viewport (where scrolloff
+        // shrinks to 1 and revealing alone stops at the box bottom border): simultaneous
+        // reveal_cursor + reveal_loading_newer at message_cursor = Some(last) must show row N-1.
+        let mut detached = self::app();
+        detached.message_style = MessageStyle::Box;
+        let mut dmsgs: Vec<_> = (1..=29)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+        dmsgs.push(message(30, "line one\nline two\nline three\nline four"));
+        let mut dview = conversation(1, dmsgs);
+        dview.has_newer = true;
+        detached.on_session(Event::Conversation(Some(dview.clone())));
+        draw(&mut detached, 100, 13);
+        assert!(detached.areas.newest_on_screen);
+        assert!(detached.scroll_anchor.is_some());
+
+        dview.loading_newer = true;
+        detached.on_session(Event::Conversation(Some(dview)));
+        assert!(detached.reveal_loading_newer);
+        detached.message_cursor = Some(29);
+        detached.reveal_cursor = true;
+        let dpane = inside(&draw(&mut detached, 100, 13), detached.areas.messages);
+        assert_eq!(
+            dpane.last().map(|r| r.trim()),
+            Some("loading newer messages…"),
+            "{dpane:#?}"
+        );
+    }
+
+    #[test]
+    fn tiny_search_overlay_keeps_item_zero_visible() {
+        use crate::test_support::search_hit;
+        for height in [4, 5] {
+            let mut app = app();
+            app.on_session(Event::Chats(vec![
+                chat(1, "Alex Example"),
+                chat(2, "Blake Example"),
+            ]));
+            app.search.open = true;
+            app.search.cursor = 0;
+
+            let term = draw(&mut app, 40, height);
+            assert!(
+                app.areas
+                    .search_rows
+                    .iter()
+                    .any(|(_, target)| *target == SearchTarget::Chat(1)),
+                "height={height} hid chat item 0: areas={:?}\nscreen={:#?}",
+                app.areas.search_rows,
+                screen(&term)
+            );
+
+            // Also with message hits only (no matching chats).
+            app.search.query = Draft::with_text("dinner", 6);
+            app.search.submitted_query = Some("dinner".to_owned());
+            app.search.results = vec![search_hit(1, "Alex Example", 10, "dinner at seven")];
+            app.search.cursor = 0;
+            let term2 = draw(&mut app, 40, height);
+            assert!(
+                app.areas
+                    .search_rows
+                    .iter()
+                    .any(|(_, target)| *target == SearchTarget::Message(0)),
+                "height={height} hid message item 0: areas={:?}\nscreen={:#?}",
+                app.areas.search_rows,
+                screen(&term2)
+            );
         }
     }
 }

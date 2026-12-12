@@ -34,9 +34,9 @@ fn default_imsg_path() -> String {
 #[serde(rename_all = "lowercase")]
 pub enum MessageStyle {
     /// A vertical accent rail beside each sender group.
-    #[default]
     Rail,
     /// A rounded box around each sender group.
+    #[default]
     Box,
 }
 
@@ -58,7 +58,7 @@ impl Default for UiConfig {
             mouse: true,
             vim: false,
             open_command: None,
-            message_style: MessageStyle::Rail,
+            message_style: MessageStyle::default(),
         }
     }
 }
@@ -344,7 +344,7 @@ open_command = "xdg-open"
         let config = load(&dir.path().join("none.toml")).unwrap();
         assert!(config.ssh.is_none());
         assert!(config.ui.mouse);
-        assert_eq!(config.ui.message_style, MessageStyle::Rail);
+        assert_eq!(config.ui.message_style, MessageStyle::Box);
         assert!(!config.ui.vim);
     }
 

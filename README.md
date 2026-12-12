@@ -56,7 +56,7 @@ imsg_path = "/opt/homebrew/bin/imsg"  # the default
 mouse = true                          # the default
 vim = false                           # the default; opt in to modal Vim motions and compose editing
 open_command = "feh --scale-down"     # default: open on macOS, xdg-open elsewhere
-message_style = "rail"                # "rail" (default) or "box"
+message_style = "box"                 # "box" (default) or "rail"
 
 [photos]
 inline = true                         # the default
@@ -74,7 +74,7 @@ max_mb = 1024                         # the default
 | `ui.mouse` | `true` | Capture the mouse. `false` leaves it to the terminal. |
 | `ui.vim` | `false` | Enable opt-in modal Vim editing in compose and Vim pane motions. |
 | `ui.open_command` | `open` on macOS, `xdg-open` elsewhere | Program that opens an attachment. |
-| `ui.message_style` | `"rail"` | How consecutive-sender message groups are framed: `"rail"` for a vertical accent rail or `"box"` for a rounded box. |
+| `ui.message_style` | `"box"` | How consecutive-sender message groups are framed: `"box"` for a rounded box or `"rail"` for a vertical accent rail. |
 | `photos.inline` | `true` | Probe the terminal and show photos inline when supported. `false` skips probing and leaves placeholders only. |
 | `photos.prefetch_max_mb` | `10` | Largest photo (in MB) that auto-loads in new or opened chats. |
 | `cache.max_age_days` | `30` | Remove cached attachments and previews unused for longer than this many days. |
@@ -116,8 +116,8 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | Enter | messages | Load the selected message's first photo preview if unloaded, or open its first attachment in your viewer. |
 | 1 to 9 | messages | Load that photo preview if unloaded, or open that attachment of the selected message in your viewer. |
 | e | messages | On a message that was not sent, copy its text into the compose line, on a new line after anything typed there. |
-| Enter | compose | Send. A blank line sends nothing. Shift-Enter sends too. |
-| Alt-Enter, Ctrl-J | compose | Start a new line. |
+| Enter | compose | Send. A blank line sends nothing. |
+| Shift-Enter, Alt-Enter, Ctrl-J | compose | Start a new line (Shift-Enter requires a terminal that distinguishes it from Enter). |
 | Left, Right, Home, End, Backspace, Delete | compose | Edit the draft. |
 | Esc | compose | Move focus to the messages. |
 | PageUp, PageDown | anywhere | Scroll the conversation by a page, even while typing. |
@@ -238,7 +238,7 @@ nothing queues for later.
 | Config | `$XDG_CONFIG_HOME/tapback/config.toml`, default `~/.config/tapback/config.toml` |
 | Attachment copies (SSH mode) | `$XDG_CACHE_HOME/tapback/attachments`, default `~/.cache/tapback/attachments` |
 | Inline photo previews | `$XDG_CACHE_HOME/tapback/previews`, default `~/.cache/tapback/previews` |
-| `seen.toml` | `$XDG_STATE_HOME/tapback/`, default `~/.local/state/tapback/` |
+| `seen.toml`, `ui.toml` | `$XDG_STATE_HOME/tapback/`, default `~/.local/state/tapback/` |
 | Log | none, unless you pass `--log` |
 
 In SSH mode, opening an attachment copies it from the Mac into `attachments`. Inline photo previews
