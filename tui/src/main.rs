@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -45,7 +45,9 @@ use tapback_core::log::ProtocolLog;
 use tapback_core::session::{Event, Session, SessionOptions};
 
 use crate::app::App;
-use crate::images::{DecodeJob, DecodeResult, ImageBackend, ImageStore, RatatuiBackend};
+use crate::images::{
+    DecodeQueue, DecodeResult, DecodeWorklist, ImageBackend, ImageStore, RatatuiBackend,
+};
 use crate::state::UI_STATE_FILE;
 use crate::tmux::{CommandTmux, QUERY_TIMEOUT_MS, TmuxEnv, TmuxGuard, accepts_protocol};
 
@@ -535,23 +537,20 @@ fn spawn_image_worker(
     backend: Arc<dyn ImageBackend>,
     current_generation: Arc<AtomicU64>,
     to_window: &Sender<Input>,
-) -> Sender<DecodeJob> {
-    let (to_worker, jobs) = mpsc::channel();
+) -> DecodeWorklist {
+    let (worklist, queue) = DecodeQueue::pair();
     let to_loop = to_window.clone();
-    thread::spawn(move || image_worker(backend.as_ref(), &current_generation, &jobs, &to_loop));
-    to_worker
+    thread::spawn(move || image_worker(backend.as_ref(), &current_generation, &queue, &to_loop));
+    worklist
 }
 
 fn image_worker(
     backend: &dyn ImageBackend,
     current_generation: &AtomicU64,
-    jobs: &Receiver<DecodeJob>,
+    jobs: &DecodeQueue,
     to_window: &Sender<Input>,
 ) {
-    while let Ok(job) = jobs.recv() {
-        if job.generation != current_generation.load(Ordering::Acquire) {
-            continue;
-        }
+    while let Some(job) = jobs.pop(current_generation) {
         let prepared =
             panic::catch_unwind(AssertUnwindSafe(|| backend.prepare(&job.path, job.target)))
                 .unwrap_or_else(|_| Err(io::Error::other("image decoder panicked")));
@@ -560,7 +559,9 @@ fn image_worker(
             key: job.key,
             result: prepared,
         };
-        if to_window.send(Input::ImageDecoded(outcome)).is_err() {
+        let delivered = to_window.send(Input::ImageDecoded(outcome)).is_ok();
+        jobs.finish_in_flight();
+        if !delivered {
             return;
         }
     }
@@ -578,7 +579,7 @@ fn run<B: Backend>(
     app: &mut App,
     inputs: &Receiver<Input>,
     session: &Session,
-    image_jobs: Option<&Sender<DecodeJob>>,
+    image_jobs: Option<&DecodeWorklist>,
     frame_sync: &mut impl FrameSync<B>,
 ) -> Result<Option<String>, B::Error> {
     let stopped = window(terminal, app, inputs, session, image_jobs, frame_sync);
@@ -598,15 +599,13 @@ fn window<B: Backend>(
     app: &mut App,
     inputs: &Receiver<Input>,
     session: &Session,
-    image_jobs: Option<&Sender<DecodeJob>>,
+    image_jobs: Option<&DecodeWorklist>,
     frame_sync: &mut impl FrameSync<B>,
 ) -> Result<Stop, B::Error> {
     loop {
         draw_frame(terminal, app, frame_sync)?;
         if let Some(worker) = image_jobs {
-            for job in app.take_decode_jobs() {
-                let _ = worker.send(job);
-            }
+            worker.replace(app.visible_decode_jobs());
         }
         // `Seen` and `LoadOlder` depend on what the frame showed, so they follow every draw.
         for action in app.after_draw() {
@@ -751,7 +750,7 @@ mod tests {
     use tapback_core::test_support::{FakeConverter, FakeImsg, NoOpener, fixture};
 
     use super::*;
-    use crate::images::{PreparedImage, kitty_delete_sequence};
+    use crate::images::{DecodeJob, PreparedImage, kitty_delete_sequence};
     use crate::test_support::{FakeImageBackend, app, screen, text_in};
 
     /// How long a test waits for the session to end before it fails. Far past what any step
@@ -1882,36 +1881,32 @@ mod tests {
             panic_path: panic_path.clone(),
         };
         let generation = AtomicU64::new(2);
-        let (to_worker, jobs) = mpsc::channel();
+        let (worklist, queue) = DecodeQueue::pair();
         let (to_window, results) = mpsc::channel();
 
-        to_worker
-            .send(DecodeJob {
+        worklist.replace(vec![
+            DecodeJob {
                 generation: 1,
                 key: (10, 0),
                 path: ok_path.clone(),
                 target: Size::new(10, 5),
-            })
-            .unwrap();
-        to_worker
-            .send(DecodeJob {
+            },
+            DecodeJob {
                 generation: 2,
                 key: (11, 0),
                 path: panic_path,
                 target: Size::new(10, 5),
-            })
-            .unwrap();
-        to_worker
-            .send(DecodeJob {
+            },
+            DecodeJob {
                 generation: 2,
                 key: (12, 0),
                 path: ok_path,
                 target: Size::new(10, 5),
-            })
-            .unwrap();
-        drop(to_worker);
+            },
+        ]);
+        drop(worklist);
 
-        image_worker(&backend, &generation, &jobs, &to_window);
+        image_worker(&backend, &generation, &queue, &to_window);
         drop(to_window);
 
         let delivered: Vec<_> = results.iter().collect();
@@ -1935,19 +1930,103 @@ mod tests {
         assert_eq!(backend.inner.prepare_calls().len(), 1);
 
         // Exits cleanly when the receiver is already gone.
-        let (to_worker, jobs) = mpsc::channel();
+        let (worklist, queue) = DecodeQueue::pair();
         let (to_window, results) = mpsc::channel();
         drop(results);
-        to_worker
-            .send(DecodeJob {
-                generation: 2,
-                key: (13, 0),
-                path: PathBuf::from("/tmp/gone.jpg"),
-                target: Size::new(4, 2),
-            })
-            .unwrap();
-        drop(to_worker);
-        image_worker(&backend, &generation, &jobs, &to_window);
+        worklist.replace(vec![DecodeJob {
+            generation: 2,
+            key: (13, 0),
+            path: PathBuf::from("/tmp/gone.jpg"),
+            target: Size::new(4, 2),
+        }]);
+        drop(worklist);
+        image_worker(&backend, &generation, &queue, &to_window);
+    }
+
+    struct BlockingImageBackend {
+        inner: FakeImageBackend,
+        block_path: PathBuf,
+        entered: Mutex<Option<Sender<()>>>,
+        release: Mutex<Option<Receiver<()>>>,
+    }
+
+    impl ImageBackend for BlockingImageBackend {
+        fn font_size(&self) -> (u16, u16) {
+            self.inner.font_size()
+        }
+
+        fn dimensions(&self, path: &Path) -> io::Result<(u32, u32)> {
+            self.inner.dimensions(path)
+        }
+
+        fn prepare(&self, path: &Path, target: Size) -> io::Result<Box<dyn PreparedImage>> {
+            if path == self.block_path {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(WAIT);
+                }
+            }
+            self.inner.prepare(path, target)
+        }
+    }
+
+    #[test]
+    fn image_worker_prioritizes_visible_worklist_over_scrolled_past_jobs() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let backend = Arc::new(BlockingImageBackend {
+            inner: FakeImageBackend::new(),
+            block_path: PathBuf::from("/tmp/p6.jpg"),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let generation = Arc::new(AtomicU64::new(1));
+        let (to_window, results) = mpsc::channel();
+        let worklist = spawn_image_worker(backend.clone(), generation, &to_window);
+        drop(to_window);
+
+        let job = |id: i64| DecodeJob {
+            generation: 1,
+            key: (id, 0),
+            path: PathBuf::from(format!("/tmp/p{id}.jpg")),
+            target: Size::new(10, 5),
+        };
+        // Frame 1 queues photos 6, 5, 4; worker begins decoding 6 and blocks mid-decode.
+        worklist.replace(vec![job(6), job(5), job(4)]);
+        entered_rx.recv_timeout(WAIT).expect("worker started p6");
+
+        // User scrolls quickly to photo 1 while p6 is still decoding: 5 and 4 are dropped.
+        worklist.replace(vec![job(1)]);
+        release_tx.send(()).unwrap();
+
+        let first = results.recv_timeout(WAIT).expect("in-flight p6 finished");
+        let second = results.recv_timeout(WAIT).expect("visible p1 decoded next");
+        drop(worklist);
+        assert!(matches!(
+            first,
+            Input::ImageDecoded(DecodeResult { key: (6, 0), .. })
+        ));
+        assert!(matches!(
+            second,
+            Input::ImageDecoded(DecodeResult { key: (1, 0), .. })
+        ));
+        // Dropped off-screen jobs 5 and 4 were never decoded and the worker exited cleanly.
+        assert!(matches!(
+            results.recv_timeout(WAIT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        let decoded_paths: Vec<PathBuf> = backend
+            .inner
+            .prepare_calls()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            decoded_paths,
+            [PathBuf::from("/tmp/p6.jpg"), PathBuf::from("/tmp/p1.jpg")]
+        );
     }
 
     #[test]
@@ -1961,7 +2040,7 @@ mod tests {
         app.clock = crate::test_support::now;
 
         let (to_window, inputs) = mpsc::channel();
-        let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
+        let (worklist, job_queue) = DecodeQueue::pair();
         let (draw_tx, draw_rx) = mpsc::channel();
         let size = Arc::new(Mutex::new(Size::new(100, 30)));
         let mut delete_sink = SharedWriter::default();
@@ -1984,7 +2063,7 @@ mod tests {
                     .send(Input::Session(Event::Conversation(Some(conv))))
                     .unwrap();
 
-                let job1 = job_rx.recv_timeout(WAIT).expect("initial decode job");
+                let job1 = job_queue.pop_timeout(WAIT).expect("initial decode job");
                 let prepared = backend.prepare(&job1.path, job1.target).unwrap();
                 to_window
                     .send(Input::ImageDecoded(DecodeResult {
@@ -1993,6 +2072,7 @@ mod tests {
                         result: Ok(prepared),
                     }))
                     .unwrap();
+                job_queue.finish_in_flight();
 
                 wait_draw(&draw_rx, "decoded photo rendered", |lines, _| {
                     lines.iter().any(|row| row.contains('▓'))
@@ -2006,7 +2086,8 @@ mod tests {
                     .send(Input::Terminal(TermEvent::FocusLost))
                     .unwrap();
 
-                let job2 = job_rx.recv_timeout(WAIT).expect("resize decode job");
+                let job2 = job_queue.pop_timeout(WAIT).expect("resize decode job");
+                job_queue.finish_in_flight();
                 assert!(job2.target.width < job1.target.width);
                 assert_eq!(
                     observed_deletes.snapshot().0,
@@ -2031,7 +2112,7 @@ mod tests {
             &mut app,
             &inputs,
             &session,
-            Some(&job_tx),
+            Some(&worklist),
             &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();
@@ -2193,7 +2274,7 @@ mod tests {
 
     fn drive_offscreen_decode_scenario(
         draw_rx: &Receiver<(Vec<String>, usize)>,
-        job_rx: &Receiver<DecodeJob>,
+        job_queue: &DecodeQueue,
         to_window: &Sender<Input>,
         backend: &FakeImageBackend,
     ) {
@@ -2221,10 +2302,12 @@ mod tests {
         });
 
         // Only visible photos are queued, ordered newest-first.
-        let first_job = job_rx.recv_timeout(WAIT).expect("newest visible job");
+        let first_job = job_queue.pop_timeout(WAIT).expect("newest visible job");
+        job_queue.finish_in_flight();
         assert_eq!(first_job.key, (6, 0));
         let mut initial_jobs = vec![first_job];
-        while let Ok(job) = job_rx.try_recv() {
+        while let Some(job) = job_queue.pop_timeout(Duration::from_millis(5)) {
+            job_queue.finish_in_flight();
             initial_jobs.push(job);
         }
         assert!(
@@ -2247,7 +2330,8 @@ mod tests {
         // Intermediate frames during the PageUp burst may queue mid-scroll photos; pick msg 1,
         // which the frame check above confirmed is on screen.
         let scrolled_job = loop {
-            let job = job_rx.recv_timeout(WAIT).expect("scrolled visible job");
+            let job = job_queue.pop_timeout(WAIT).expect("scrolled visible job");
+            job_queue.finish_in_flight();
             if job.key == (1, 0) {
                 break job;
             }
@@ -2312,14 +2396,14 @@ mod tests {
         app.clock = crate::test_support::now;
 
         let (to_window, inputs) = mpsc::channel();
-        let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
+        let (worklist, job_queue) = DecodeQueue::pair();
         let (draw_tx, draw_rx) = mpsc::channel();
         let mut delete_sink = SharedWriter::default();
 
         let driver = {
             let backend = Arc::clone(&backend);
             thread::spawn(move || {
-                drive_offscreen_decode_scenario(&draw_rx, &job_rx, &to_window, &backend);
+                drive_offscreen_decode_scenario(&draw_rx, &job_queue, &to_window, &backend);
             })
         };
 
@@ -2335,7 +2419,7 @@ mod tests {
             &mut app,
             &inputs,
             &session,
-            Some(&job_tx),
+            Some(&worklist),
             &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();

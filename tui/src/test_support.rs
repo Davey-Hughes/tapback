@@ -53,7 +53,7 @@ pub fn app_with_images() -> (App, Arc<FakeImageBackend>) {
 
 /// Runs every pending decode job on `app` against `backend` and delivers the result.
 pub fn finish_decodes(app: &mut App, backend: &FakeImageBackend) {
-    let jobs = app.take_decode_jobs();
+    let jobs = app.visible_decode_jobs();
     finish_jobs(app, backend, jobs);
 }
 

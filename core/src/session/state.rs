@@ -77,6 +77,10 @@ const MAX_CONCURRENT_PREVIEWS: usize = 2;
 const MAX_QUEUED_LIVE_PREVIEWS: usize = 64;
 /// How many newest messages of an open chat are auto-prefetched when its first page loads.
 const PREFETCH_NEWEST_MESSAGES: usize = 20;
+/// How many recently closed live-tail chats stay in memory for instant reopening.
+const CHAT_CACHE_CAPACITY: usize = 20;
+/// Maximum messages retained per cached chat; older rows are trimmed with `has_older = true`.
+const MAX_CACHED_MESSAGES_PER_CHAT: usize = 200;
 
 /// What the state starts from.
 pub(crate) struct StateConfig {
@@ -337,6 +341,9 @@ struct Open {
     messages: Vec<Loaded>,
     /// The first page has arrived, so `has_older` means something.
     loaded: bool,
+    /// True after a reconnect, overflow, contacts refresh, or tail catch-up until
+    /// `HistoryKind::Initial` answers, preventing stale rows from entering `chat_cache`.
+    stale: bool,
     has_older: bool,
     loading_older: bool,
     anchor: Option<(i64, Timestamp)>,
@@ -345,6 +352,75 @@ struct Open {
     loading_newer: bool,
     after_cursor: Option<i64>,
     newer_probe: Option<NewerProbe>,
+}
+
+/// A recently closed live-tail chat kept warm in memory and updated by live watch events.
+struct CachedChat {
+    chat_id: i64,
+    /// Oldest first.
+    messages: Vec<Loaded>,
+    has_older: bool,
+}
+
+/// Bounded LRU cache of recently closed live-tail chats (back = most recently used).
+#[derive(Default)]
+struct ChatCache {
+    entries: VecDeque<CachedChat>,
+}
+
+impl ChatCache {
+    fn insert(&mut self, chat_id: i64, mut messages: Vec<Loaded>, mut has_older: bool) {
+        if messages.len() > MAX_CACHED_MESSAGES_PER_CHAT {
+            let excess = messages.len() - MAX_CACHED_MESSAGES_PER_CHAT;
+            messages.drain(..excess);
+            has_older = true;
+        }
+        if let Some(pos) = self.entries.iter().position(|c| c.chat_id == chat_id) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_back(CachedChat {
+            chat_id,
+            messages,
+            has_older,
+        });
+        while self.entries.len() > CHAT_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    fn take(&mut self, chat_id: i64) -> Option<CachedChat> {
+        let pos = self.entries.iter().position(|c| c.chat_id == chat_id)?;
+        self.entries.remove(pos)
+    }
+
+    fn contains_message(&self, chat_id: i64, message_id: i64) -> bool {
+        self.entries
+            .iter()
+            .any(|c| c.chat_id == chat_id && c.messages.iter().any(|m| m.id == message_id))
+    }
+
+    fn get_mut(&mut self, chat_id: i64) -> Option<&mut CachedChat> {
+        self.entries.iter_mut().find(|c| c.chat_id == chat_id)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl CachedChat {
+    fn push_live(&mut self, row: Message) {
+        if self.messages.iter().any(|m| m.id == row.id) {
+            return;
+        }
+        self.messages.push(Loaded::new(row));
+        self.messages.sort_by_key(|m| (m.created_at, m.id));
+        if self.messages.len() > MAX_CACHED_MESSAGES_PER_CHAT {
+            let excess = self.messages.len() - MAX_CACHED_MESSAGES_PER_CHAT;
+            self.messages.drain(..excess);
+            self.has_older = true;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +504,8 @@ pub(crate) struct State {
     /// new sends so already-seen historical rows cannot match as their echoes.
     seeded_rowid: Option<i64>,
     open: Option<Open>,
+    /// Recently closed live-tail chats kept in memory for instant reopening.
+    chat_cache: ChatCache,
     /// Chat id (and optional anchor) waiting on `chats.get` to open when absent from `chats`.
     pending_open: Option<PendingOpen>,
     /// Whether this link's imsg lists `chats.get`, which an older one may not.
@@ -777,6 +855,7 @@ impl State {
             watch_rowid: None,
             seeded_rowid: None,
             open: None,
+            chat_cache: ChatCache::default(),
             pending_open: None,
             chats_get: false,
             messages_search: false,
@@ -901,8 +980,8 @@ impl State {
             } => self.open_chat_at(*chat_id, *message_id, *at, out),
             Action::CloseChat => {
                 self.pending_open = None;
-                if let Some(old) = self.open.take() {
-                    self.previews.drop_open_chat(old.chat_id);
+                if self.open.is_some() {
+                    self.stash_open();
                     self.shown_conversation = None;
                     out.push(Effect::Emit(Event::Conversation(None)));
                 }
@@ -1043,6 +1122,7 @@ impl State {
     /// the rest claim echoes, and a blocked link restarts once nothing waits on it.
     fn settle_sends(&mut self, now: Now, out: &mut Vec<Effect>) {
         let open = self.open.as_ref();
+        let chat_cache = &self.chat_cache;
         let echoes = &mut self.echoes;
         self.sends.retain(|send| {
             let Some(id) = send.id else {
@@ -1054,7 +1134,7 @@ impl State {
             }
             !open.is_some_and(|open| {
                 open.chat_id == send.chat_id && open.messages.iter().any(|m| m.id == id)
-            })
+            }) && !chat_cache.contains_message(send.chat_id, id)
         });
         self.claim_echoes();
         self.unblock(now, out);
@@ -1336,16 +1416,105 @@ impl State {
         }
     }
 
+    /// Moves the open chat into the in-memory LRU cache if it is a fresh, loaded live-tail view
+    /// on a connected link; detached anchor windows, unloaded chats, and stale chats are dropped.
+    fn stash_open(&mut self) {
+        let Some(old) = self.open.take() else {
+            return;
+        };
+        self.previews.drop_open_chat(old.chat_id);
+        if self.phase == Phase::Connected && old.loaded && !old.has_newer && !old.stale {
+            self.chat_cache
+                .insert(old.chat_id, old.messages, old.has_older);
+        }
+    }
+
+    fn schedule_initial_previews(&mut self, out: &mut Vec<Effect>) {
+        if self.previews.config.is_none() {
+            return;
+        }
+        let Some(open) = &self.open else {
+            return;
+        };
+        let chat_id = open.chat_id;
+        for message in open.messages.iter().rev().take(PREFETCH_NEWEST_MESSAGES) {
+            self.previews.schedule_message_auto(
+                &PreviewMessage {
+                    chat_id,
+                    id: message.id,
+                    guid: &message.guid,
+                    created_at: message.created_at,
+                    unsent: message.unsent,
+                    attachments: &message.attachments,
+                },
+                self.attachments_dir.as_deref(),
+                &self.cache_dir,
+                true,
+            );
+        }
+        self.previews.pump(out);
+    }
+
     fn open_loaded(
         &mut self,
         chat: &Chat,
         anchor: Option<(i64, Timestamp)>,
         out: &mut Vec<Effect>,
     ) {
-        if let Some(old) = self.open.take() {
-            self.previews.drop_open_chat(old.chat_id);
+        // Reopening the already-open fresh live-tail chat keeps it in place instead of stashing
+        // through the cache (which would trim >200 loaded rows, drop queued previews, or evict).
+        if anchor.is_none()
+            && self.phase == Phase::Connected
+            && let Some(open) = self.open.as_mut()
+            && open.chat_id == chat.id
+            && open.loaded
+            && !open.has_newer
+            && !open.stale
+        {
+            open.guid.clone_from(&chat.guid);
+            open.title = chat_title(chat, &self.names);
+            open.is_group = chat.is_group;
+            self.shown_conversation = None;
+            return;
         }
+        // Take the target from the cache before stashing the outgoing chat so swapping into a
+        // cached chat at full capacity never self-evicts the target or shrinks the cache.
+        let cached = if self.phase == Phase::Connected {
+            match anchor {
+                None => self.chat_cache.take(chat.id),
+                Some((message_id, _)) if self.chat_cache.contains_message(chat.id, message_id) => {
+                    self.chat_cache.take(chat.id)
+                }
+                Some(_) => None,
+            }
+        } else {
+            None
+        };
+        self.stash_open();
         self.opened += 1;
+        if let Some(cached) = cached {
+            self.open = Some(Open {
+                chat_id: chat.id,
+                guid: chat.guid.clone(),
+                generation: self.opened,
+                title: chat_title(chat, &self.names),
+                is_group: chat.is_group,
+                messages: cached.messages,
+                loaded: true,
+                stale: false,
+                has_older: cached.has_older,
+                loading_older: false,
+                anchor: None,
+                anchor_retrying: false,
+                has_newer: false,
+                loading_newer: false,
+                after_cursor: None,
+                newer_probe: None,
+            });
+            self.shown_conversation = None;
+            self.schedule_initial_previews(out);
+            return;
+        }
         let has_newer = anchor.is_some();
         self.open = Some(Open {
             chat_id: chat.id,
@@ -1355,6 +1524,7 @@ impl State {
             is_group: chat.is_group,
             messages: Vec::new(),
             loaded: false,
+            stale: false,
             has_older: false,
             loading_older: false,
             anchor,
@@ -1383,10 +1553,11 @@ impl State {
         let chat_id = open.chat_id;
         self.previews.drop_open_chat(chat_id);
         self.opened += 1;
+        let cached = (self.phase == Phase::Connected)
+            .then(|| self.chat_cache.take(chat_id))
+            .flatten();
         open.generation = self.opened;
-        open.messages.clear();
-        open.loaded = false;
-        open.has_older = false;
+        open.stale = false;
         open.loading_older = false;
         open.anchor = None;
         open.anchor_retrying = false;
@@ -1395,6 +1566,16 @@ impl State {
         open.after_cursor = None;
         open.newer_probe = None;
         self.shown_conversation = None;
+        if let Some(cached) = cached {
+            open.messages = cached.messages;
+            open.loaded = true;
+            open.has_older = cached.has_older;
+            self.schedule_initial_previews(out);
+            return;
+        }
+        open.messages.clear();
+        open.loaded = false;
+        open.has_older = false;
         out.push(history_request(
             chat_id,
             self.opened,
@@ -1734,6 +1915,7 @@ impl State {
                 if !open.loaded {
                     open.has_older = full;
                 }
+                open.stale = false;
             }
             HistoryKind::Older => {
                 open.loading_older = false;
@@ -1750,24 +1932,8 @@ impl State {
         }
         open.loaded = true;
 
-        if kind == HistoryKind::Initial && self.previews.config.is_some() {
-            let chat_id = open.chat_id;
-            for message in open.messages.iter().rev().take(PREFETCH_NEWEST_MESSAGES) {
-                self.previews.schedule_message_auto(
-                    &PreviewMessage {
-                        chat_id,
-                        id: message.id,
-                        guid: &message.guid,
-                        created_at: message.created_at,
-                        unsent: message.unsent,
-                        attachments: &message.attachments,
-                    },
-                    self.attachments_dir.as_deref(),
-                    &self.cache_dir,
-                    true,
-                );
-            }
-            self.previews.pump(out);
+        if kind == HistoryKind::Initial {
+            self.schedule_initial_previews(out);
         }
 
         // A learned name can retitle a group.
@@ -1853,8 +2019,11 @@ impl State {
             has_more == Some(false) || (has_more.is_none() && entries.len() < HISTORY_LIMIT);
         if reached_tail {
             open.has_newer = false;
+            open.stale = true;
             open.after_cursor = None;
             open.newer_probe = None;
+            let chat_id = open.chat_id;
+            self.chat_cache.take(chat_id);
             self.reload_open(out);
         }
         if names_changed {
@@ -2028,13 +2197,19 @@ impl State {
 
     fn finish_newer_batch(&mut self, rows: Vec<Message>, has_newer: bool, out: &mut Vec<Effect>) {
         let names_changed = self.absorb_batch_meta(&rows);
+        let mut reached_tail_chat = None;
         if let Some(open) = &mut self.open {
             open.merge_rows(rows);
             open.loading_newer = false;
             open.newer_probe = None;
             open.has_newer = has_newer;
+            if !has_newer {
+                open.stale = true;
+                reached_tail_chat = Some(open.chat_id);
+            }
         }
-        if !has_newer {
+        if let Some(chat_id) = reached_tail_chat {
+            self.chat_cache.take(chat_id);
             self.reload_open(out);
         }
         if names_changed {
@@ -2406,6 +2581,10 @@ impl State {
             }
             // The list fetched before names loaded titles chats by handle, and the open chat's
             // messages carry handles where names now exist.
+            self.chat_cache.clear();
+            if let Some(open) = &mut self.open {
+                open.stale = true;
+            }
             self.list_chats(now, out);
             self.reload_open(out);
         }
@@ -2563,6 +2742,10 @@ impl State {
             params["since_rowid"] = rowid.into();
         }
         out.push(request("watch.subscribe", Some(params), Tag::Subscribe));
+        self.chat_cache.clear();
+        if let Some(open) = &mut self.open {
+            open.stale = true;
+        }
         self.reload_open(out);
     }
 
@@ -2586,23 +2769,19 @@ impl State {
             // Cancel any in-flight attachment open/fetch so an unsent message's file never opens.
             self.opening.retain(|&(id, _), _| id != row.id);
         }
-        let Some(open) = self
-            .open
-            .as_mut()
-            .filter(|open| open.chat_id == row.chat_id)
-        else {
-            return;
-        };
-        let Some(known) = open.messages.iter_mut().find(|m| m.id == row.id) else {
-            return;
-        };
-        let mut loaded = Loaded::new(row);
-        // Watch rows never aggregate reactions, so an empty list means none were sent. An unsent
-        // message keeps nothing: its files must not stay shown or openable.
-        if !loaded.unsent && loaded.reactions.is_empty() {
-            loaded.reactions = std::mem::take(&mut known.reactions);
+        let chat_id = row.chat_id;
+        let has_cached = self.chat_cache.get_mut(chat_id).is_some();
+        if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
+            if has_cached {
+                apply_mutation(&mut open.messages, row.clone());
+            } else {
+                apply_mutation(&mut open.messages, row);
+                return;
+            }
         }
-        *known = loaded;
+        if let Some(cached) = self.chat_cache.get_mut(chat_id) {
+            apply_mutation(&mut cached.messages, row);
+        }
     }
 
     /// A new row: the open chat shows it, and its chat's time and unread count follow. Whether
@@ -2625,35 +2804,40 @@ impl State {
             if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
                 open.react(&row);
             }
+            if let Some(cached) = self.chat_cache.get_mut(chat_id) {
+                apply_reaction(&mut cached.messages, &row);
+            }
         } else {
             let already_in_open = self.open.as_ref().is_some_and(|open| {
                 open.chat_id == chat_id && open.messages.iter().any(|m| m.id == row.id)
             });
-            if !already_in_open {
-                if self.previews.config.is_some() {
-                    self.previews.schedule_message_auto(
-                        &PreviewMessage {
-                            chat_id,
-                            id: row.id,
-                            guid: &row.guid,
-                            created_at,
-                            unsent: row.unsent_at.is_some() || row.kind == Some(Mutation::Unsent),
-                            attachments: &row.attachments,
-                        },
-                        self.attachments_dir.as_deref(),
-                        &self.cache_dir,
-                        false,
-                    );
-                    self.previews.pump(out);
-                }
-                if let Some(open) = self
+            let already_in_cache = self.chat_cache.contains_message(chat_id, row.id);
+            if !already_in_open && !already_in_cache && self.previews.config.is_some() {
+                self.previews.schedule_message_auto(
+                    &PreviewMessage {
+                        chat_id,
+                        id: row.id,
+                        guid: &row.guid,
+                        created_at,
+                        unsent: row.unsent_at.is_some() || row.kind == Some(Mutation::Unsent),
+                        attachments: &row.attachments,
+                    },
+                    self.attachments_dir.as_deref(),
+                    &self.cache_dir,
+                    false,
+                );
+                self.previews.pump(out);
+            }
+            if !already_in_open
+                && let Some(open) = self
                     .open
                     .as_mut()
                     .filter(|open| open.chat_id == chat_id && !open.has_newer)
-                {
-                    open.messages.push(Loaded::new(row));
-                    open.messages.sort_by_key(|m| (m.created_at, m.id));
-                }
+            {
+                open.messages.push(Loaded::new(row));
+                open.messages.sort_by_key(|m| (m.created_at, m.id));
+            } else if !already_in_cache && let Some(cached) = self.chat_cache.get_mut(chat_id) {
+                cached.push_live(row);
             }
         }
         let count_unread = fresh && unread && !is_live_open;
@@ -2886,6 +3070,7 @@ impl State {
             self.tries = 0;
         }
         self.relinked = true;
+        self.chat_cache.clear();
         // The next link lists the chats and reloads the open one anyway. It starts a streak of its
         // own: a window may take a connected link as a fresh start and drop what it was told,
         // so the next link that finds the database unreadable tells it again.
@@ -2906,6 +3091,7 @@ impl State {
             }));
         }
         if let Some(open) = &mut self.open {
+            open.stale = true;
             open.loading_older = false;
             open.loading_newer = false;
             open.newer_probe = None;
@@ -3115,36 +3301,53 @@ impl Open {
     /// holds at most one active tapback on a message, so adding a different kind replaces their
     /// previous reaction; adding one already there, or removing one that is not, changes nothing.
     fn react(&mut self, row: &Message) {
-        let Some(target) = row.reacted_to_guid.as_deref().map(strip_part_prefix) else {
-            return;
-        };
-        let Some(message) = self.messages.iter_mut().find(|m| m.guid == target) else {
-            return;
-        };
-        if message.unsent {
+        apply_reaction(&mut self.messages, row);
+    }
+}
+
+fn apply_mutation(messages: &mut [Loaded], row: Message) {
+    let Some(known) = messages.iter_mut().find(|m| m.id == row.id) else {
+        return;
+    };
+    let mut loaded = Loaded::new(row);
+    // Watch rows never aggregate reactions, so an empty list means none were sent. An unsent
+    // message keeps nothing: its files must not stay shown or openable.
+    if !loaded.unsent && loaded.reactions.is_empty() {
+        loaded.reactions = std::mem::take(&mut known.reactions);
+    }
+    *known = loaded;
+}
+
+fn apply_reaction(messages: &mut [Loaded], row: &Message) {
+    let Some(target) = row.reacted_to_guid.as_deref().map(strip_part_prefix) else {
+        return;
+    };
+    let Some(message) = messages.iter_mut().find(|m| m.guid == target) else {
+        return;
+    };
+    if message.unsent {
+        return;
+    }
+    let Some(kind) = reaction_kind(row.reaction_type.as_deref(), row.reaction_emoji.as_deref())
+    else {
+        return;
+    };
+    let entry = ReactionEntry {
+        kind,
+        reactor: reactor(row.is_from_me, row.sender.as_deref().unwrap_or_default()),
+    };
+    if row.is_reaction_add != Some(false) {
+        if message.reactions.contains(&entry) {
             return;
         }
-        let Some(kind) = reaction_kind(row.reaction_type.as_deref(), row.reaction_emoji.as_deref())
-        else {
-            return;
-        };
-        let entry = ReactionEntry {
-            kind,
-            reactor: reactor(row.is_from_me, row.sender.as_deref().unwrap_or_default()),
-        };
-        if row.is_reaction_add != Some(false) {
-            if message.reactions.contains(&entry) {
-                return;
-            }
-            if !entry.reactor.is_empty() {
-                message
-                    .reactions
-                    .retain(|known| known.reactor != entry.reactor);
-            }
-            message.reactions.push(entry);
-        } else if let Some(at) = message.reactions.iter().position(|known| *known == entry) {
-            message.reactions.remove(at);
+        if !entry.reactor.is_empty() {
+            message
+                .reactions
+                .retain(|known| known.reactor != entry.reactor);
         }
+        message.reactions.push(entry);
+    } else if let Some(at) = message.reactions.iter().position(|known| *known == entry) {
+        message.reactions.remove(at);
     }
 }
 
@@ -4727,7 +4930,7 @@ mod tests {
         opened(&mut run, 1, page(100..150));
         run.handle(Input::Action(Action::LoadOlder));
         run.handle(Input::Action(Action::CloseChat));
-        run.handle(open(1));
+        let reopened = conversation(&run.handle(open(1))).unwrap();
 
         // The older page of the first opening, and a first page of it, answer late.
         let stale_older = run.answer(history_tag(1, true, 1), page(52..102));
@@ -4735,10 +4938,18 @@ mod tests {
         let stale_first = run.answer(history_tag(1, false, 1), page(100..110));
         assert!(stale_first.is_empty(), "{stale_first:?}");
 
-        let view = conversation(&run.answer(run.tag(1, false), page(100..150))).unwrap();
+        assert_eq!(ids(&reopened), (100..150).collect::<Vec<_>>());
+        assert!(reopened.has_older, "the real first page was full");
+        assert!(!reopened.loading_older);
+
+        // Also when closed before initial history arrives (uncached), stale gen responses drop.
+        run.handle(open(2));
+        let gen_a = run.state.opened;
+        run.handle(Input::Action(Action::CloseChat));
+        run.handle(open(2));
+        assert_eq!(run.answer(history_tag(2, false, gen_a), page(1..10)), []);
+        let view = conversation(&run.answer(run.tag(2, false), page(100..150))).unwrap();
         assert_eq!(ids(&view), (100..150).collect::<Vec<_>>());
-        assert!(view.has_older, "the real first page was full");
-        assert!(!view.loading_older);
     }
 
     #[test]
@@ -6315,7 +6526,7 @@ mod tests {
         let view = conversation(&run.handle(open(2))).unwrap();
         assert!(local_rows(&view).is_empty(), "{view:?}");
 
-        let view = opened(&mut run, 1, rows);
+        let view = conversation(&run.handle(open(1))).unwrap();
         let keys: Vec<MessageKey> = view.messages.iter().map(|m| m.key).collect();
         // By time, after a loaded row of the same instant.
         assert_eq!(
@@ -7087,9 +7298,9 @@ mod tests {
         ));
         assert_eq!(convert_ids(&effects), NO_IDS);
 
-        // Reopening chat 1 shows 14 and 13 Ready immediately and re-queues 12 and 11.
-        run.handle(open(1));
-        let effects = run.answer(run.tag(1, false), json!({ "messages": messages }));
+        // Reopening chat 1 hits the cache immediately, shows 14 and 13 Ready, and re-queues 12 and 11.
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects), []);
         assert_eq!(convert_ids(&effects), [12, 11]);
         let view = conversation(&effects).unwrap();
         assert_eq!(*preview_of(&view, 14, 0), PreviewState::Ready(p14));
@@ -8010,7 +8221,7 @@ mod tests {
         // JumpToLatest while already at live tail is a no-op.
         assert_eq!(run.handle(Input::Action(Action::JumpToLatest)), []);
 
-        // SendText while detached sends AND resets back to the live tail with outgoing shown.
+        // SendText while detached sends AND resets back to the live tail (from cache) with outgoing shown.
         run.handle(open_at(1, 42, anchor_at));
         run.answer(
             history_kind_tag(1, HistoryKind::Anchor, 3),
@@ -8019,36 +8230,23 @@ mod tests {
         let effects = run.handle(say("back to live"));
         assert_eq!(
             requests(&effects),
-            [
-                (
-                    "send",
-                    Some(json!({"chat_guid": "iMessage;-;+15555550101", "text": "back to live"}))
-                ),
-                (
-                    "messages.history",
-                    Some(json!({"chat_id": 1, "limit": 50, "attachments": true}))
-                ),
-            ]
+            [(
+                "send",
+                Some(json!({"chat_guid": "iMessage;-;+15555550101", "text": "back to live"}))
+            )]
         );
-        assert_eq!(
-            tags(&effects),
-            [send_tag(1), history_kind_tag(1, HistoryKind::Initial, 4),]
-        );
+        assert_eq!(tags(&effects), [send_tag(1)]);
         let sending_view = conversation(&effects).expect("sending view after jump");
         assert!(!sending_view.has_newer);
         assert!(!sending_view.loading_newer);
         assert_eq!(local_rows(&sending_view), [(1, SendState::Sending)]);
-        assert_eq!(
-            sending_view.messages[0].body,
-            Body::Text("back to live".to_owned())
+        assert_eq!(sending_view.messages.len(), 4);
+        assert!(
+            sending_view
+                .messages
+                .iter()
+                .any(|m| m.body == Body::Text("back to live".to_owned()))
         );
-
-        let after_history =
-            conversation(&run.answer(history_kind_tag(1, HistoryKind::Initial, 4), page(200..203)))
-                .unwrap();
-        assert!(!after_history.has_newer);
-        assert_eq!(local_rows(&after_history), [(1, SendState::Sending)]);
-        assert_eq!(after_history.messages.len(), 4);
     }
 
     fn ready_with_messages_after() -> Run {
@@ -9771,5 +9969,407 @@ mod tests {
             .unwrap();
         assert!(msg42.unsent);
         assert_eq!(msg42.reactions, []);
+    }
+
+    fn chats_list_with_ids(ids: std::ops::RangeInclusive<i64>) -> Value {
+        let entries: Vec<Value> = ids
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "guid": format!("iMessage;-;+1555555{id:04}"),
+                    "identifier": format!("+1555555{id:04}"),
+                    "contact_name": format!("User {id}"),
+                    "is_group": false,
+                    "last_message_at": "2026-12-09T12:00:00.000Z",
+                    "unread_count": 0,
+                })
+            })
+            .collect();
+        json!({ "chats": entries })
+    }
+
+    #[test]
+    fn chat_cache_reopens_without_history_request_and_evicts_lru() {
+        let mut run = Run::new();
+        run.connect(ready());
+        run.answer(run.list_tag(), chats_list_with_ids(1..=23));
+
+        // Load chat 1 with 205 messages (via 5 pages of older history) and has_older = false.
+        let msg_row = |chat_id: i64, id: i64| {
+            let mut m = row(id, &format!("c{chat_id}-m{id}"));
+            m["chat_id"] = json!(chat_id);
+            m
+        };
+        let page_for = |chat_id: i64, range: std::ops::Range<i64>| {
+            let rows: Vec<Value> = range.rev().map(|id| msg_row(chat_id, id)).collect();
+            json!({ "messages": rows })
+        };
+        opened(&mut run, 1, page_for(1, 200..250));
+        for start in [150, 100, 50] {
+            run.handle(Input::Action(Action::LoadOlder));
+            run.answer(run.tag(1, true), page_for(1, start..(start + 50)));
+        }
+        // Final short page sets has_older = false with 205 messages total (45..250).
+        run.handle(Input::Action(Action::LoadOlder));
+        let loaded = conversation(&run.answer(run.tag(1, true), page_for(1, 45..50))).unwrap();
+        assert_eq!(loaded.messages.len(), 205);
+        assert!(!loaded.has_older);
+
+        // Switching to chat 2 stashes chat 1 (trimmed to newest 200 messages, has_older = true).
+        opened(&mut run, 2, page_for(2, 10..15));
+
+        // Reopening chat 1 hits cache with zero RPCs, trimmed to newest 200 messages + has_older.
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects), []);
+        let view = conversation(&effects).expect("cached conversation emitted immediately");
+        assert_eq!(view.chat_id, 1);
+        assert_eq!(view.messages.len(), 200);
+        assert_eq!(ids(&view).first().copied(), Some(50));
+        assert_eq!(ids(&view).last().copied(), Some(249));
+        assert!(view.has_older);
+
+        // CloseChat stashes chat 1 (200 messages) back into cache; a live arrival while cached
+        // appends at the tail, trims the oldest message to stay at 200, and keeps has_older = true.
+        run.handle(Input::Action(Action::CloseChat));
+        let mut extra = msg_row(1, 250);
+        extra["created_at"] = json!("2027-01-16T00:00:00.000Z");
+        run.handle(live(extra));
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects), []);
+        let view = conversation(&effects).unwrap();
+        assert_eq!(view.chat_id, 1);
+        assert_eq!(view.messages.len(), 200);
+        assert_eq!(ids(&view).first().copied(), Some(51));
+        assert_eq!(ids(&view).last().copied(), Some(250));
+        assert!(view.has_older);
+
+        // Unloaded chat is not cached: switch away before history answers, then reopen.
+        run.handle(open(3));
+        run.handle(open(1));
+        let effects = run.handle(open(3));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+        run.answer(run.tag(3, false), page_for(3, 1..3));
+
+        // Detached anchor window (has_newer = true) for a never-cached chat is not cached.
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        let mut old_row = row_ts(7, anchor_at, "old");
+        old_row["chat_id"] = json!(4);
+        run.handle(open_at(4, 7, anchor_at));
+        run.answer(
+            history_kind_tag(4, HistoryKind::Anchor, run.state.opened),
+            json!({ "messages": [old_row] }),
+        );
+        run.handle(open(1));
+        let effects = run.handle(open(4));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+        run.answer(run.tag(4, false), page_for(4, 1..3));
+
+        // Fill LRU cache past capacity (20): open & load chats 5..=22 while 1, 2, 3, 4 are cached.
+        for cid in 5..=22 {
+            opened(&mut run, cid, page_for(cid, 1..3));
+        }
+        // Currently open is 22; cached order (LRU -> MRU) should be 2, 1, 3, 4, 5..=21 (21 closed -> 2 evicted).
+        // Let's verify chat 2 (least recently closed) was evicted while chat 1 (touched after 2) survived.
+        let effects = run.handle(open(1));
+        assert_eq!(
+            requests(&effects),
+            [],
+            "recently touched chat 1 should still be cached"
+        );
+        // Opening chat 1 stashed 22, evicting chat 3; chat 2 was already evicted earlier.
+        let effects = run.handle(open(2));
+        assert_eq!(
+            requests(&effects).len(),
+            1,
+            "evicted LRU chat 2 must fetch history again"
+        );
+    }
+
+    #[test]
+    fn chat_cache_stays_live_on_watch_messages_reactions_and_mutations() {
+        let mut run = direct_open();
+        // Open chat 2 so chat 1 moves into the cache (with rows 101..=104 from history-direct.json).
+        opened(&mut run, 2, fixture("history-group.json"));
+
+        // 1. Live incoming message for cached chat 1.
+        let live_msg = incoming(1, 105, "2026-12-09T12:20:00.000Z");
+        run.handle(live(live_msg.clone()));
+        // Duplicate live delivery for the same row id does not duplicate in cache.
+        run.handle(live(live_msg));
+
+        // 2. Live reaction on cached chat 1's message 102 (MSG-0002), then reactor changes kind.
+        run.handle(notify(&fixture("notify-reaction.json")));
+        let mut changed_reaction = fixture("notify-reaction.json");
+        changed_reaction["params"]["message"]["id"] = json!(107);
+        changed_reaction["params"]["message"]["reaction_type"] = json!("laugh");
+        run.handle(notify(&changed_reaction));
+
+        // 3. Live edit on cached chat 1's message 102 keeps its updated reaction.
+        let mut edited_102 = incoming(1, 102, "2026-12-09T12:05:00.000Z");
+        edited_102["guid"] = json!("MSG-0002");
+        edited_102["type"] = json!("edited");
+        edited_102["text"] = json!("edited while cached");
+        edited_102["edited_at"] = json!("2026-12-09T12:25:00.000Z");
+        run.handle(live(edited_102));
+
+        // 4. Live unsend on cached chat 1's message 103 clears its body/reactions.
+        let mut unsent_103 = incoming(1, 103, "2026-12-09T12:06:00.000Z");
+        unsent_103["guid"] = json!("MSG-0003");
+        unsent_103["type"] = json!("unsent");
+        unsent_103["unsent_at"] = json!("2026-12-09T12:26:00.000Z");
+        run.handle(live(unsent_103));
+
+        // Reopen chat 1 from cache: zero RPCs, all live updates applied.
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects), []);
+        let view = conversation(&effects).expect("cached conversation");
+        assert_eq!(ids(&view), [101, 102, 103, 105]);
+        let msg102 = view
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Row(102))
+            .unwrap();
+        assert_eq!(msg102.body, Body::Text("edited while cached".to_owned()));
+        assert!(msg102.edited);
+        assert!(
+            msg102.reactions.iter().any(|r| r.kind == "laugh"),
+            "reactions kept across edit: {:?}",
+            msg102.reactions
+        );
+        let msg103 = view
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Row(103))
+            .unwrap();
+        assert_eq!(msg103.body, Body::Unsent);
+
+        // 5. Send in chat 1, switch to chat 2, echo + send answer settle cleanly with no duplicate.
+        run.handle(say("hello from chat 1"));
+        run.handle(open(2));
+        let mut echo = own_row(110, "hello from chat 1");
+        echo["chat_id"] = json!(1);
+        run.handle(live(echo));
+        run.answer(send_tag(1), json!({ "ok": true, "id": 110 }));
+
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects), []);
+        let view = conversation(&effects).unwrap();
+        assert_eq!(local_rows(&view), []);
+        assert_eq!(
+            view.messages
+                .iter()
+                .filter(|m| m.key == MessageKey::Row(110))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn chat_cache_serves_open_chat_at_and_jump_to_latest() {
+        let mut run = direct_open();
+        // Chat 1 has rows 101..=104; switch to chat 2 so chat 1 is cached.
+        opened(&mut run, 2, fixture("history-group.json"));
+
+        // OpenChatAt targeting row 102 (already in cached chat 1) opens from cache without RPC.
+        let effects = run.handle(open_at(1, 102, at_time("2026-12-09T12:05:00.000Z")));
+        assert_eq!(requests(&effects), []);
+        let view = conversation(&effects).expect("cached open_chat_at");
+        assert_eq!(view.chat_id, 1);
+        assert!(!view.has_newer);
+        assert_eq!(ids(&view), [101, 102, 103]);
+
+        // OpenChatAt targeting an older row (50) NOT in chat 1 detaches while preserving chat 1's
+        // live tail in cache; live rows keep updating that cached live tail.
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        let effects = run.handle(open_at(1, 50, anchor_at));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+        run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, run.state.opened),
+            json!({ "messages": [row_ts(50, anchor_at, "old anchor")] }),
+        );
+        run.handle(live(incoming(1, 109, "2026-12-09T12:30:00.000Z")));
+
+        // JumpToLatest restores the cached live tail (including row 109) with zero RPCs.
+        let effects = run.handle(Input::Action(Action::JumpToLatest));
+        assert_eq!(requests(&effects), []);
+        let view = conversation(&effects).expect("cached jump_to_latest");
+        assert!(!view.has_newer);
+        assert_eq!(ids(&view), [101, 102, 103, 109]);
+    }
+
+    #[test]
+    fn chat_cache_invalidates_on_reconnect_overflow_and_contacts_ready() {
+        // 1. watch.overflow clears cached closed chats.
+        let mut run = direct_open();
+        opened(&mut run, 2, fixture("history-group.json"));
+        run.handle(notify(&json!({
+            "jsonrpc": "2.0",
+            "method": "watch.overflow",
+            "params": { "resume_after_rowid": 104 }
+        })));
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+
+        // 2. Link drop / reconnect clears cached closed chats.
+        let mut run = direct_open();
+        opened(&mut run, 2, fixture("history-group.json"));
+        run.handle(ended());
+        run.tick_at(Timing::default().backoff_start);
+        run.connect(ready());
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+
+        // 3. Contacts becoming ready clears cached closed chats so handles refresh to names.
+        let mut status_no_contacts = ready();
+        status_no_contacts["contacts"]["available"] = json!(false);
+        let mut run = Run::new();
+        run.connect(status_no_contacts);
+        run.answer(run.list_tag(), chats());
+        opened(&mut run, 1, fixture("history-direct.json"));
+        opened(&mut run, 2, fixture("history-group.json"));
+        run.tick_at(Timing::default().contacts_poll);
+        run.answer(Tag::Status(StatusFor::Contacts), ready());
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+    }
+
+    #[test]
+    fn chat_cache_does_not_stash_stale_open_chat_before_reload_answers() {
+        // 1. After watch.overflow, leaving the open chat before reload_open answers must not
+        // stash the stale pre-overflow chat into cache.
+        let mut run = direct_open();
+        run.handle(notify(&json!({
+            "jsonrpc": "2.0",
+            "method": "watch.overflow",
+            "params": { "resume_after_rowid": 103 }
+        })));
+        opened(&mut run, 2, fixture("history-group.json"));
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+
+        // 2. After link drop + reconnect, leaving the open chat before reload_open answers must
+        // not stash the stale pre-disconnect chat into cache.
+        let mut run = direct_open();
+        run.handle(ended());
+        run.tick_at(Timing::default().backoff_start);
+        run.connect(ready());
+        opened(&mut run, 2, fixture("history-group.json"));
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+
+        // 3. After Contacts::Ready, leaving the open chat before reload_open answers must not
+        // stash messages that still have unresolved handles.
+        let mut status_no_contacts = ready();
+        status_no_contacts["contacts"]["available"] = json!(false);
+        let mut run = Run::new();
+        run.connect(status_no_contacts);
+        run.answer(run.list_tag(), chats());
+        opened(&mut run, 1, fixture("history-direct.json"));
+        run.tick_at(Timing::default().contacts_poll);
+        run.answer(Tag::Status(StatusFor::Contacts), ready());
+        opened(&mut run, 2, fixture("history-group.json"));
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects).len(), 1);
+        assert_eq!(requests(&effects)[0].0, "messages.history");
+    }
+
+    #[test]
+    fn chat_cache_swaps_without_self_evicting_lru_or_trimming_already_open_chat() {
+        let mut run = Run::new();
+        run.connect(ready());
+        run.answer(run.list_tag(), chats_list_with_ids(1..=22));
+
+        let page_for = |chat_id: i64, range: std::ops::Range<i64>| {
+            let rows: Vec<Value> = range
+                .rev()
+                .map(|id| {
+                    let mut m = row(id, &format!("c{chat_id}-m{id}"));
+                    m["chat_id"] = json!(chat_id);
+                    m
+                })
+                .collect();
+            json!({ "messages": rows })
+        };
+
+        // Load chats 1..=21: 1..=20 are cached (chat 1 is LRU), chat 21 is currently open.
+        for cid in 1..=21 {
+            opened(&mut run, cid, page_for(cid, 1..3));
+        }
+
+        // Opening the 20th (LRU) cached chat (chat 1) must hit cache with 0 RPCs AND keep all
+        // 20 other chats (2..=21) cached without self-evicting chat 1 or shrinking to 19.
+        let effects = run.handle(open(1));
+        assert_eq!(requests(&effects), [], "LRU 20th cached chat must hit");
+        assert_eq!(conversation(&effects).unwrap().chat_id, 1);
+
+        // Chat 2 is now LRU; opening chat 2 must still hit with 0 RPCs.
+        let effects = run.handle(open(2));
+        assert_eq!(
+            requests(&effects),
+            [],
+            "swapping into cached chat must not evict another entry"
+        );
+        assert_eq!(conversation(&effects).unwrap().chat_id, 2);
+
+        // Re-issuing OpenChat on the currently open loaded live-tail chat with >200 messages
+        // keeps it in place without trimming messages or evicting any cached chat.
+        opened(&mut run, 22, page_for(22, 200..250));
+        for start in [150, 100, 50] {
+            run.handle(Input::Action(Action::LoadOlder));
+            run.answer(run.tag(22, true), page_for(22, start..(start + 50)));
+        }
+        run.handle(Input::Action(Action::LoadOlder));
+        let loaded = conversation(&run.answer(run.tag(22, true), page_for(22, 45..50))).unwrap();
+        assert_eq!(loaded.messages.len(), 205);
+
+        let effects = run.handle(open(22));
+        assert_eq!(requests(&effects), []);
+        let reopened = conversation(&effects).unwrap();
+        assert_eq!(reopened.messages.len(), 205);
+        assert!(!reopened.has_older);
+    }
+
+    #[test]
+    fn load_newer_reaching_tail_removes_stale_duplicate_from_chat_cache() {
+        let mut run = ready_with_messages_after();
+        opened(&mut run, 1, fixture("history-direct.json"));
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        run.handle(open_at(1, 50, anchor_at));
+        run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, run.state.opened),
+            json!({ "messages": [row_ts(50, anchor_at, "old anchor")] }),
+        );
+        // Live tail of chat 1 is cached while detached.
+        assert!(run.state.chat_cache.get_mut(1).is_some());
+
+        // Forward paging reaches the live tail: stale duplicate cache entry must be removed,
+        // and closing before reload_open answers must not stash the un-reloaded chat.
+        run.answer(
+            Tag::After {
+                chat_id: 1,
+                open: run.state.opened,
+            },
+            json!({ "messages": [], "next_rowid": 103, "has_more": false }),
+        );
+        assert!(
+            run.state.chat_cache.get_mut(1).is_none(),
+            "reaching tail must remove chat 1 from chat_cache"
+        );
+        run.handle(Input::Action(Action::CloseChat));
+        let effects = run.handle(open(1));
+        assert_eq!(
+            requests(&effects).len(),
+            1,
+            "closing before tail reload_open answers must not serve stale cache"
+        );
+        assert_eq!(requests(&effects)[0].0, "messages.history");
     }
 }

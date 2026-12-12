@@ -2,14 +2,14 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
@@ -27,6 +27,8 @@ use tapback_core::session::{AttachmentKind, Body, ConversationView, MessageKey, 
 pub const MAX_IMAGE_COLS: u16 = 36;
 /// Maximum height of an inline photo in terminal rows.
 pub const MAX_IMAGE_ROWS: u16 = 14;
+/// Maximum decoded inline photos kept ready per chat before LRU eviction releases Kitty VRAM.
+pub const MAX_READY_IMAGES: usize = 48;
 
 /// Identifies one attachment slot on a stored message: `(message_id, attachment_index)`.
 pub type PhotoKey = (i64, usize);
@@ -402,6 +404,126 @@ impl fmt::Debug for DecodeResult {
     }
 }
 
+/// Shared visibility-prioritized worklist between the UI loop and the background decode worker.
+///
+/// Replacing the pending list after each frame ensures fast scrolling never leaves stale
+/// off-screen decodes queued ahead of currently visible photos.
+pub struct DecodeQueue {
+    state: Mutex<DecodeQueueState>,
+    wake: Condvar,
+}
+
+struct DecodeQueueState {
+    pending: VecDeque<DecodeJob>,
+    in_flight: Option<(u64, PhotoKey)>,
+    closed: bool,
+}
+
+/// Handle held by the UI loop to publish visible decode jobs and close the queue on drop.
+pub struct DecodeWorklist {
+    queue: Arc<DecodeQueue>,
+}
+
+impl DecodeQueue {
+    #[must_use]
+    pub fn pair() -> (DecodeWorklist, Arc<Self>) {
+        let queue = Arc::new(Self {
+            state: Mutex::new(DecodeQueueState {
+                pending: VecDeque::new(),
+                in_flight: None,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let worklist = DecodeWorklist {
+            queue: Arc::clone(&queue),
+        };
+        (worklist, queue)
+    }
+
+    pub fn replace(&self, jobs: Vec<DecodeJob>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending.clear();
+        for job in jobs {
+            if state.in_flight != Some((job.generation, job.key)) {
+                state.pending.push_back(job);
+            }
+        }
+        if !state.pending.is_empty() {
+            self.wake.notify_one();
+        }
+    }
+
+    pub fn pop(&self, current_generation: &AtomicU64) -> Option<DecodeJob> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            while let Some(job) = state.pending.pop_front() {
+                if job.generation == current_generation.load(Ordering::Acquire) {
+                    state.in_flight = Some((job.generation, job.key));
+                    return Some(job);
+                }
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub fn finish_in_flight(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight = None;
+    }
+
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    pub fn pop_timeout(&self, timeout: std::time::Duration) -> Option<DecodeJob> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = state.pending.pop_front() {
+                state.in_flight = Some((job.generation, job.key));
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next, result) = self
+                .wake
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if result.timed_out() && state.pending.is_empty() {
+                return None;
+            }
+        }
+    }
+}
+
+impl DecodeWorklist {
+    pub fn replace(&self, jobs: Vec<DecodeJob>) {
+        self.queue.replace(jobs);
+    }
+}
+
+impl Drop for DecodeWorklist {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
 /// Outcome of applying a background decode result to `ImageStore`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeOutcome {
@@ -423,12 +545,13 @@ enum EntryState {
     Pending {
         dims: (u32, u32),
         size: Size,
-        queued: bool,
     },
     Ready {
         dims: (u32, u32),
         size: Size,
         image: Box<dyn PreparedImage>,
+        /// Monotonic access counter for LRU eviction of off-screen decoded images.
+        last_used: u64,
         /// True after the image's first intersecting render (when Kitty transmits pixel data).
         transmitted: bool,
         /// True when that initial transmission ran while the terminal pane was unfocused, so
@@ -451,6 +574,8 @@ pub struct ImageStore {
     visible: Option<HashSet<PhotoKey>>,
     pending_deletes: Vec<u32>,
     terminal_focused: bool,
+    max_ready: usize,
+    access_tick: u64,
 }
 
 impl fmt::Debug for ImageStore {
@@ -470,6 +595,11 @@ impl fmt::Debug for ImageStore {
 impl ImageStore {
     #[must_use]
     pub fn new(backend: Arc<dyn ImageBackend>) -> Self {
+        Self::with_max_ready(backend, MAX_READY_IMAGES)
+    }
+
+    #[must_use]
+    pub fn with_max_ready(backend: Arc<dyn ImageBackend>, max_ready: usize) -> Self {
         Self {
             backend,
             chat_id: None,
@@ -479,7 +609,14 @@ impl ImageStore {
             visible: None,
             pending_deletes: Vec::new(),
             terminal_focused: true,
+            max_ready,
+            access_tick: 0,
         }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
     }
 
     /// Updates terminal focus state; gaining focus retransmits only images whose initial
@@ -513,7 +650,6 @@ impl ImageStore {
                 entry.state = EntryState::Pending {
                     dims: *dims,
                     size: *size,
-                    queued: false,
                 };
             }
         }
@@ -537,6 +673,52 @@ impl ImageStore {
     /// focused on on-screen photos and off-screen decode completions can skip redraws.
     pub fn set_visible(&mut self, keys: impl IntoIterator<Item = PhotoKey>) {
         self.visible = Some(keys.into_iter().collect());
+        self.evict_lru();
+    }
+
+    /// Demotes least-recently-used off-screen `Ready` entries back to `Pending` past `max_ready`,
+    /// keeping cell reservations intact and queueing transmitted Kitty IDs for VRAM release.
+    fn evict_lru(&mut self) {
+        let ready_count = self
+            .entries
+            .values()
+            .filter(|entry| matches!(entry.state, EntryState::Ready { .. }))
+            .count();
+        if ready_count <= self.max_ready {
+            return;
+        }
+        let to_evict = ready_count - self.max_ready;
+        let mut candidates: Vec<(u64, PhotoKey)> = self
+            .entries
+            .iter()
+            .filter_map(|(&key, entry)| match entry.state {
+                EntryState::Ready { last_used, .. }
+                    if !self
+                        .visible
+                        .as_ref()
+                        .is_some_and(|visible| visible.contains(&key)) =>
+                {
+                    Some((last_used, key))
+                }
+                _ => None,
+            })
+            .collect();
+        candidates.sort_unstable();
+        for (_, key) in candidates.into_iter().take(to_evict) {
+            if let Some(entry) = self.entries.get_mut(&key)
+                && let EntryState::Ready {
+                    dims, size, image, ..
+                } = &entry.state
+            {
+                if let Some(id) = image.kitty_id() {
+                    self.pending_deletes.push(id);
+                }
+                entry.state = EntryState::Pending {
+                    dims: *dims,
+                    size: *size,
+                };
+            }
+        }
     }
 
     /// Synchronizes tracked entries against `conversation`, returning any newly failed
@@ -570,14 +752,14 @@ impl ImageStore {
     }
 
     fn prune_inactive(&mut self, active: &HashMap<PhotoKey, &Path>) {
-        let mut stale_queued = false;
+        let mut removed_pending = false;
         self.entries.retain(|key, entry| {
             let keep = active
                 .get(key)
                 .is_some_and(|path| *path == entry.path.as_path());
             if !keep {
-                if matches!(entry.state, EntryState::Pending { queued: true, .. }) {
-                    stale_queued = true;
+                if matches!(entry.state, EntryState::Pending { .. }) {
+                    removed_pending = true;
                 }
                 if let EntryState::Ready { image, .. } = &entry.state
                     && let Some(id) = image.kitty_id()
@@ -587,13 +769,8 @@ impl ImageStore {
             }
             keep
         });
-        if stale_queued {
+        if removed_pending {
             self.bump_generation();
-            for entry in self.entries.values_mut() {
-                if let EntryState::Pending { queued, .. } = &mut entry.state {
-                    *queued = false;
-                }
-            }
         }
     }
 
@@ -616,11 +793,7 @@ impl ImageStore {
                     key,
                     Entry {
                         path: path.to_path_buf(),
-                        state: EntryState::Pending {
-                            dims,
-                            size,
-                            queued: false,
-                        },
+                        state: EntryState::Pending { dims, size },
                     },
                 );
                 None
@@ -650,11 +823,7 @@ impl ImageStore {
                 EntryState::Pending { dims, .. } => {
                     let dims = *dims;
                     let size = cell_size(dims, font, (max_cols, MAX_IMAGE_ROWS));
-                    entry.state = EntryState::Pending {
-                        dims,
-                        size,
-                        queued: false,
-                    };
+                    entry.state = EntryState::Pending { dims, size };
                 }
                 EntryState::Ready { dims, image, .. } => {
                     if let Some(id) = image.kitty_id() {
@@ -662,11 +831,7 @@ impl ImageStore {
                     }
                     let dims = *dims;
                     let size = cell_size(dims, font, (max_cols, MAX_IMAGE_ROWS));
-                    entry.state = EntryState::Pending {
-                        dims,
-                        size,
-                        queued: false,
-                    };
+                    entry.state = EntryState::Pending { dims, size };
                 }
                 EntryState::Failed => {}
             }
@@ -677,13 +842,7 @@ impl ImageStore {
         self.bump_generation();
         for entry in self.entries.values_mut() {
             match &entry.state {
-                EntryState::Pending { dims, size, .. } => {
-                    entry.state = EntryState::Pending {
-                        dims: *dims,
-                        size: *size,
-                        queued: false,
-                    };
-                }
+                EntryState::Pending { .. } | EntryState::Failed => {}
                 EntryState::Ready {
                     dims, size, image, ..
                 } => {
@@ -693,10 +852,8 @@ impl ImageStore {
                     entry.state = EntryState::Pending {
                         dims: *dims,
                         size: *size,
-                        queued: false,
                     };
                 }
-                EntryState::Failed => {}
             }
         }
     }
@@ -705,27 +862,25 @@ impl ImageStore {
         if result.generation != self.current_generation() {
             return DecodeOutcome::Ignored;
         }
-        let Some(entry) = self.entries.get_mut(&result.key) else {
-            return DecodeOutcome::Ignored;
-        };
-        let EntryState::Pending {
-            dims,
-            size: old_size,
-            ..
-        } = entry.state
-        else {
-            return DecodeOutcome::Ignored;
+        let (dims, old_size) = match self.entries.get(&result.key).map(|entry| &entry.state) {
+            Some(EntryState::Pending { dims, size, .. }) => (*dims, *size),
+            _ => return DecodeOutcome::Ignored,
         };
         match result.result {
             Ok(image) => {
                 let size = image.size();
-                entry.state = EntryState::Ready {
-                    dims,
-                    size,
-                    image,
-                    transmitted: false,
-                    transmitted_while_unfocused: false,
-                };
+                let last_used = self.next_tick();
+                if let Some(entry) = self.entries.get_mut(&result.key) {
+                    entry.state = EntryState::Ready {
+                        dims,
+                        size,
+                        image,
+                        last_used,
+                        transmitted: false,
+                        transmitted_while_unfocused: false,
+                    };
+                }
+                self.evict_lru();
                 let visible = size != old_size
                     || self
                         .visible
@@ -734,7 +889,9 @@ impl ImageStore {
                 DecodeOutcome::Ready { visible }
             }
             Err(err) => {
-                entry.state = EntryState::Failed;
+                if let Some(entry) = self.entries.get_mut(&result.key) {
+                    entry.state = EntryState::Failed;
+                }
                 DecodeOutcome::Failed {
                     key: result.key,
                     reason: err.to_string(),
@@ -762,6 +919,7 @@ impl ImageStore {
     pub fn render(&mut self, key: PhotoKey, area: Rect, pos: (i16, i16), buf: &mut Buffer) {
         let Some(EntryState::Ready {
             image,
+            last_used,
             transmitted,
             transmitted_while_unfocused,
             ..
@@ -772,6 +930,8 @@ impl ImageStore {
         if visible_image_rect(area, pos, image.size(), *buf.area()).is_none() {
             return;
         }
+        self.access_tick = self.access_tick.wrapping_add(1);
+        *last_used = self.access_tick;
         image.render(area, pos, buf);
         if !*transmitted {
             *transmitted = true;
@@ -781,24 +941,23 @@ impl ImageStore {
         }
     }
 
-    /// Returns unqueued decode jobs for currently visible photos (or all pending photos before the
-    /// first frame of this chat), ordered newest message first and attachment index ascending.
-    pub fn take_jobs(&mut self) -> Vec<DecodeJob> {
+    /// Returns all currently visible pending photos (or all pending photos before the first frame
+    /// of this chat), ordered newest message first and attachment index ascending, without marking
+    /// them permanently queued so scrolled-past jobs dropped from the worklist re-enqueue on return.
+    #[must_use]
+    pub fn visible_pending_jobs(&self) -> Vec<DecodeJob> {
         let generation = self.current_generation();
         let mut keys: Vec<PhotoKey> = self
             .entries
             .iter()
             .filter_map(|(&key, entry)| match entry.state {
-                EntryState::Pending {
-                    size,
-                    queued: false,
-                    ..
-                } if size.width > 0
-                    && size.height > 0
-                    && self
-                        .visible
-                        .as_ref()
-                        .is_none_or(|visible| visible.contains(&key)) =>
+                EntryState::Pending { size, .. }
+                    if size.width > 0
+                        && size.height > 0
+                        && self
+                            .visible
+                            .as_ref()
+                            .is_none_or(|visible| visible.contains(&key)) =>
                 {
                     Some(key)
                 }
@@ -806,21 +965,20 @@ impl ImageStore {
             })
             .collect();
         keys.sort_by_key(|&(message_id, index)| (Reverse(message_id), index));
-        let mut jobs = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(entry) = self.entries.get_mut(&key)
-                && let EntryState::Pending { size, queued, .. } = &mut entry.state
-            {
-                *queued = true;
-                jobs.push(DecodeJob {
+        keys.into_iter()
+            .filter_map(|key| {
+                let entry = self.entries.get(&key)?;
+                let EntryState::Pending { size, .. } = entry.state else {
+                    return None;
+                };
+                Some(DecodeJob {
                     generation,
                     key,
                     path: entry.path.clone(),
-                    target: *size,
-                });
-            }
-        }
-        jobs
+                    target: size,
+                })
+            })
+            .collect()
     }
 
     pub fn take_delete_escape(&mut self) -> Option<String> {
@@ -974,7 +1132,7 @@ mod tests {
         assert_eq!(store.reserved_size(key), Some(Size::new(20, 6)));
         assert_eq!(store.reserved_size((10, 1)), None);
 
-        let jobs = store.take_jobs();
+        let jobs = store.visible_pending_jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].key, key);
         assert_eq!(jobs[0].path, path);
@@ -992,7 +1150,7 @@ mod tests {
         assert_eq!(store.take_delete_escape(), None);
         assert_eq!(store.reserved_size(key), Some(Size::new(20, 6)));
 
-        let jobs2 = store.take_jobs();
+        let jobs2 = store.visible_pending_jobs();
         assert_eq!(jobs2.len(), 1);
         assert!(jobs2[0].generation > jobs[0].generation);
 
@@ -1018,7 +1176,7 @@ mod tests {
         assert_eq!(store.take_delete_escape(), None);
 
         // Re-decode, render, then shrink max_cols -> deletes old id and re-queues smaller target.
-        let jobs3 = store.take_jobs();
+        let jobs3 = store.visible_pending_jobs();
         decode_job(&mut store, &backend, &jobs3[0]);
         store.render(key, area, (0, 0), &mut buf);
         store.ensure_max_cols(10);
@@ -1028,7 +1186,7 @@ mod tests {
                 .take_delete_escape()
                 .is_some_and(|e| e.contains("a=d,d=I,i="))
         );
-        let jobs4 = store.take_jobs();
+        let jobs4 = store.visible_pending_jobs();
         assert_eq!(jobs4.len(), 1);
         assert_eq!(jobs4[0].target, Size::new(10, 3));
 
@@ -1045,7 +1203,7 @@ mod tests {
 
         // Switching chats also clears previous chat and deletes transmitted images.
         assert_eq!(store.sync_conversation(Some(&conv)), []);
-        let jobs5 = store.take_jobs();
+        let jobs5 = store.visible_pending_jobs();
         decode_job(&mut store, &backend, &jobs5[0]);
         store.render(key, area, (0, 0), &mut buf);
         let other = conversation(2, Vec::new());
@@ -1103,7 +1261,7 @@ mod tests {
         // Second sync for the same conversation does not repeat dimension failures.
         assert_eq!(store.sync_conversation(Some(&conv)), []);
 
-        let jobs = store.take_jobs();
+        let jobs = store.visible_pending_jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].key, (20, 1));
         assert_eq!(store.reserved_size((20, 1)), Some(Size::new(20, 6)));
@@ -1179,10 +1337,10 @@ mod tests {
 
         assert_eq!(store.sync_conversation(Some(&conv)), []);
         assert_eq!(store.reserved_size((1, 0)), Some(Size::new(0, 0)));
-        assert_eq!(store.take_jobs(), []);
+        assert_eq!(store.visible_pending_jobs(), []);
 
         store.ensure_max_cols(36);
-        let jobs = store.take_jobs();
+        let jobs = store.visible_pending_jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].target, Size::new(20, 6));
 
@@ -1223,7 +1381,7 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert!(format!("{store:?}").contains("ImageStore"));
 
-        let jobs = store.take_jobs();
+        let jobs = store.visible_pending_jobs();
         assert_eq!(jobs.len(), 1);
         let job_debug = format!("{:?}", jobs[0]);
         assert!(job_debug.contains("DecodeJob"), "{job_debug}");
@@ -1257,7 +1415,7 @@ mod tests {
         store.render((1, 1), area, (0, 0), &mut buf);
         store.ensure_max_cols(12);
         assert!(store.take_delete_escape().is_some());
-        let resized_jobs = store.take_jobs();
+        let resized_jobs = store.visible_pending_jobs();
         assert_eq!(resized_jobs.len(), 1);
         decode_job(&mut store, &backend, &resized_jobs[0]);
         store.render((1, 1), area, (0, 0), &mut buf);
@@ -1303,7 +1461,7 @@ mod tests {
         let conv = conversation(3, vec![unsent]);
         assert_eq!(store.sync_conversation(Some(&conv)), []);
         assert_eq!(store.reserved_size((42, 0)), None);
-        assert_eq!(store.take_jobs(), []);
+        assert_eq!(store.visible_pending_jobs(), []);
     }
 
     #[test]
@@ -1318,7 +1476,7 @@ mod tests {
         }
         let conv = conversation(1, vec![msg]);
         assert_eq!(store.sync_conversation(Some(&conv)), []);
-        for job in store.take_jobs() {
+        for job in store.visible_pending_jobs() {
             decode_job(&mut store, &backend, &job);
         }
 
@@ -1337,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn take_jobs_decodes_visible_photos_only_and_newest_first() {
+    fn visible_pending_jobs_decodes_visible_photos_only_and_newest_first() {
         let backend = Arc::new(FakeImageBackend::new());
         let mut store = ImageStore::new(backend.clone());
         let make_msg = |id: i64, names: &[&str]| {
@@ -1365,17 +1523,14 @@ mod tests {
         // With visible viewport set to messages 20 and 30, off-screen message 10 is not queued,
         // and visible jobs are ordered newest message first then attachment index ascending.
         store.set_visible([(20, 0), (20, 1), (30, 0)]);
-        let visible_jobs = store.take_jobs();
+        let visible_jobs = store.visible_pending_jobs();
         let visible_keys: Vec<PhotoKey> = visible_jobs.iter().map(|job| job.key).collect();
         assert_eq!(visible_keys, [(30, 0), (20, 0), (20, 1)]);
 
-        // Calling take_jobs again while in flight does not duplicate already-queued jobs.
-        assert_eq!(store.take_jobs(), []);
-
-        // Scrolling up makes message 10 visible and queues it; meanwhile a previously-queued job
+        // Scrolling up makes message 10 visible and queues it; meanwhile an in-flight job
         // for now-off-screen message 30 finishes with `visible: false`.
         store.set_visible([(10, 0)]);
-        let scrolled_jobs = store.take_jobs();
+        let scrolled_jobs = store.visible_pending_jobs();
         assert_eq!(
             scrolled_jobs.iter().map(|job| job.key).collect::<Vec<_>>(),
             [(10, 0)]
@@ -1416,7 +1571,11 @@ mod tests {
             ],
         );
         assert_eq!(store.sync_conversation(Some(&other)), []);
-        let keys: Vec<PhotoKey> = store.take_jobs().into_iter().map(|job| job.key).collect();
+        let keys: Vec<PhotoKey> = store
+            .visible_pending_jobs()
+            .into_iter()
+            .map(|job| job.key)
+            .collect();
         assert_eq!(keys, [(3, 0), (2, 0), (2, 1), (1, 0)]);
     }
 
@@ -1440,7 +1599,7 @@ mod tests {
             ],
         );
         assert_eq!(store.sync_conversation(Some(&conv)), []);
-        for job in store.take_jobs() {
+        for job in store.visible_pending_jobs() {
             decode_job(&mut store, &backend, &job);
         }
 
@@ -1456,7 +1615,7 @@ mod tests {
         store.render((10, 0), area, (0, 0), &mut buf);
         store.set_focused(true);
         assert_eq!(store.take_delete_escape(), None);
-        assert_eq!(store.take_jobs(), []);
+        assert_eq!(store.visible_pending_jobs(), []);
 
         // Focus lost: (11, 0) transmits while unfocused; (12, 0) is rendered off-screen (no transmit).
         store.set_focused(false);
@@ -1471,7 +1630,7 @@ mod tests {
             .expect("delete only unfocused photo");
         // Jobs were decoded newest-first: (12, 0) -> id 1, (11, 0) -> id 2, (10, 0) -> id 3.
         assert_eq!(del, kitty_delete_sequence(&[2], false).unwrap());
-        let jobs = store.take_jobs();
+        let jobs = store.visible_pending_jobs();
         assert_eq!(
             jobs.iter().map(|job| job.key).collect::<Vec<_>>(),
             [(11, 0)]
@@ -1483,7 +1642,7 @@ mod tests {
         store.set_focused(false);
         store.set_focused(true);
         assert_eq!(store.take_delete_escape(), None);
-        assert_eq!(store.take_jobs(), []);
+        assert_eq!(store.visible_pending_jobs(), []);
     }
 
     fn jpeg_with_exif_orientation(width: u32, height: u32, orientation: Option<u8>) -> Vec<u8> {
@@ -1600,6 +1759,202 @@ mod tests {
             "compressed ({}) should be smaller than raw ({})",
             z_sym.len(),
             raw_sym.len()
+        );
+    }
+
+    #[test]
+    fn lru_evicts_oldest_offscreen_ready_images_and_releases_kitty_vram() {
+        let backend = Arc::new(FakeImageBackend::new());
+        let mut store = ImageStore::with_max_ready(backend.clone(), 2);
+        let make_msg = |id: i64, name: &str| {
+            let mut m = message(id, "");
+            let mut att = photo(name);
+            att.preview = PreviewState::Ready(PathBuf::from(format!("/tmp/{name}")));
+            m.attachments.push(att);
+            m
+        };
+        let conv = conversation(
+            1,
+            vec![
+                make_msg(10, "a.jpg"),
+                make_msg(20, "b.jpg"),
+                make_msg(30, "c.jpg"),
+            ],
+        );
+        assert_eq!(store.sync_conversation(Some(&conv)), []);
+        let reserved_20 = store.reserved_size((20, 0)).expect("reserved size");
+
+        // Decode and transmit (10, 0) then (20, 0): Kitty IDs 1 and 2.
+        store.set_visible([(10, 0)]);
+        for job in store.visible_pending_jobs() {
+            decode_job(&mut store, &backend, &job);
+        }
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        store.render((10, 0), area, (0, 0), &mut buf);
+
+        store.set_visible([(20, 0)]);
+        for job in store.visible_pending_jobs() {
+            decode_job(&mut store, &backend, &job);
+        }
+        store.render((20, 0), area, (0, 0), &mut buf);
+
+        // Render (10, 0) again so (20, 0) becomes least-recently-used.
+        store.set_visible([(10, 0)]);
+        store.render((10, 0), area, (0, 0), &mut buf);
+        assert_eq!(store.take_delete_escape(), None);
+
+        // Scroll to (30, 0) and decode it: cap is 2, so off-screen LRU (20, 0) (Kitty ID 2) evicts.
+        store.set_visible([(30, 0)]);
+        for job in store.visible_pending_jobs() {
+            decode_job(&mut store, &backend, &job);
+        }
+        assert_eq!(
+            store.take_delete_escape(),
+            kitty_delete_sequence(&[2], false)
+        );
+        assert_eq!(
+            store.reserved_size((20, 0)),
+            Some(reserved_20),
+            "eviction keeps layout cell reservation"
+        );
+
+        // (10, 0) stays Ready without re-decoding; (20, 0) re-queues when scrolled back into view.
+        store.set_visible([(10, 0), (20, 0)]);
+        let jobs = store.visible_pending_jobs();
+        assert_eq!(
+            jobs.iter().map(|job| job.key).collect::<Vec<_>>(),
+            [(20, 0)]
+        );
+    }
+
+    #[test]
+    fn lru_never_evicts_currently_visible_images_and_evicts_on_scroll() {
+        let backend = Arc::new(FakeImageBackend::new());
+        let mut store = ImageStore::with_max_ready(backend.clone(), 2);
+        let make_msg = |id: i64, name: &str| {
+            let mut m = message(id, "");
+            let mut att = photo(name);
+            att.preview = PreviewState::Ready(PathBuf::from(format!("/tmp/{name}")));
+            m.attachments.push(att);
+            m
+        };
+        let conv = conversation(
+            1,
+            vec![
+                make_msg(10, "a.jpg"),
+                make_msg(20, "b.jpg"),
+                make_msg(30, "c.jpg"),
+            ],
+        );
+        assert_eq!(store.sync_conversation(Some(&conv)), []);
+
+        // All 3 visible simultaneously: none are evicted past cap 2 while on screen.
+        store.set_visible([(10, 0), (20, 0), (30, 0)]);
+        let jobs = store.visible_pending_jobs();
+        // Newest-first: (30, 0) -> id 1, (20, 0) -> id 2, (10, 0) -> id 3.
+        for job in &jobs {
+            decode_job(&mut store, &backend, job);
+        }
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        // Render in order 10, 20, 30 so (10, 0) (id 3) is oldest used.
+        store.render((10, 0), area, (0, 0), &mut buf);
+        store.render((20, 0), area, (0, 0), &mut buf);
+        store.render((30, 0), area, (0, 0), &mut buf);
+        assert_eq!(store.take_delete_escape(), None);
+
+        // Scrolling so only (30, 0) is visible immediately evicts oldest off-screen (10, 0) (id 3).
+        store.set_visible([(30, 0)]);
+        assert_eq!(
+            store.take_delete_escape(),
+            kitty_delete_sequence(&[3], false)
+        );
+        // (20, 0) and (30, 0) remain Ready (2 <= cap).
+        store.set_visible([(20, 0), (30, 0)]);
+        assert_eq!(store.visible_pending_jobs(), []);
+    }
+
+    #[test]
+    fn decode_queue_replaces_pending_with_visible_and_skips_in_flight_and_stale() {
+        let (worklist, queue) = DecodeQueue::pair();
+        let generation = AtomicU64::new(1);
+        let job = |gen_id: u64, msg_id: i64| DecodeJob {
+            generation: gen_id,
+            key: (msg_id, 0),
+            path: PathBuf::from(format!("/tmp/m{msg_id}.jpg")),
+            target: Size::new(10, 5),
+        };
+
+        // Frame 1 queues photos 30, 20, 10; worker starts decoding 30 (in-flight).
+        worklist.replace(vec![job(1, 30), job(1, 20), job(1, 10)]);
+        let first = queue.pop(&generation).expect("first visible job");
+        assert_eq!(first.key, (30, 0));
+
+        // Same-viewport redraw while 30 is in-flight does not re-queue 30.
+        worklist.replace(vec![job(1, 30), job(1, 20), job(1, 10)]);
+
+        // Fast scroll to photo 2 and 1 replaces pending 20/10 with 2/1 while 30 is still in-flight.
+        worklist.replace(vec![job(1, 2), job(1, 1)]);
+        queue.finish_in_flight();
+
+        // Worker immediately gets newly visible 2, NOT dropped off-screen 20 or 10.
+        let second = queue.pop(&generation).expect("newly visible job");
+        assert_eq!(second.key, (2, 0));
+        queue.finish_in_flight();
+
+        // Generation bump causes stale pending jobs to be skipped without decoding.
+        generation.store(2, Ordering::Release);
+        worklist.replace(vec![job(1, 1), job(2, 99)]);
+        let third = queue.pop(&generation).expect("current-generation job");
+        assert_eq!(third.key, (99, 0));
+        queue.finish_in_flight();
+
+        // Dropping worklist closes the queue so pop returns None.
+        drop(worklist);
+        assert_eq!(queue.pop(&generation), None);
+    }
+
+    #[test]
+    fn visible_pending_jobs_allows_requeue_after_scroll_away_and_back() {
+        let backend = Arc::new(FakeImageBackend::new());
+        let mut store = ImageStore::new(backend);
+        let make_msg = |id: i64, name: &str| {
+            let mut m = message(id, "");
+            let mut att = photo(name);
+            att.preview = PreviewState::Ready(PathBuf::from(format!("/tmp/{name}")));
+            m.attachments.push(att);
+            m
+        };
+        let conv = conversation(1, vec![make_msg(10, "a.jpg"), make_msg(20, "b.jpg")]);
+        assert_eq!(store.sync_conversation(Some(&conv)), []);
+
+        store.set_visible([(20, 0)]);
+        let first: Vec<_> = store
+            .visible_pending_jobs()
+            .into_iter()
+            .map(|j| j.key)
+            .collect();
+        assert_eq!(first, [(20, 0)]);
+
+        // Scroll away before (20, 0) was decoded, then scroll back: (20, 0) is still offered.
+        store.set_visible([(10, 0)]);
+        assert_eq!(
+            store
+                .visible_pending_jobs()
+                .into_iter()
+                .map(|j| j.key)
+                .collect::<Vec<_>>(),
+            [(10, 0)]
+        );
+        store.set_visible([(20, 0)]);
+        assert_eq!(
+            store
+                .visible_pending_jobs()
+                .into_iter()
+                .map(|j| j.key)
+                .collect::<Vec<_>>(),
+            [(20, 0)]
         );
     }
 }

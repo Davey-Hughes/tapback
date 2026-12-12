@@ -434,10 +434,11 @@ impl App {
         }
     }
 
-    pub fn take_decode_jobs(&mut self) -> Vec<DecodeJob> {
+    #[must_use]
+    pub fn visible_decode_jobs(&self) -> Vec<DecodeJob> {
         self.images
-            .as_mut()
-            .map_or_else(Vec::new, ImageStore::take_jobs)
+            .as_ref()
+            .map_or_else(Vec::new, ImageStore::visible_pending_jobs)
     }
 
     pub fn take_kitty_deletes(&mut self) -> Option<String> {
@@ -1178,7 +1179,7 @@ mod tests {
     fn images_lifecycle_and_preview_failure_activity() {
         let mut plain = App::new(false, true);
         assert!(!plain.images_enabled());
-        assert_eq!(plain.take_decode_jobs(), []);
+        assert_eq!(plain.visible_decode_jobs(), []);
         assert_eq!(plain.take_kitty_deletes(), None);
         assert!(!plain.take_clear_screen());
         plain.retransmit_images();
@@ -1208,7 +1209,7 @@ mod tests {
         msg1.attachments = vec![p0, p1];
 
         app.on_session(Event::Conversation(Some(conversation(1, vec![msg1]))));
-        assert_eq!(app.take_decode_jobs().len(), 1);
+        assert_eq!(app.visible_decode_jobs().len(), 1);
         assert_eq!(app.activity, None);
 
         // Preview transitioning to Failed sets activity, and repeated sync does not overwrite

@@ -2333,7 +2333,7 @@ mod tests {
         // Decode and draw once while focused so photo 1 has been transmitted.
         finish_decodes(&mut app, &backend);
         draw(&mut app, 100, 25);
-        assert_eq!(app.take_decode_jobs(), []);
+        assert_eq!(app.visible_decode_jobs(), []);
         assert_eq!(app.take_kitty_deletes(), None);
         assert!(!app.take_clear_screen());
 
@@ -2342,14 +2342,14 @@ mod tests {
         assert!(!app.terminal_focused());
         assert_eq!(app.on_input(&Event::FocusGained), []);
         assert!(app.terminal_focused());
-        assert_eq!(app.take_decode_jobs(), []);
+        assert_eq!(app.visible_decode_jobs(), []);
         assert_eq!(app.take_kitty_deletes(), None);
         assert!(!app.take_clear_screen());
 
         // Resize without width change does 0 deletes and 0 re-decodes.
         assert_eq!(app.on_input(&Event::Resize(100, 26)), []);
         draw(&mut app, 100, 26);
-        assert_eq!(app.take_decode_jobs(), []);
+        assert_eq!(app.visible_decode_jobs(), []);
         assert_eq!(app.take_kitty_deletes(), None);
         assert!(!app.take_clear_screen());
 
@@ -2370,7 +2370,7 @@ mod tests {
         assert_eq!(app.take_kitty_deletes(), None);
 
         assert_eq!(app.on_input(&Event::FocusGained), []);
-        let jobs = app.take_decode_jobs();
+        let jobs = app.visible_decode_jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].key, (11, 0));
         assert_eq!(
@@ -2396,7 +2396,7 @@ mod tests {
             let _ = app.take_kitty_deletes();
 
             assert_eq!(app.on_input(&ctrl_l), [], "{focus:?}");
-            assert_eq!(app.take_decode_jobs().len(), 2, "{focus:?}");
+            assert_eq!(app.visible_decode_jobs().len(), 2, "{focus:?}");
             assert!(app.take_kitty_deletes().is_some(), "{focus:?}");
             assert!(app.take_clear_screen(), "{focus:?}");
             assert!(!app.take_clear_screen(), "{focus:?}");
