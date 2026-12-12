@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,6 +34,13 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 const STDERR_GRACE: Duration = Duration::from_secs(1);
 /// How long `close` lets imsg drain the work it accepted once stdin closes.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// How long `close` waits for the stdin writer thread to finish after shutting down the child.
+/// Bounded, because a wedged pipe whose peer never closes must not stall quit or reconnect.
+const WRITER_GRACE: Duration = Duration::from_millis(200);
+/// Largest JSON-RPC line accepted from imsg stdout; anything larger is skipped to bound memory.
+const STDOUT_LINE_MAX: usize = 16 * 1024 * 1024;
+/// Release the stdout line buffer after an unusually large line rather than keeping it forever.
+const STDOUT_BUF_SHRINK: usize = 64 * 1024;
 /// JSON-RPC's internal error: stands in for a response from imsg that carries no usable result
 /// or error.
 const INTERNAL_ERROR: i64 = -32603;
@@ -126,10 +133,14 @@ struct Shared<T> {
 /// `close` does.
 pub struct Link<T> {
     shared: Arc<Shared<T>>,
-    stdin: Option<Box<dyn Write + Send>>,
+    /// Bounded queue feeding the dedicated stdin writer thread so a full child stdin pipe never
+    /// blocks request submission or shutdown.
+    stdin: Option<SyncSender<(u64, String)>>,
     reader: Option<JoinHandle<()>>,
     // Disconnects when the reader thread returns, so `close` can wait for it with a timeout.
     reader_done: Receiver<()>,
+    // Disconnects when the stdin writer thread returns.
+    writer_done: Receiver<()>,
     log: Option<ProtocolLog>,
 }
 
@@ -169,6 +180,15 @@ impl<T: Send + 'static> Link<T> {
                 drop(stderr_done_tx);
             }
         });
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel(MAX_OUTSTANDING);
+        let (writer_done_tx, writer_done) = mpsc::channel();
+        thread::spawn({
+            let log = log.clone();
+            move || {
+                run_writer(stdin, stdin_rx, log.as_ref());
+                drop(writer_done_tx);
+            }
+        });
         let reader = Reader {
             shared: Arc::clone(&shared),
             sink,
@@ -183,9 +203,10 @@ impl<T: Send + 'static> Link<T> {
         });
         Ok(Self {
             shared,
-            stdin: Some(stdin),
+            stdin: Some(stdin_tx),
             reader: Some(reader),
             reader_done,
+            writer_done,
             log,
         })
     }
@@ -207,7 +228,7 @@ impl<T: Send + 'static> Link<T> {
         params: Option<Value>,
         tag: T,
     ) -> Result<(), LinkError> {
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(stdin) = self.stdin.as_ref() else {
             return Err(LinkError::Closed);
         };
         let id = {
@@ -233,11 +254,7 @@ impl<T: Send + 'static> Link<T> {
         note(self.log.as_ref(), format_args!("-> {id} {method}"));
         let mut line = request.to_string();
         line.push('\n');
-        if stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.flush())
-            .is_err()
-        {
+        if stdin.try_send((id, line)).is_err() {
             // The tag stays waiting: a child that stopped reading is ending, and the reader puts
             // the tag in `Ended`'s `unanswered` when it goes.
             note(self.log.as_ref(), format_args!("-> {id} write failed"));
@@ -268,10 +285,13 @@ impl<T> Link<T> {
         }
         // The reader has finished, or the kill has closed its stdout; joining it is what makes
         // `close` return after `Ended`.
-        let _ = reader.join();
-        // A no-op once the reader has collected the exit. It covers a reader that died in the
-        // sink before getting there, which would otherwise leave the child running.
-        lock(&self.shared.process).kill();
+        if reader.join().is_err() {
+            // The reader panicked before collecting the child's exit; kill and reap it so it
+            // neither keeps running nor stays a zombie.
+            lock(&self.shared.process).kill();
+            let _ = poll_exit(&self.shared.process, EXIT_GRACE);
+        }
+        let _ = self.writer_done.recv_timeout(WRITER_GRACE);
     }
 }
 
@@ -294,14 +314,34 @@ struct Reader<T> {
 
 impl<T> Reader<T> {
     fn run(self, stdout: Box<dyn Read + Send>) {
+        self.run_with_limits(stdout, STDOUT_LINE_MAX, STDOUT_BUF_SHRINK);
+    }
+
+    fn run_with_limits(
+        self,
+        stdout: Box<dyn Read + Send>,
+        max_line_bytes: usize,
+        shrink_above: usize,
+    ) {
         let mut stdout = BufReader::new(stdout);
         let mut line = Vec::new();
         // A read error ends the link the same way EOF does.
-        while matches!(stdout.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-            if let Some(event) = self.route(&line) {
-                (self.sink)(event);
+        loop {
+            match read_bounded_line(&mut stdout, &mut line, max_line_bytes) {
+                ReadLine::Eof => break,
+                ReadLine::Oversized => {
+                    note(self.log.as_ref(), format_args!("<- oversized"));
+                }
+                ReadLine::Line => {
+                    if let Some(event) = self.route(&line) {
+                        (self.sink)(event);
+                    }
+                }
             }
             line.clear();
+            if line.capacity() > shrink_above {
+                line = Vec::new();
+            }
         }
         let unanswered = {
             let mut pending = lock(&self.shared.pending);
@@ -385,13 +425,57 @@ impl<T> Reader<T> {
         };
         let params = message.remove("params").unwrap_or(Value::Null);
         let notification = parse_notification(&method, &params);
-        // A payload that should have parsed and did not says imsg changed shape; the line names
-        // only the method, since the payload holds message content.
+        // Only allowlisted method names reach the log so an unexpected method string cannot carry
+        // untrusted or private content into `--log`.
+        let logged = match method.as_str() {
+            "message" => "message",
+            "watch.overflow" => "watch.overflow",
+            _ => "other",
+        };
         let unparsed = matches!(method.as_str(), "message" | "watch.overflow")
             && matches!(notification, Notification::Other(_));
         let suffix = if unparsed { " unparsed" } else { "" };
-        note(self.log.as_ref(), format_args!("notify {method}{suffix}"));
+        note(self.log.as_ref(), format_args!("notify {logged}{suffix}"));
         Some(LinkEvent::Notification(notification))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadLine {
+    Eof,
+    Line,
+    Oversized,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>, max_bytes: usize) -> ReadLine {
+    line.clear();
+    let limit = (max_bytes as u64).saturating_add(1);
+    match reader.by_ref().take(limit).read_until(b'\n', line) {
+        Ok(0) | Err(_) => ReadLine::Eof,
+        Ok(_) if line.len() > max_bytes => {
+            if line.last() != Some(&b'\n') && reader.skip_until(b'\n').is_err() {
+                return ReadLine::Eof;
+            }
+            ReadLine::Oversized
+        }
+        Ok(_) => ReadLine::Line,
+    }
+}
+
+fn run_writer(
+    mut stdin: Box<dyn Write + Send>,
+    rx: Receiver<(u64, String)>,
+    log: Option<&ProtocolLog>,
+) {
+    for (id, line) in rx {
+        if stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
+            note(log, format_args!("-> {id} write failed"));
+            return;
+        }
     }
 }
 
@@ -1010,5 +1094,203 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(" notify message unparsed\n"), "{text}");
         assert!(text.contains(" notify message\n"), "{text}");
+    }
+
+    #[test]
+    fn log_allowlists_notification_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protocol.log");
+        let unknown = json!({
+            "jsonrpc": "2.0",
+            "method": "SYNTHETIC-SECRET-METHOD",
+            "params": {"body": "SYNTHETIC-SECRET-BODY"},
+        });
+        let fake = FakeImsg::new()
+            .reply("chats.list", json!({}))
+            .notify_after("chats.list", fixture("notify-overflow.json"))
+            .notify_after("chats.list", unknown);
+        let log = ProtocolLog::open(&path).unwrap();
+        let (mut link, events) = start_with(&fake, Some(log));
+        link.request("chats.list", Some(json!({"limit": 100})), 1)
+            .unwrap();
+        for _ in 0..3 {
+            next(&events);
+        }
+        close(link, &events);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(" notify watch.overflow\n"), "{text}");
+        assert!(text.contains(" notify other\n"), "{text}");
+        assert!(!text.contains("SYNTHETIC-SECRET"), "{text}");
+    }
+
+    /// A stdin that blocks inside `write` until `release` drops, simulating a wedged full pipe.
+    struct BlockedStdin {
+        release: Receiver<()>,
+    }
+
+    impl Write for BlockedStdin {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.release.recv();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wedged_stdin_does_not_stall_request_or_close() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(Some(release_rx));
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let spawner = Altered {
+            fake: FakeImsg::new(),
+            alter: {
+                let held = Arc::clone(&held);
+                move |io: &mut ChildIo| {
+                    let rx = lock(&release_rx).take().expect("spawned once");
+                    let real =
+                        std::mem::replace(&mut io.stdin, Box::new(BlockedStdin { release: rx }));
+                    lock(&held).push(real);
+                }
+            },
+        };
+        let (mut link, events) = start_with(&spawner, None);
+        let started = Instant::now();
+        link.request("status", None, 1).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "request blocked on wedged stdin"
+        );
+        let ended_events = close(link, &events);
+        assert_eq!(ended_events, [ended(LinkExit::Signal, vec![1])]);
+        drop(release_tx);
+    }
+
+    #[test]
+    fn read_bounded_line_skips_oversized_and_reader_shrinks_buffer() {
+        struct InstantExit;
+        impl ChildProcess for InstantExit {
+            fn wait(&mut self) -> io::Result<ExitKind> {
+                Ok(ExitKind::Code(0))
+            }
+            fn try_wait(&mut self) -> io::Result<Option<ExitKind>> {
+                Ok(Some(ExitKind::Code(0)))
+            }
+            fn kill(&mut self) {}
+        }
+
+        let mut cursor = io::Cursor::new(b"0123456789abcdef\nok\n".as_slice());
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut cursor, &mut buf, 8),
+            ReadLine::Oversized
+        );
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 8), ReadLine::Line);
+        assert_eq!(buf, b"ok\n");
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 8), ReadLine::Eof);
+
+        // End-to-end Reader with a tight limit: skips an oversized line, logs a fixed marker
+        // without leaking its content, and still routes the next valid line.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protocol.log");
+        let log = ProtocolLog::open(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (stderr_done_tx, stderr_done) = mpsc::channel();
+        drop(stderr_done_tx);
+        let shared = Arc::new(Shared::<u32> {
+            pending: Mutex::new(Pending {
+                next_id: 1,
+                waiting: BTreeMap::from([(
+                    1,
+                    Waiting {
+                        tag: 1,
+                        sent: Instant::now(),
+                    },
+                )]),
+                closed: false,
+            }),
+            process: Mutex::new(Box::new(InstantExit)),
+        });
+        let reader = Reader {
+            shared,
+            sink: Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            log: Some(log),
+            tail: Arc::new(Mutex::new(VecDeque::new())),
+            stderr_done,
+        };
+        let stream = format!(
+            "{{\"jsonrpc\":\"2.0\",\"secret\":\"SYNTHETIC-SECRET-{}\"}}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}\n",
+            "x".repeat(128)
+        );
+        reader.run_with_limits(Box::new(io::Cursor::new(stream.into_bytes())), 64, 32);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            events,
+            [
+                LinkEvent::Response {
+                    tag: 1,
+                    result: Ok(json!({})),
+                },
+                ended(LinkExit::Clean, vec![]),
+            ]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(" <- oversized\n"), "{text}");
+        assert!(!text.contains("SYNTHETIC-SECRET"), "{text}");
+    }
+
+    #[test]
+    fn shutdown_kills_and_reaps_child_when_reader_panics() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RecordingChild {
+            killed: Arc<AtomicBool>,
+            reaped: Arc<AtomicBool>,
+        }
+        impl ChildProcess for RecordingChild {
+            fn wait(&mut self) -> io::Result<ExitKind> {
+                self.reaped.store(true, Ordering::SeqCst);
+                Ok(ExitKind::Signal)
+            }
+            fn try_wait(&mut self) -> io::Result<Option<ExitKind>> {
+                if self.killed.load(Ordering::SeqCst) {
+                    self.reaped.store(true, Ordering::SeqCst);
+                    Ok(Some(ExitKind::Signal))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn kill(&mut self) {
+                self.killed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let killed = Arc::new(AtomicBool::new(false));
+        let reaped = Arc::new(AtomicBool::new(false));
+        let spawner = Altered {
+            fake: FakeImsg::new().reply("status", json!({})),
+            alter: {
+                let killed = Arc::clone(&killed);
+                let reaped = Arc::clone(&reaped);
+                move |io: &mut ChildIo| {
+                    io.process = Box::new(RecordingChild {
+                        killed: Arc::clone(&killed),
+                        reaped: Arc::clone(&reaped),
+                    });
+                }
+            },
+        };
+        let sink: Arc<dyn Fn(LinkEvent<u32>) + Send + Sync> = Arc::new(|_| {
+            panic!("synthetic sink panic");
+        });
+        let mut link = Link::start(&spawner, sink, None).unwrap();
+        link.request("status", None, 1).unwrap();
+        link.close();
+        assert!(killed.load(Ordering::SeqCst), "child was not killed");
+        assert!(reaped.load(Ordering::SeqCst), "child was not reaped");
     }
 }

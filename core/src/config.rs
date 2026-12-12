@@ -113,6 +113,14 @@ pub enum ConfigError {
     /// message names the one to fix.
     #[error("the ssh host from {origin} is not usable: {why}")]
     BadHost { origin: String, why: &'static str },
+    #[error(
+        "the imsg path from [ssh].imsg_path in {} is not usable: {why}",
+        config_path.display()
+    )]
+    BadImsgPath {
+        config_path: PathBuf,
+        why: &'static str,
+    },
     /// `local_flag`: `--local` asked for this machine, which sets any host aside, so the advice
     /// is to leave the flag out rather than to set a host.
     #[error(
@@ -191,7 +199,8 @@ pub enum Mode {
 ///
 /// # Errors
 /// `NoHost` on a non-Mac with nothing to connect to; `BadHost` for a host ssh could take for an
-/// option or split into several arguments; `ImsgNotFound` when local mode finds no imsg.
+/// option or split into several arguments; `BadImsgPath` for an empty or control-character
+/// `[ssh].imsg_path`; `ImsgNotFound` when local mode finds no imsg.
 pub fn resolve_mode(
     config: &Config,
     config_path: &Path,
@@ -215,6 +224,10 @@ pub fn resolve_mode(
                 .ssh
                 .as_ref()
                 .map_or_else(default_imsg_path, |s| s.imsg_path.clone());
+            check_imsg_path(&imsg_path).map_err(|why| ConfigError::BadImsgPath {
+                config_path: config_path.to_owned(),
+                why,
+            })?;
             return Ok(Mode::Ssh {
                 host: host.to_owned(),
                 imsg_path,
@@ -250,6 +263,29 @@ fn check_host(host: &str) -> Result<(), &'static str> {
     }
     if let Some((scheme, rest)) = host.split_once("://") {
         return check_ssh_uri(scheme, rest);
+    }
+    // OpenSSH splits plain destinations at the last `@`, so check the user and host segments too.
+    if let Some((user, hostname)) = host.rsplit_once('@') {
+        if user.is_empty() {
+            return Err("the user before `@` is empty");
+        }
+        if hostname.is_empty() {
+            return Err("the host name is empty");
+        }
+        if hostname.starts_with('-') {
+            return Err("the host name starts with `-`, which ssh would read as an option");
+        }
+    }
+    Ok(())
+}
+
+/// Validates `[ssh].imsg_path` before quoting it for the remote shell.
+fn check_imsg_path(imsg_path: &str) -> Result<(), &'static str> {
+    if imsg_path.trim().is_empty() {
+        return Err("it is empty");
+    }
+    if imsg_path.chars().any(char::is_control) {
+        return Err("it contains a control character");
     }
     Ok(())
 }
@@ -659,6 +695,96 @@ open_command = "xdg-open"
                 }
                 other => panic!("expected BadHost for config {bad:?}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_plain_user_host_destinations() {
+        let cases = [
+            (
+                "user@-host",
+                "the host name starts with `-`, which ssh would read as an option",
+            ),
+            (
+                "a@b@-host",
+                "the host name starts with `-`, which ssh would read as an option",
+            ),
+            ("@mac", "the user before `@` is empty"),
+            ("user@", "the host name is empty"),
+        ];
+        for (bad, expected_why) in cases {
+            let overrides = Overrides {
+                host: Some(bad.into()),
+                local: false,
+            };
+            let err = resolve_mode(
+                &Config::default(),
+                path(),
+                &overrides,
+                Platform::Other,
+                &no_imsg,
+            )
+            .unwrap_err();
+            match &err {
+                ConfigError::BadHost { origin, why } => {
+                    assert_eq!(origin, "--host", "{bad:?}");
+                    assert_eq!(*why, expected_why, "{bad:?}");
+                }
+                other => panic!("expected BadHost for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_imsg_path_and_allows_spaces() {
+        let with_space =
+            parse("[ssh]\nhost = \"mac\"\nimsg_path = \"/opt/my imsg/imsg\"\n").unwrap();
+        let mode = resolve_mode(
+            &with_space,
+            path(),
+            &Overrides::default(),
+            Platform::Other,
+            &no_imsg,
+        )
+        .unwrap();
+        assert_eq!(
+            mode,
+            Mode::Ssh {
+                host: "mac".into(),
+                imsg_path: "/opt/my imsg/imsg".into(),
+            }
+        );
+
+        let cases = [
+            ("", "it is empty"),
+            ("   ", "it is empty"),
+            ("/opt/imsg\n", "it contains a control character"),
+            ("/opt/imsg\0", "it contains a control character"),
+        ];
+        for (bad, expected_why) in cases {
+            let config = Config {
+                ssh: Some(SshConfig {
+                    host: "mac".into(),
+                    imsg_path: bad.into(),
+                }),
+                ..Config::default()
+            };
+            let err = resolve_mode(
+                &config,
+                path(),
+                &Overrides::default(),
+                Platform::Other,
+                &no_imsg,
+            )
+            .unwrap_err();
+            match &err {
+                ConfigError::BadImsgPath { config_path, why } => {
+                    assert_eq!(config_path, path(), "{bad:?}");
+                    assert_eq!(*why, expected_why, "{bad:?}");
+                }
+                other => panic!("expected BadImsgPath for {bad:?}, got {other:?}"),
+            }
+            assert!(err.to_string().contains("[ssh].imsg_path"), "{err}");
         }
     }
 

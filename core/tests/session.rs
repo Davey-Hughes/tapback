@@ -483,7 +483,7 @@ fn history_paging_and_live_updates_reach_the_view() {
         .filter(|request| request["method"] == "messages.history")
         .collect();
     assert_eq!(history.len(), 2);
-    assert_eq!(history[1]["params"]["end"], "2026-12-09T12:00:00.000Z");
+    assert_eq!(history[1]["params"]["end"], "2026-12-09T12:00:00.001Z");
 
     // The edit rewrites message 102 in place; the reaction is one kind its row does not have.
     let mut edit = fixture("notify-edited.json");
@@ -503,13 +503,14 @@ fn history_paging_and_live_updates_reach_the_view() {
         .unwrap();
     assert_eq!(row.body, Body::Text("Yes, 12:15 works.".to_owned()));
 
+    // Changing the reactor's tapback replaces their prior `like` with `love`.
     let mut reaction = fixture("notify-reaction.json");
     reaction["params"]["message"]["reaction_type"] = json!("love");
     fake.push(&reaction);
     let reacted = run.conversation_where("the reaction", |view| {
         view.messages
             .iter()
-            .any(|m| m.key == MessageKey::Row(102) && m.reactions.len() == 2)
+            .any(|m| m.key == MessageKey::Row(102) && m.reactions.iter().any(|r| r.kind == "love"))
     });
     let row = reacted
         .messages
@@ -517,7 +518,7 @@ fn history_paging_and_live_updates_reach_the_view() {
         .find(|m| m.key == MessageKey::Row(102))
         .unwrap();
     let kinds: Vec<&str> = row.reactions.iter().map(|r| r.kind.as_str()).collect();
-    assert_eq!(kinds, ["like", "love"]);
+    assert_eq!(kinds, ["love"]);
 }
 
 /// Opens a session that writes its protocol log beside the state; returns the log's path.

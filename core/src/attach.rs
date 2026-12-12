@@ -1,26 +1,35 @@
 //! Copying an attachment from the Mac, and opening a file with the user's viewer.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::iter;
 use std::path::{Component, Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::imsg::child::{CommandSpawner, sh_quote, ssh_command};
 
 /// How much of a copy's stderr is kept: only its end explains a failed exit.
 const STDERR_TAIL: usize = 4096;
+/// How long a copy child may outlive its stdout before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+const EXIT_POLL: Duration = Duration::from_millis(20);
+/// How long `copy_from` waits for stderr to close after the child exits. Bounded, because an
+/// inherited pipe (such as an ssh master) can stay open past the child's exit.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 
 /// Tells the part files of copies apart within one process; the process id tells processes apart.
 static COPIES: AtomicU64 = AtomicU64::new(0);
 
 /// The longest file name, in bytes, that the file systems a cache sits on take.
 pub(crate) const NAME_MAX: usize = 255;
-/// The longest `.<pid>.<n>.part` a copy adds to the name it is kept under: both numbers at their
-/// widest.
-pub(crate) const PART_SUFFIX_MAX: usize = ".4294967295.18446744073709551615.part".len();
+/// The longest leading `.` plus `.<pid>.<n>.part` a copy adds to the name it is kept under: both
+/// numbers at their widest.
+pub(crate) const PART_SUFFIX_MAX: usize = "..4294967295.18446744073709551615.part".len();
 
 /// Why an attachment did not open.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -142,6 +151,16 @@ pub(crate) fn copy_from(
     dest: &mut dyn Write,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<()> {
+    copy_from_with_timeouts(command, dest, progress, EXIT_GRACE, STDERR_GRACE)
+}
+
+fn copy_from_with_timeouts(
+    command: &mut Command,
+    dest: &mut dyn Write,
+    progress: &mut dyn FnMut(u64),
+    exit_grace: Duration,
+    stderr_grace: Duration,
+) -> io::Result<()> {
     // No stdin: ssh would otherwise read keys meant for the window.
     let mut child = command
         .stdin(Stdio::null())
@@ -153,17 +172,46 @@ pub(crate) fn copy_from(
     };
     // Read beside the copy: a child that filled the stderr pipe would stop writing stdout, and
     // the copy would wait for it forever.
-    let errors = thread::spawn(move || last_line(stderr));
+    let (err_tx, err_rx) = mpsc::channel();
+    let errors = thread::spawn(move || {
+        let line = last_line(stderr);
+        let _ = err_tx.send(line);
+    });
     let copied = copy_counting(&mut stdout, dest, progress);
+    drop(stdout);
     if copied.is_err() {
         // The copy is lost, so the rest of the file is not worth waiting for.
         let _ = child.kill();
     }
-    let status = child.wait()?;
-    // A reader that panicked leaves only the exit to go on.
-    let detail = errors.join().ok().flatten();
+    let status = wait_bounded(&mut child, exit_grace)?;
+    let detail = match err_rx.recv_timeout(stderr_grace) {
+        Ok(detail) => {
+            let _ = errors.join();
+            detail
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            // A reader that panicked leaves only the exit to go on.
+            let _ = errors.join();
+            None
+        }
+        Err(RecvTimeoutError::Timeout) => None,
+    };
     copied?;
     check_exit(status, detail)
+}
+
+fn wait_bounded(child: &mut Child, within: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return child.wait();
+        }
+        thread::sleep(EXIT_POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
 }
 
 /// Turns a child's non-zero exit into an error carrying the last stderr line when present.
@@ -269,13 +317,27 @@ pub fn cache_path(
     index: usize,
     transfer_name: &str,
 ) -> PathBuf {
+    let guid = plain_name(message_guid, "message");
+    let dir = fitted_with_suffix(&guid, &format!("-{index}"), NAME_MAX);
     cache_dir
         .join("attachments")
-        .join(format!("{}-{index}", plain_name(message_guid, "message")))
+        .join(dir)
         .join(fitted(&plain_name(transfer_name, "attachment")))
 }
 
-/// `name` cut, at a char, so that `<name>.<pid>.<n>.part` fits in a file name: a copy is written
+/// Fits `<stem><suffix>` into `room` UTF-8 bytes while keeping `suffix` intact when possible.
+pub(crate) fn fitted_with_suffix(stem: &str, suffix: &str, room: usize) -> String {
+    if let Some(stem_room) = room.checked_sub(suffix.len()) {
+        let end = stem.floor_char_boundary(stem_room);
+        if end > 0 {
+            return format!("{}{suffix}", &stem[..end]);
+        }
+    }
+    let combined = format!("{stem}{suffix}");
+    combined[..combined.floor_char_boundary(room)].to_owned()
+}
+
+/// `name` cut, at a char, so that `.<name>.<pid>.<n>.part` fits in a file name: a copy is written
 /// under that name first, and one the file system refuses fails every copy of the attachment. The
 /// extension stays, since a viewer goes by it.
 pub(crate) fn fitted(name: &str) -> String {
@@ -294,22 +356,28 @@ pub(crate) fn fitted(name: &str) -> String {
 
 /// `name` as one plain file name, or `fallback` when nothing of it is left.
 pub(crate) fn plain_name(name: &str, fallback: &str) -> String {
-    let joined: String = name.chars().filter(|c| !matches!(c, '/' | '\\')).collect();
+    let joined: String = name
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
+        .collect();
     match joined.trim_start_matches('.') {
         "" => fallback.to_owned(),
         plain => plain.to_owned(),
     }
 }
 
-/// Allocates a unique part-file path beside `dest`: `<dest>.<pid>.<n>.part`.
+/// Allocates a unique hidden part-file path beside `dest`: `.<name>.<pid>.<n>.part`.
+/// Real cached files strip leading dots, so a user attachment ending in `.part` cannot collide
+/// with temp-file sweeping in `cache::prune`.
 pub(crate) fn unique_part_path(dest: &Path) -> PathBuf {
-    let mut part = dest.as_os_str().to_owned();
+    let mut name = OsString::from(".");
+    name.push(dest.file_name().unwrap_or_default());
     let n = COPIES.fetch_add(1, Ordering::Relaxed);
-    part.push(format!(".{}.{n}.part", process::id()));
-    PathBuf::from(part)
+    name.push(format!(".{}.{n}.part", process::id()));
+    dest.with_file_name(name)
 }
 
-/// Copies `remote` to `dest` with `fetcher`: into `<dest>.<pid>.<n>.part`, renamed to `dest` once
+/// Copies `remote` to `dest` with `fetcher`: into `.<name>.<pid>.<n>.part`, renamed to `dest` once
 /// whole. A file at `dest` is then always a finished copy, which another window or a later open
 /// can use as it is. The part file's name is this copy's alone, so two windows, or two sessions
 /// in one process, copying the same attachment at once never write into one file or rename the
@@ -323,11 +391,8 @@ pub(crate) fn fetch_into(
     dest: &Path,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<()> {
-    if let Some(folder) = dest.parent() {
-        create_private(folder)?;
-    }
     let part = unique_part_path(dest);
-    let copied = File::create(&part)
+    let copied = create_part_file(dest, &part, |_| {})
         .and_then(|mut file| {
             fetcher.fetch(remote, &mut file, progress)?;
             // On disk before the rename, so a crash cannot leave a short file that looks whole.
@@ -339,6 +404,29 @@ pub(crate) fn fetch_into(
     // removal touches no other copy.
     let _ = fs::remove_file(&part);
     copied
+}
+
+/// Creates `dest`'s parent folder and opens `part`, retrying `NotFound` in case `cache::prune`
+/// removed the newly created empty directory before `File::create` ran.
+fn create_part_file(
+    dest: &Path,
+    part: &Path,
+    mut before_create: impl FnMut(&Path),
+) -> io::Result<File> {
+    const MAX_ATTEMPTS: usize = 3;
+    let folder = dest.parent();
+    for attempt in 0..MAX_ATTEMPTS {
+        if let Some(folder) = folder {
+            create_private(folder)?;
+            before_create(folder);
+        }
+        match File::create(part) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && attempt + 1 < MAX_ATTEMPTS => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// Creates `folder` and every missing folder above it, on unix for the user alone: a copy can be
@@ -466,10 +554,35 @@ mod tests {
         );
         assert_eq!(at("../..", 2, "x.jpg"), expected("message-2/x.jpg"));
         assert_eq!(at(".a/../b", 0, "x.jpg"), expected("a..b-0/x.jpg"));
+        assert_eq!(
+            at("MSG\0-0003", 0, "a\0b.jpg"),
+            expected("MSG-0003-0/ab.jpg")
+        );
+        assert_eq!(at("\0\0", 0, "\0"), expected("message-0/attachment"));
     }
 
-    /// The longest `.<pid>.<n>.part` a copy can add to the name it is kept under.
-    const LONGEST_PART: &str = ".4294967295.18446744073709551615.part";
+    #[test]
+    fn cache_path_fits_long_message_guid_within_name_max() {
+        let cache = Path::new("/synthetic/cache");
+        let long_guid = "é".repeat(150);
+        let p0 = cache_path(cache, &long_guid, 0, "photo.heic");
+        let p1 = cache_path(cache, &long_guid, 1, "photo.heic");
+        assert_ne!(p0, p1);
+        for (path, suffix) in [(&p0, "-0"), (&p1, "-1")] {
+            let dir = path
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(dir.len() <= NAME_MAX, "{} bytes: {dir}", dir.len());
+            assert!(dir.ends_with(suffix), "{dir}");
+        }
+    }
+
+    /// The longest leading `.` plus `.<pid>.<n>.part` a copy can add to the name it is kept under.
+    const LONGEST_PART: &str = "..4294967295.18446744073709551615.part";
 
     #[test]
     fn cache_path_cuts_a_long_name_at_a_char() {
@@ -484,12 +597,12 @@ mod tests {
                 format!("{}.heic", "é".repeat(150)),
                 format!("{}.heic", "é".repeat(106)),
             ),
-            ("é".repeat(150), "é".repeat(109)),
+            ("é".repeat(150), "é".repeat(108)),
             // A dot early in a long name starts no extension worth keeping: kept whole, it would
             // leave nothing of the name before it.
             (
                 format!("a.{}", "é".repeat(150)),
-                format!("a.{}", "é".repeat(108)),
+                format!("a.{}", "é".repeat(107)),
             ),
         ];
         for (long, expected) in cases {
@@ -712,5 +825,57 @@ mod tests {
         fetch_into(&fetcher, "/remote", &dest, &mut |_| {}).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"synthetic other copy");
         assert_eq!(entries(dest.parent().unwrap()), ["IMG_0001.heic"]);
+    }
+
+    #[test]
+    fn unique_part_path_uses_leading_dot_and_retries_enoent_on_pruned_dir() {
+        let cache = tempfile::tempdir().unwrap();
+        let dest = cache_path(cache.path(), "MSG-0003", 0, "archive.part");
+        let part = unique_part_path(&dest);
+        let name = part.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(".archive.part."), "{name}");
+        assert!(name.as_bytes().ends_with(b".part"), "{name}");
+
+        let mut removed_once = false;
+        let file = create_part_file(&dest, &part, |folder| {
+            if !removed_once {
+                removed_once = true;
+                // Simulate cache::prune removing the empty directory before File::create.
+                fs::remove_dir(folder).unwrap();
+            }
+        })
+        .unwrap();
+        drop(file);
+        assert!(part.is_file());
+    }
+
+    #[test]
+    fn copy_from_bounds_lingering_child_and_inherited_stderr() {
+        // Child closes stdout (fd 1) then sleeps: must be killed after exit_grace.
+        let started = Instant::now();
+        let err = copy_from_with_timeouts(
+            &mut sh("printf ok; exec 1>&-; sleep 30"),
+            &mut Vec::new(),
+            &mut |_| {},
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("killed by a signal"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Background grandchild keeps stderr open after the child exits: must not hang.
+        let started = Instant::now();
+        let mut dest = Vec::new();
+        copy_from_with_timeouts(
+            &mut sh("printf done; (sleep 5 >/dev/null 2>&2) & exit 0"),
+            &mut dest,
+            &mut |_| {},
+            Duration::from_millis(500),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(dest, b"done");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

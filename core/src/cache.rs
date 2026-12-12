@@ -185,10 +185,13 @@ fn push_if_regular_file(path: PathBuf, files: &mut Vec<CachedFile>) {
     }
 }
 
-/// Returns `true` when the file name ends with `.part`.
+/// Returns `true` when the file name is a hidden `.part` temp file (`unique_part_path`).
+/// Real cached files strip leading dots, so a user attachment ending in `.part` never matches.
 fn is_part_file(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".part"))
+    path.file_name().is_some_and(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes.starts_with(b".") && bytes.ends_with(b".part")
+    })
 }
 
 #[cfg(test)]
@@ -215,8 +218,9 @@ mod tests {
         let cache = dir.path();
         let now = SystemTime::now();
 
-        let stale_part = cache.join("attachments/MSG-1-0/photo.jpg.1.0.part");
-        let fresh_part = cache.join("previews/MSG-2-0.jpg.1.1.part");
+        let stale_part = cache.join("attachments/MSG-1-0/.photo.jpg.1.0.part");
+        let fresh_part = cache.join("previews/.MSG-2-0.jpg.1.1.part");
+        let real_part_ext = cache.join("attachments/MSG-7-0/archive.part");
         let old_att = cache.join("attachments/MSG-3-0/old.jpg");
         let old_prev = cache.join("previews/MSG-4-0.jpg");
         let recent_att = cache.join("attachments/MSG-5-0/recent.jpg");
@@ -224,6 +228,7 @@ mod tests {
 
         write_sized_file(&stale_part, 128, now - 2 * DAY);
         write_sized_file(&fresh_part, 128, now - Duration::from_secs(3600));
+        write_sized_file(&real_part_ext, 128, now - 2 * DAY);
         write_sized_file(&old_att, 128, now - 31 * DAY);
         write_sized_file(&old_prev, 128, now - 31 * DAY);
         write_sized_file(&recent_att, 128, now - 29 * DAY);
@@ -241,6 +246,7 @@ mod tests {
         );
         assert!(!stale_part.exists());
         assert!(fresh_part.exists());
+        assert!(real_part_ext.exists());
         assert!(!old_att.exists());
         assert!(!old_prev.exists());
         assert!(recent_att.exists());
@@ -248,6 +254,7 @@ mod tests {
         assert!(!cache.join("attachments/MSG-1-0").exists());
         assert!(!cache.join("attachments/MSG-3-0").exists());
         assert!(cache.join("attachments/MSG-5-0").is_dir());
+        assert!(cache.join("attachments/MSG-7-0").is_dir());
     }
 
     #[test]
@@ -300,7 +307,7 @@ mod tests {
         let outside_file = outside.join("secret.txt");
         let outside_dir_file = outside.join("dir/nested.txt");
         let unrelated = cache.join("unrelated.txt");
-        let fresh_large_part = cache.join("attachments/MSG-1-0/big.jpg.1.0.part");
+        let fresh_large_part = cache.join("attachments/MSG-1-0/.big.jpg.1.0.part");
 
         write_sized_file(&outside_file, 1024, now - 100 * DAY);
         write_sized_file(&outside_dir_file, 1024, now - 100 * DAY);

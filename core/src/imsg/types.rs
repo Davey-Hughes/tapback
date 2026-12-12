@@ -3,8 +3,17 @@
 //! `None` or empty.
 
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+/// Deserializes both an absent field (via `#[serde(default)]`) and an explicit JSON `null` as `T::default()`.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// One entry of `chats.list`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -20,9 +29,9 @@ pub struct Chat {
     pub identifier: String,
     #[serde(default)]
     pub last_message_at: Option<Timestamp>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_group: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub participants: Vec<String>,
     #[serde(default)]
     pub unread_count: Option<u32>,
@@ -51,7 +60,7 @@ pub struct Message {
     pub sender: Option<String>,
     #[serde(default)]
     pub sender_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_from_me: bool,
     #[serde(default)]
     pub is_read: Option<bool>,
@@ -62,13 +71,13 @@ pub struct Message {
     pub edited_at: Option<Timestamp>,
     #[serde(default)]
     pub unsent_at: Option<Timestamp>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub attachments: Vec<Attachment>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub reactions: Vec<Reaction>,
     #[serde(default, rename = "type")]
     pub kind: Option<Mutation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_reaction: bool,
     #[serde(default)]
     pub reaction_type: Option<String>,
@@ -90,7 +99,7 @@ pub struct Attachment {
     pub mime_type: Option<String>,
     #[serde(default)]
     pub total_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub missing: bool,
     #[serde(default)]
     pub original_path: Option<String>,
@@ -105,11 +114,11 @@ pub struct Reaction {
     #[serde(default)]
     pub emoji: Option<String>,
     /// Empty when imsg leaves it out, so one odd reaction cannot drop the message it is on.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub sender: String,
     #[serde(default)]
     pub sender_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_from_me: bool,
 }
 
@@ -117,14 +126,14 @@ pub struct Reaction {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Status {
     pub version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub methods: Vec<String>,
     /// Ready when imsg leaves it out, as an older imsg may: its `methods` then say what it can do,
     /// and one that lacks a method must still fail the startup check.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub database: DatabaseStatus,
     /// Available when imsg leaves it out, so a missing block never starts a warm-up poll.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub contacts: ContactsStatus,
 }
 
@@ -463,5 +472,57 @@ mod tests {
     fn strips_part_prefix() {
         assert_eq!(strip_part_prefix("p:0/ABC"), "ABC");
         assert_eq!(strip_part_prefix("ABC"), "ABC");
+    }
+
+    #[test]
+    fn explicit_json_nulls_deserialize_as_default() {
+        let chat: Chat = serde_json::from_str(
+            r#"{
+                "id": 1,
+                "guid": "CHAT-1",
+                "identifier": "+15555550101",
+                "is_group": null,
+                "participants": null
+            }"#,
+        )
+        .unwrap();
+        assert!(!chat.is_group);
+        assert_eq!(chat.participants, Vec::<String>::new());
+
+        let msg: Message = serde_json::from_str(
+            r#"{
+                "id": 2,
+                "chat_id": 1,
+                "guid": "MSG-2",
+                "created_at": "2026-12-09T12:00:00.000Z",
+                "is_from_me": null,
+                "attachments": null,
+                "reactions": null,
+                "is_reaction": null
+            }"#,
+        )
+        .unwrap();
+        assert!(!msg.is_from_me);
+        assert_eq!(msg.attachments, []);
+        assert_eq!(msg.reactions, []);
+        assert!(!msg.is_reaction);
+
+        let att: Attachment = serde_json::from_str(r#"{"missing": null}"#).unwrap();
+        assert!(!att.missing);
+
+        let react: Reaction = serde_json::from_str(
+            r#"{"id": 3, "type": "like", "sender": null, "is_from_me": null}"#,
+        )
+        .unwrap();
+        assert_eq!(react.sender, "");
+        assert!(!react.is_from_me);
+
+        let status: Status = serde_json::from_str(
+            r#"{"version": "1.0", "methods": null, "database": null, "contacts": null}"#,
+        )
+        .unwrap();
+        assert_eq!(status.methods, Vec::<String>::new());
+        assert_eq!(status.database, DatabaseStatus::default());
+        assert_eq!(status.contacts, ContactsStatus::default());
     }
 }

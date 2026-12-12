@@ -34,6 +34,9 @@ const SEEN_FILE: &str = "seen.toml";
 /// How often a copy reports its progress at most. A window redraws for each report, so a copy
 /// reporting every chunk would flood it.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+/// Maximum concurrent attachment fetches so opening many files at once cannot spawn unbounded
+/// threads or ssh processes.
+const MAX_CONCURRENT_FETCHES: usize = 4;
 
 /// Inline photo preview conversion settings for a session.
 pub struct PreviewOptions {
@@ -236,7 +239,24 @@ enum Msg {
     Fetched(FetchOutcome),
     /// How converting a photo preview ended, from the converter's thread.
     Previewed(PreviewOutcome),
+    /// The background pruner removed expired or evicted files from the cache.
+    CachePruned,
     Close,
+}
+
+/// Signals a background thread to stop and joins it on drop, including during an unwind.
+struct StopOnDrop {
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The session's thread. A panic in the state or the runner still ends the session with an event,
@@ -249,26 +269,36 @@ fn run(
 ) {
     let log = options.log.clone();
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-        // The ticker and pruner stop when these senders drop, on the way out or in an unwind.
-        let (_stop_ticker, stop_ticker) = mpsc::channel::<()>();
+        // The ticker and pruner stop and are joined when these guards drop, on exit or unwind.
+        let (stop_ticker_tx, stop_ticker) = mpsc::channel::<()>();
         let tick = options.timing.tick;
         let ticks = inbox.clone();
-        thread::spawn(move || tick_every(tick, &ticks, &stop_ticker));
+        let _ticker = StopOnDrop {
+            stop: Some(stop_ticker_tx),
+            thread: Some(thread::spawn(move || {
+                tick_every(tick, &ticks, &stop_ticker);
+            })),
+        };
 
-        let (_stop_pruner, stop_pruner) = mpsc::channel::<()>();
+        let (stop_pruner_tx, stop_pruner) = mpsc::channel::<()>();
         let prune_interval = options.timing.prune_interval;
         let cache_dir = options.cache_dir.clone();
         let cache_config = options.cache.clone();
         let prune_log = log.clone();
-        thread::spawn(move || {
-            prune_every(
-                &cache_dir,
-                &cache_config,
-                prune_interval,
-                prune_log.as_ref(),
-                &stop_pruner,
-            );
-        });
+        let prune_inbox = inbox.clone();
+        let _pruner = StopOnDrop {
+            stop: Some(stop_pruner_tx),
+            thread: Some(thread::spawn(move || {
+                prune_every(
+                    &cache_dir,
+                    &cache_config,
+                    prune_interval,
+                    prune_log.as_ref(),
+                    &prune_inbox,
+                    &stop_pruner,
+                );
+            })),
+        };
 
         let mut core = Core::new(options, inbox, events.clone());
         core.start();
@@ -321,6 +351,7 @@ fn prune_every(
     config: &CacheConfig,
     period: Duration,
     log: Option<&ProtocolLog>,
+    inbox: &Sender<Msg>,
     stop: &Receiver<()>,
 ) {
     loop {
@@ -335,6 +366,9 @@ fn prune_every(
                 report.dirs_removed,
             ),
         );
+        if report.expired_removed > 0 || report.evicted_removed > 0 {
+            let _ = inbox.send(Msg::CachePruned);
+        }
         if stop.recv_timeout(period) != Err(RecvTimeoutError::Timeout) {
             return;
         }
@@ -366,8 +400,11 @@ struct Core {
     /// Threads closing links the session let go of.
     closing: Vec<JoinHandle<()>>,
     seen_path: PathBuf,
-    /// The seen file's modification time when it was last read, or why it could not be.
-    seen_stamp: Result<SystemTime, io::ErrorKind>,
+    /// The seen file's metadata stamp when it was last read, or why it could not be.
+    seen_stamp: Result<FileStamp, io::ErrorKind>,
+    /// Concurrent attachment fetch count and waiting queue.
+    fetches_in_flight: usize,
+    fetch_queue: VecDeque<FetchJob>,
     /// Inputs that carrying out effects gave rise to, handled before the next message.
     follow_ups: VecDeque<Input>,
 }
@@ -421,6 +458,8 @@ impl Core {
             closing: Vec::new(),
             seen_path,
             seen_stamp,
+            fetches_in_flight: 0,
+            fetch_queue: VecDeque::new(),
             follow_ups: VecDeque::new(),
         }
     }
@@ -435,7 +474,17 @@ impl Core {
     fn receive(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Close => return false,
-            Msg::Action(action) => self.feed(Input::Action(action)),
+            Msg::Action(action) => {
+                if let Action::LoadPreview { message_id, index } = action
+                    && self
+                        .state
+                        .ready_preview_path(message_id, index)
+                        .is_some_and(|path| !path.is_file())
+                {
+                    self.feed(Input::PreviewsEvicted(vec![(message_id, index)]));
+                }
+                self.feed(Input::Action(action));
+            }
             Msg::Link { generation, event } => {
                 if generation != self.generation {
                     return true;
@@ -462,8 +511,24 @@ impl Core {
                 index,
                 done,
             }),
-            Msg::Fetched(outcome) => self.feed(Input::Fetch(outcome)),
+            Msg::Fetched(outcome) => {
+                self.fetches_in_flight = self.fetches_in_flight.saturating_sub(1);
+                self.pump_fetches();
+                self.feed(Input::Fetch(outcome));
+            }
             Msg::Previewed(outcome) => self.feed(Input::Preview(outcome)),
+            Msg::CachePruned => {
+                let evicted: Vec<(i64, usize)> = self
+                    .state
+                    .ready_preview_paths()
+                    .into_iter()
+                    .filter(|(_, path)| !path.is_file())
+                    .map(|(key, _)| key)
+                    .collect();
+                if !evicted.is_empty() {
+                    self.feed(Input::PreviewsEvicted(evicted));
+                }
+            }
         }
         true
     }
@@ -601,17 +666,11 @@ impl Core {
         });
     }
 
-    /// Copies an attachment on a thread of its own, since a large file takes as long as the
-    /// network does. The thread is not joined when the session closes: ssh's timeouts end a copy
-    /// from a Mac that stopped answering, and its outcome then finds no session to tell.
+    /// Copies an attachment on a thread of its own, bounded to `MAX_CONCURRENT_FETCHES` in flight
+    /// at once. The thread is not joined when the session closes: ssh's timeouts end a copy from a
+    /// Mac that stopped answering, and its outcome then finds no session to tell.
     fn fetch(&mut self, job: FetchJob) {
-        let FetchJob {
-            message_id,
-            index,
-            remote,
-            dest,
-        } = job;
-        let outcome = |result| {
+        let outcome = |message_id, index, result| {
             Input::Fetch(FetchOutcome {
                 message_id,
                 index,
@@ -620,18 +679,47 @@ impl Core {
         };
         // A copy is renamed into place only once whole, so a file there is one an earlier open
         // or another window finished.
-        if dest.is_file() {
-            cache::touch(&dest);
-            self.follow_ups.push_back(outcome(Ok(dest)));
+        if job.dest.is_file() {
+            cache::touch(&job.dest);
+            self.follow_ups
+                .push_back(outcome(job.message_id, job.index, Ok(job.dest)));
             return;
         }
         let Some(fetcher) = self.fetcher.clone() else {
             // The state copies only in ssh mode, which is what a fetcher stands for.
-            self.follow_ups.push_back(outcome(Err(AttachError::Fetch(
-                "nothing copies from the Mac in local mode".to_owned(),
-            ))));
+            self.follow_ups.push_back(outcome(
+                job.message_id,
+                job.index,
+                Err(AttachError::Fetch(
+                    "nothing copies from the Mac in local mode".to_owned(),
+                )),
+            ));
             return;
         };
+        if self.fetches_in_flight >= MAX_CONCURRENT_FETCHES {
+            self.fetch_queue.push_back(job);
+            return;
+        }
+        self.spawn_fetch(fetcher, job);
+    }
+
+    fn pump_fetches(&mut self) {
+        while self.fetches_in_flight < MAX_CONCURRENT_FETCHES {
+            let Some(job) = self.fetch_queue.pop_front() else {
+                break;
+            };
+            self.fetch(job);
+        }
+    }
+
+    fn spawn_fetch(&mut self, fetcher: Arc<dyn Fetcher>, job: FetchJob) {
+        let FetchJob {
+            message_id,
+            index,
+            remote,
+            dest,
+        } = job;
+        self.fetches_in_flight += 1;
         let inbox = self.inbox.clone();
         let log = self.log.clone();
         thread::spawn(move || {
@@ -747,9 +835,29 @@ fn read_seen(path: &Path, log: Option<&ProtocolLog>) -> Option<SeenMap> {
     }
 }
 
-fn stamp(path: &Path) -> Result<SystemTime, io::ErrorKind> {
+/// Metadata tuple that detects atomic rename replacements of `seen.toml` even when coarse
+/// filesystem timestamps or identical byte lengths collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn stamp(path: &Path) -> Result<FileStamp, io::ErrorKind> {
     fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
+        .and_then(|metadata| {
+            let modified = metadata.modified()?;
+            #[cfg(unix)]
+            let ino = std::os::unix::fs::MetadataExt::ino(&metadata);
+            Ok(FileStamp {
+                modified,
+                len: metadata.len(),
+                #[cfg(unix)]
+                ino,
+            })
+        })
         .map_err(|e| e.kind())
 }
 
@@ -1101,5 +1209,284 @@ mod tests {
                 result: Err(_),
             }))
         ));
+    }
+
+    #[test]
+    fn seen_stamp_detects_atomic_replace_and_size_change_with_same_mtime() {
+        use std::fs::File;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SEEN_FILE);
+        let fixed_mtime = SystemTime::now() - Duration::from_secs(60);
+
+        let mut first = SeenMap::default();
+        first.record("CHAT-1", "2026-12-09T12:00:00Z".parse().unwrap());
+        first.save(&path).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+
+        let options = SessionOptions {
+            spawner: Arc::new(FakeImsg::new()),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: None,
+            timing: Timing::default(),
+            previews: None,
+            cache: CacheConfig::default(),
+        };
+        let (inbox_tx, _inbox) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        let mut core = Core::new(options, inbox_tx, events_tx);
+        assert!(core.seen_changed().is_none());
+
+        // Atomic replace via SeenMap::save with identical byte length and identical mtime:
+        // on unix, the new inode triggers a reload.
+        let mut second = SeenMap::default();
+        second.record("CHAT-1", "2026-12-09T13:00:00Z".parse().unwrap());
+        second.save(&path).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let reloaded = core
+                .seen_changed()
+                .expect("atomic replace with same mtime and len should reload");
+            assert_eq!(
+                reloaded.get("CHAT-1"),
+                Some("2026-12-09T13:00:00Z".parse().unwrap())
+            );
+        }
+
+        // In-place length change with identical mtime also triggers a reload on every platform.
+        let mut third = second;
+        third.record("CHAT-2", "2026-12-09T14:00:00Z".parse().unwrap());
+        let text = "[seen]\n\"CHAT-1\" = \"2026-12-09T13:00:00Z\"\n\"CHAT-2\" = \"2026-12-09T14:00:00Z\"\n";
+        fs::write(&path, text).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+        let reloaded = core
+            .seen_changed()
+            .expect("size change with same mtime should reload");
+        assert_eq!(
+            reloaded.get("CHAT-2"),
+            Some("2026-12-09T14:00:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn cache_pruned_and_load_preview_evict_missing_ready_previews() {
+        use crate::session::PreviewState;
+        use crate::test_support::FakeConverter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let converter = FakeConverter::new();
+        let mut msg = json!({
+            "id": 10,
+            "chat_id": 1,
+            "guid": "MSG-0010",
+            "sender": "+15555550101",
+            "is_from_me": false,
+            "text": "",
+            "created_at": "2026-12-09T12:00:00.000Z",
+            "attachments": [{
+                "transfer_name": "pic.heic",
+                "mime_type": "image/heic",
+                "total_bytes": 500,
+                "missing": false,
+                "original_path": "/Users/example/Library/Messages/Attachments/ab/10.heic",
+            }],
+            "reactions": [],
+        });
+        let fake = FakeImsg::new()
+            .reply("status", fixture("status-ready.json"))
+            .reply("watch.subscribe", json!({"subscription": 1}))
+            .reply("chats.list", fixture("chats.json"))
+            .reply("messages.history", json!({"messages": [msg.take()]}));
+        let options = SessionOptions {
+            spawner: Arc::new(fake),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: None,
+            timing: Timing::default(),
+            previews: Some(PreviewOptions {
+                converter: Arc::new(converter.clone()),
+                prefetch_max_bytes: 1024,
+            }),
+            cache: CacheConfig::default(),
+        };
+        let (inbox_tx, inbox) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        let mut core = Core::new(options, inbox_tx, events_tx);
+        core.start();
+        // status, watch.subscribe, chats.list
+        for _ in 0..3 {
+            let m = inbox.recv_timeout(WAIT).unwrap();
+            core.receive(m);
+        }
+        core.receive(Msg::Action(Action::OpenChat { chat_id: 1 }));
+        // messages.history + Previewed
+        for _ in 0..2 {
+            let m = inbox.recv_timeout(WAIT).unwrap();
+            core.receive(m);
+        }
+        let cached_path = core
+            .state
+            .ready_preview_path(10, 0)
+            .expect("preview should be Ready")
+            .to_owned();
+        assert!(cached_path.is_file());
+        assert_eq!(converter.calls(), 1);
+
+        // Simulate cache prune evicting the preview file on disk.
+        fs::remove_file(&cached_path).unwrap();
+        core.receive(Msg::CachePruned);
+        assert!(core.state.ready_preview_path(10, 0).is_none());
+
+        // LoadPreview regenerates it.
+        core.receive(Msg::Action(Action::LoadPreview {
+            message_id: 10,
+            index: 0,
+        }));
+        let m = inbox.recv_timeout(WAIT).unwrap();
+        core.receive(m);
+        assert!(core.state.ready_preview_path(10, 0).is_some());
+        assert_eq!(converter.calls(), 2);
+
+        // Removing the file again and invoking LoadPreview directly (before CachePruned arrives)
+        // also evicts the stale Ready state and reconverts.
+        fs::remove_file(&cached_path).unwrap();
+        core.receive(Msg::Action(Action::LoadPreview {
+            message_id: 10,
+            index: 0,
+        }));
+        assert!(core.state.ready_preview_path(10, 0).is_none());
+        let m = inbox.recv_timeout(WAIT).unwrap();
+        core.receive(m);
+        assert!(core.state.ready_preview_path(10, 0).is_some());
+        assert_eq!(converter.calls(), 3);
+        let _ = PreviewState::None;
+    }
+
+    #[test]
+    fn fetch_concurrency_is_bounded_and_drains_queue() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        struct TrackingFetcher {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            completed: AtomicUsize,
+        }
+
+        impl Fetcher for TrackingFetcher {
+            fn fetch(
+                &self,
+                _remote: &str,
+                dest: &mut dyn Write,
+                _progress: &mut dyn FnMut(u64),
+            ) -> io::Result<()> {
+                let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now_active, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(30));
+                dest.write_all(b"synthetic bytes")?;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                self.completed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = Arc::new(TrackingFetcher {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+        });
+        let options = SessionOptions {
+            spawner: Arc::new(FakeImsg::new()),
+            fetcher: Some(fetcher.clone()),
+            opener: Arc::new(NoOpener),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: None,
+            timing: Timing::default(),
+            previews: None,
+            cache: CacheConfig::default(),
+        };
+        let (inbox_tx, inbox) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        let mut core = Core::new(options, inbox_tx, events_tx);
+
+        let total = MAX_CONCURRENT_FETCHES + 3;
+        for i in 0..total {
+            core.fetch(FetchJob {
+                message_id: i64::try_from(i + 1).unwrap(),
+                index: 0,
+                remote: format!("/remote/{i}.bin"),
+                dest: dir
+                    .path()
+                    .join(format!("cache/attachments/MSG-{i}-0/f.bin")),
+            });
+        }
+        assert_eq!(core.fetches_in_flight, MAX_CONCURRENT_FETCHES);
+        assert_eq!(core.fetch_queue.len(), 3);
+
+        let mut finished = 0;
+        while finished < total {
+            let msg = inbox.recv_timeout(WAIT).expect("fetch message");
+            if matches!(msg, Msg::Fetched(_)) {
+                finished += 1;
+            }
+            core.receive(msg);
+        }
+        assert_eq!(core.fetches_in_flight, 0);
+        assert!(core.fetch_queue.is_empty());
+        assert_eq!(fetcher.completed.load(Ordering::SeqCst), total);
+        let peak = fetcher.max_active.load(Ordering::SeqCst);
+        assert!(
+            peak <= MAX_CONCURRENT_FETCHES,
+            "peak concurrency {peak} exceeded {MAX_CONCURRENT_FETCHES}"
+        );
+    }
+
+    #[test]
+    fn stop_on_drop_signals_and_joins_pruner_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inbox_tx, _inbox) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::clone(&exited);
+        let cache_dir = dir.path().join("cache");
+        let guard = StopOnDrop {
+            stop: Some(stop_tx),
+            thread: Some(thread::spawn(move || {
+                prune_every(
+                    &cache_dir,
+                    &CacheConfig::default(),
+                    Duration::from_hours(1),
+                    None,
+                    &inbox_tx,
+                    &stop_rx,
+                );
+                exited_flag.store(true, Ordering::SeqCst);
+            })),
+        };
+        drop(guard);
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "pruner thread must finish before StopOnDrop returns"
+        );
     }
 }

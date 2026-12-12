@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::attach::{
-    NAME_MAX, PART_SUFFIX_MAX, check_exit, copy_from, create_private, fitted, last_line,
-    plain_name, put_in_place, unique_part_path,
+    NAME_MAX, PART_SUFFIX_MAX, check_exit, copy_from, create_private, fitted_with_suffix,
+    last_line, plain_name, put_in_place, unique_part_path,
 };
 use crate::imsg::child::{CommandSpawner, sh_quote, ssh_command};
 
@@ -87,18 +87,7 @@ fn run_quiet(command: &mut Command) -> io::Result<()> {
 pub fn preview_cache_path(cache_dir: &Path, message_guid: &str, index: usize) -> PathBuf {
     let guid = plain_name(message_guid, "message");
     let suffix = format!("-{index}.jpg");
-    let room = NAME_MAX - PART_SUFFIX_MAX;
-    let file_name = match room.checked_sub(suffix.len()) {
-        Some(stem_room) => {
-            let end = guid.floor_char_boundary(stem_room);
-            if end == 0 {
-                fitted(&format!("{guid}{suffix}"))
-            } else {
-                format!("{}{suffix}", &guid[..end])
-            }
-        }
-        None => fitted(&format!("{guid}{suffix}")),
-    };
+    let file_name = fitted_with_suffix(&guid, &suffix, NAME_MAX - PART_SUFFIX_MAX);
     cache_dir.join("previews").join(file_name)
 }
 
@@ -113,9 +102,12 @@ pub fn ssh_preview_argv(host: &str, remote: &str) -> Vec<String> {
 fn preview_command(host: &str, remote: &str) -> CommandSpawner {
     // `XXXXXX` sits at the end for macOS BSD `mktemp`, and `remote` is passed as `$1` via
     // `sh_quote` so no single quotes or expansions appear inside the inner `sh -c` body.
+    // Signal traps remove `$tmp` and exit immediately so a dropped ssh connection cannot leak
+    // temp files on the Mac.
     let script = format!(
         "sh -c 'tmp=$(mktemp \"${{TMPDIR:-/tmp}}/tapback.XXXXXX\") || exit 1; \
          trap \"rm -f -- \\\"\\$tmp\\\"\" EXIT; \
+         trap \"rm -f -- \\\"\\$tmp\\\"; exit 1\" HUP INT TERM PIPE; \
          sips -s format jpeg -s formatOptions {PREVIEW_JPEG_QUALITY} -Z {PREVIEW_MAX_PX} \"$1\" --out \"$tmp\" >/dev/null && cat -- \"$tmp\"' _ {}",
         sh_quote(remote)
     );
@@ -187,8 +179,8 @@ mod tests {
 
     use super::*;
 
-    /// The longest `.<pid>.<n>.part` a preview write can add to the cache file name.
-    const LONGEST_PART: &str = ".4294967295.18446744073709551615.part";
+    /// The longest leading `.` plus `.<pid>.<n>.part` a preview write can add to the cache file name.
+    const LONGEST_PART: &str = "..4294967295.18446744073709551615.part";
 
     fn entries(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
@@ -260,6 +252,7 @@ mod tests {
         let remote_script = argv.last().unwrap();
         let expected_script = "sh -c 'tmp=$(mktemp \"${TMPDIR:-/tmp}/tapback.XXXXXX\") || exit 1; \
             trap \"rm -f -- \\\"\\$tmp\\\"\" EXIT; \
+            trap \"rm -f -- \\\"\\$tmp\\\"; exit 1\" HUP INT TERM PIPE; \
             sips -s format jpeg -s formatOptions 80 -Z 1024 \"$1\" --out \"$tmp\" >/dev/null && cat -- \"$tmp\"' \
             _ '/Users/example/Library/Messages/Attachments/ab/it'\\''s $HOME \"a\"\nb.heic'";
         assert_eq!(remote_script, expected_script);
@@ -303,6 +296,25 @@ mod tests {
         );
         assert_eq!(output.stdout, b"synthetic jpeg");
         assert_eq!(fs::read_to_string(&recorded_src).unwrap(), remote);
+        assert_eq!(entries(&tmp_dir), Vec::<String>::new());
+
+        // Signal termination (SIGTERM) cleans up the remote temp file and aborts before `cat`.
+        fs::write(&stub_sips, "#!/bin/sh\nkill -TERM $PPID\nexit 0\n").unwrap();
+        let output = Command::new("sh")
+            .args(["-c", remote_script])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin_dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("TMPDIR", &tmp_dir)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"");
         assert_eq!(entries(&tmp_dir), Vec::<String>::new());
     }
 

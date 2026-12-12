@@ -20,7 +20,7 @@ use super::{
 use crate::attach::{AttachError, cache_path, messages_dir, validate};
 use crate::imsg::link::{LinkError, LinkEvent, LinkExit};
 use crate::imsg::types::{
-    Attachment, Chat, Message, Notification, Reaction, RpcError, SendResult, Status,
+    Attachment, Chat, Message, Mutation, Notification, Reaction, RpcError, SendResult, Status,
     strip_part_prefix,
 };
 use crate::preview::preview_cache_path;
@@ -72,6 +72,9 @@ const SSH_REFUSALS: [&str; 6] = [
 
 /// How many photo preview conversions may run concurrently in the runner.
 const MAX_CONCURRENT_PREVIEWS: usize = 2;
+/// Maximum queued background live-arrival previews so bursts of incoming photos across chats
+/// cannot grow the queue without bound.
+const MAX_QUEUED_LIVE_PREVIEWS: usize = 64;
 /// How many newest messages of an open chat are auto-prefetched when its first page loads.
 const PREFETCH_NEWEST_MESSAGES: usize = 20;
 
@@ -131,6 +134,9 @@ pub(crate) enum Input {
     },
     /// How converting an inline photo preview ended.
     Preview(PreviewOutcome),
+    /// Cached preview files that are no longer on disk (for example after a cache prune), so
+    /// clicking or revisiting them can regenerate the preview.
+    PreviewsEvicted(Vec<(i64, usize)>),
     /// The seen file changed on disk, as another window saved it; the map is what it now holds.
     SeenChanged(SeenMap),
     /// The runner could not hand the request carrying `tag` to a link, so no answer will come.
@@ -185,8 +191,13 @@ pub(crate) enum HistoryKind {
 pub(crate) enum Tag {
     Status(StatusFor),
     Subscribe,
-    ChatsList,
-    ChatsGet(i64),
+    ChatsList {
+        seq: u64,
+    },
+    ChatsGet {
+        chat_id: i64,
+        seq: u64,
+    },
     History {
         chat_id: i64,
         kind: HistoryKind,
@@ -408,9 +419,14 @@ pub(crate) struct State {
     /// The chat list last emitted, so an unchanged one is not sent again. `None` until the
     /// first, so even an empty first list reaches the window.
     shown: Option<Vec<ChatView>>,
-    /// The highest new-row id seen. A new subscription resumes after it, so no row is lost
-    /// across a reconnect.
-    max_rowid: Option<i64>,
+    /// The highest row id delivered by the global watch stream. Used for live freshness checks
+    /// and resubscription so per-chat history reads cannot advance the watch cursor past
+    /// undelivered watch rows in other chats.
+    watch_rowid: Option<i64>,
+    /// The highest row id seen in `messages.history` or `messages.after` batches. Seeds
+    /// `since_rowid` if the link reconnects before the first live watch row arrives, and anchors
+    /// new sends so already-seen historical rows cannot match as their echoes.
+    seeded_rowid: Option<i64>,
     open: Option<Open>,
     /// Chat id (and optional anchor) waiting on `chats.get` to open when absent from `chats`.
     pending_open: Option<PendingOpen>,
@@ -426,10 +442,20 @@ pub(crate) struct State {
     active_search: Option<(u64, String)>,
     /// Chats a new row named that the list does not hold, until their fetch is answered.
     held: HashMap<i64, Held>,
+    /// Monotonic counter for `chats.get` requests so stale answers are ignored.
+    chats_get_seq: u64,
+    /// Active in-flight `chats.get` per chat id -> its sequence number, preventing duplicate
+    /// fetches and letting stale responses be dropped.
+    chats_getting: HashMap<i64, u64>,
     /// How many chats have been opened, which numbers each opening.
     opened: u64,
     /// The conversation last emitted, so an unchanged one is not sent again.
     shown_conversation: Option<ConversationView>,
+    /// Monotonic counter for `chats.list` requests so out-of-order stale lists cannot overwrite
+    /// newer ones.
+    chats_list_seq: u64,
+    /// Highest `chats.list` sequence number already applied to `chats`.
+    applied_chats_list_seq: u64,
     /// `chats.list` requests not yet answered.
     lists_waiting: usize,
     /// When the chat list is fetched again; moved on whenever one is asked for.
@@ -618,6 +644,7 @@ impl PreviewQueue {
     }
 
     fn insert_auto(&mut self, item: QueuedPreview) {
+        let is_live = !item.from_open_chat && !item.clicked;
         let key = item.auto_key();
         let pos = self
             .queue
@@ -626,6 +653,59 @@ impl PreviewQueue {
         match pos {
             Some(at) => self.queue.insert(at, item),
             None => self.queue.push_back(item),
+        }
+        if is_live {
+            self.trim_live_queue();
+        }
+    }
+
+    /// Drops the oldest queued background live-arrival previews past `MAX_QUEUED_LIVE_PREVIEWS`.
+    fn trim_live_queue(&mut self) {
+        let mut live_count = self
+            .queue
+            .iter()
+            .filter(|item| !item.from_open_chat && !item.clicked)
+            .count();
+        while live_count > MAX_QUEUED_LIVE_PREVIEWS {
+            let Some(pos) = self
+                .queue
+                .iter()
+                .rposition(|item| !item.from_open_chat && !item.clicked)
+            else {
+                break;
+            };
+            if let Some(dropped) = self.queue.remove(pos) {
+                let key = (dropped.job.message_id, dropped.job.index);
+                if matches!(self.states.get(&key), Some(PreviewState::Loading)) {
+                    self.states.remove(&key);
+                }
+            }
+            live_count -= 1;
+        }
+    }
+
+    fn evict_ready(&mut self, keys: &[(i64, usize)]) {
+        for key in keys {
+            if matches!(self.states.get(key), Some(PreviewState::Ready(_))) {
+                self.states.remove(key);
+            }
+        }
+    }
+
+    fn ready_paths(&self) -> Vec<((i64, usize), PathBuf)> {
+        self.states
+            .iter()
+            .filter_map(|(&key, state)| match state {
+                PreviewState::Ready(path) => Some((key, path.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ready_path(&self, message_id: i64, index: usize) -> Option<&Path> {
+        match self.states.get(&(message_id, index)) {
+            Some(PreviewState::Ready(path)) => Some(path.as_path()),
+            _ => None,
         }
     }
 
@@ -694,7 +774,8 @@ impl State {
             chats: Vec::new(),
             names: HashMap::new(),
             shown: None,
-            max_rowid: None,
+            watch_rowid: None,
+            seeded_rowid: None,
             open: None,
             pending_open: None,
             chats_get: false,
@@ -703,8 +784,12 @@ impl State {
             search_seq: 0,
             active_search: None,
             held: HashMap::new(),
+            chats_get_seq: 0,
+            chats_getting: HashMap::new(),
             opened: 0,
             shown_conversation: None,
+            chats_list_seq: 0,
+            applied_chats_list_seq: 0,
             lists_waiting: 0,
             next_refresh: None,
             sends: Vec::new(),
@@ -716,6 +801,14 @@ impl State {
             opening: HashMap::new(),
             previews: PreviewQueue::new(config.previews),
         }
+    }
+
+    pub(crate) fn ready_preview_paths(&self) -> Vec<((i64, usize), PathBuf)> {
+        self.previews.ready_paths()
+    }
+
+    pub(crate) fn ready_preview_path(&self, message_id: i64, index: usize) -> Option<&Path> {
+        self.previews.ready_path(message_id, index)
     }
 
     /// A session's first effects: start the link and say so.
@@ -783,6 +876,7 @@ impl State {
                 result,
             } => self.attachment_opened(message_id, index, result, &mut out),
             Input::Preview(outcome) => self.previews.finish(outcome, &mut out),
+            Input::PreviewsEvicted(keys) => self.previews.evict_ready(&keys),
             Input::SeenChanged(other) => {
                 if self.seen.merge(&other) {
                     self.emit_chats(&mut out);
@@ -881,7 +975,7 @@ impl State {
             },
             at: now.wall,
             id: None,
-            after: self.max_rowid,
+            after: self.watch_rowid.max(self.seeded_rowid),
         });
         if sending {
             out.push(request(
@@ -1055,6 +1149,9 @@ impl State {
         }
         let Some((guid, attachment)) = self.open.as_ref().and_then(|open| {
             let message = open.messages.iter().find(|m| m.id == message_id)?;
+            if message.unsent {
+                return None;
+            }
             Some((
                 message.guid.clone(),
                 message.attachments.get(index)?.clone(),
@@ -1121,6 +1218,14 @@ impl State {
             result,
         } = outcome;
         if !self.opening.contains_key(&(message_id, index)) {
+            return;
+        }
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.messages.iter().any(|m| m.id == message_id && m.unsent))
+        {
+            self.opening.remove(&(message_id, index));
             return;
         }
         match result {
@@ -1224,13 +1329,7 @@ impl State {
         // imsg supports `chats.get`, which supplies the title and GUID needed to show and send.
         if self.chats_get && self.phase == Phase::Connected {
             self.pending_open = Some(PendingOpen { chat_id, anchor });
-            if !self.held.contains_key(&chat_id) {
-                out.push(request(
-                    "chats.get",
-                    Some(json!({"chat_id": chat_id})),
-                    Tag::ChatsGet(chat_id),
-                ));
-            }
+            self.request_chat_get(chat_id, out);
         } else {
             self.pending_open = None;
             out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
@@ -1484,7 +1583,7 @@ impl State {
             open.chat_id,
             open.generation,
             HistoryKind::Older,
-            Some(oldest.created_at),
+            Some(older_end(oldest.created_at)),
         ));
     }
 
@@ -1543,6 +1642,16 @@ impl State {
         let mut names_changed = false;
         for row in rows {
             names_changed |= self.learn_name(row);
+            self.seeded_rowid = self.seeded_rowid.max(Some(row.id));
+            for reaction in &row.reactions {
+                self.seeded_rowid = self.seeded_rowid.max(Some(reaction.id));
+            }
+            if row.unsent_at.is_some() || row.kind == Some(Mutation::Unsent) {
+                self.previews.drop_queued_message(row.id);
+                // Cancel any in-flight attachment open/fetch so an unsent message's file never
+                // opens.
+                self.opening.retain(|&(id, _), _| id != row.id);
+            }
         }
         self.sends
             .retain(|send| send.id.is_none_or(|id| rows.iter().all(|row| row.id != id)));
@@ -1572,7 +1681,7 @@ impl State {
             _ => None,
         });
         let Some(entries) = entries else {
-            self.history_failed(kind, now, out);
+            self.history_failed(kind);
             return;
         };
         let full = entries.len() >= HISTORY_LIMIT;
@@ -1670,8 +1779,7 @@ impl State {
         }
     }
 
-    fn history_failed(&mut self, kind: HistoryKind, now: Now, out: &mut Vec<Effect>) {
-        let mut start_newer = false;
+    fn history_failed(&mut self, kind: HistoryKind) {
         if let Some(open) = &mut self.open {
             match kind {
                 HistoryKind::Older => open.loading_older = false,
@@ -1679,16 +1787,11 @@ impl State {
                     open.loading_newer = false;
                     open.newer_probe = None;
                 }
-                HistoryKind::AnchorRetry => {
-                    open.loaded = true;
-                    open.anchor_retrying = false;
-                    start_newer = true;
-                }
-                HistoryKind::Initial | HistoryKind::Anchor => {}
+                // Keep `loaded = false` (and `anchor_retrying` set) on failed Initial, Anchor, or
+                // AnchorRetry so a reconnect re-issues the anchor window instead of treating an
+                // empty view as loaded.
+                HistoryKind::Initial | HistoryKind::Anchor | HistoryKind::AnchorRetry => {}
             }
-        }
-        if start_newer {
-            self.load_newer(now, out);
         }
     }
 
@@ -1734,6 +1837,7 @@ impl State {
             .collect();
         let max_id_in_batch = rows.iter().map(|row| row.id).max();
         let names_changed = self.absorb_batch_meta(&rows);
+        self.seeded_rowid = self.seeded_rowid.max(next_rowid);
         let (reactions, messages): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|row| row.is_reaction);
         let Some(open) = &mut self.open else {
@@ -1930,6 +2034,9 @@ impl State {
             open.newer_probe = None;
             open.has_newer = has_newer;
         }
+        if !has_newer {
+            self.reload_open(out);
+        }
         if names_changed {
             self.emit_chats(out);
         }
@@ -2007,7 +2114,7 @@ impl State {
             Ok(_)
                 if matches!(
                     tag,
-                    Tag::ChatsList | Tag::History { .. } | Tag::After { .. }
+                    Tag::ChatsList { .. } | Tag::History { .. } | Tag::After { .. }
                 ) =>
             {
                 self.db_tries = 0;
@@ -2018,14 +2125,14 @@ impl State {
             Tag::Status(StatusFor::Startup) => self.startup_status(parse(result), now, out),
             Tag::Status(StatusFor::Contacts) => self.contacts_status(parse(result), now, out),
             Tag::Subscribe => self.subscribed(result.is_ok(), now, out),
-            Tag::ChatsList => self.chats_listed(result.as_ref().ok(), out),
+            Tag::ChatsList { seq } => self.chats_listed(seq, result.as_ref().ok(), out),
             Tag::History {
                 chat_id,
                 kind,
                 open,
             } => self.history(chat_id, kind, open, result.ok(), now, out),
             Tag::After { chat_id, open } => self.after_answered(chat_id, open, result, now, out),
-            Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, parse(result), out),
+            Tag::ChatsGet { chat_id, seq } => self.chat_fetched(chat_id, seq, parse(result), out),
             Tag::Send { local } => self.send_answered(local, result, now, out),
             Tag::Search { seq } => self.search_answered(seq, result, out),
         }
@@ -2035,7 +2142,10 @@ impl State {
     /// answer needs; false passes it on to the request's own handler.
     fn refused(&mut self, tag: Tag, code: i64, now: Now, out: &mut Vec<Effect>) -> bool {
         match (tag, code) {
-            (Tag::ChatsList | Tag::History { .. } | Tag::After { .. }, DATABASE_UNAVAILABLE) => {
+            (
+                Tag::ChatsList { .. } | Tag::History { .. } | Tag::After { .. },
+                DATABASE_UNAVAILABLE,
+            ) => {
                 // A list stays counted as waiting, so no refresh goes out on top of the retry.
                 let wait = self.database_unreadable(out);
                 self.db_retries.push((now.mono + wait, tag));
@@ -2097,7 +2207,15 @@ impl State {
         self.db_retries = waiting;
         for (_, tag) in due {
             match tag {
-                Tag::ChatsList => self.ask_for_list(now, out),
+                Tag::ChatsList { seq } => {
+                    if seq < self.chats_list_seq {
+                        // A newer list request superseded this retry; drop the stale count.
+                        self.lists_waiting = self.lists_waiting.saturating_sub(1);
+                        self.finish_contacts_refresh(out);
+                    } else {
+                        self.ask_for_list(seq, now, out);
+                    }
+                }
                 Tag::History {
                     chat_id,
                     kind,
@@ -2153,7 +2271,7 @@ impl State {
                 let Some(oldest) = open.messages.first() else {
                     return;
                 };
-                Some(oldest.created_at)
+                Some(older_end(oldest.created_at))
             }
             HistoryKind::Anchor => {
                 let Some((_, at)) = open.anchor else {
@@ -2207,14 +2325,14 @@ impl State {
             Tag::Status(StatusFor::Startup) => self.startup_status(None, now, out),
             Tag::Status(StatusFor::Contacts) => self.contacts_status(None, now, out),
             Tag::Subscribe => self.subscribed(false, now, out),
-            Tag::ChatsList => self.chats_listed(None, out),
+            Tag::ChatsList { seq } => self.chats_listed(seq, None, out),
             Tag::History {
                 chat_id,
                 kind,
                 open,
             } => self.history(chat_id, kind, open, None, now, out),
             Tag::After { chat_id, open } => self.clear_loading_newer(chat_id, open),
-            Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, None, out),
+            Tag::ChatsGet { chat_id, seq } => self.chat_fetched(chat_id, seq, None, out),
             Tag::Send { local } => self.send_not_taken(local, now, out),
             Tag::Search { seq } => self.search_not_sent(seq, out),
         }
@@ -2335,8 +2453,14 @@ impl State {
         }
     }
 
-    fn chats_listed(&mut self, result: Option<&Value>, out: &mut Vec<Effect>) {
+    fn chats_listed(&mut self, seq: u64, result: Option<&Value>, out: &mut Vec<Effect>) {
         self.lists_waiting = self.lists_waiting.saturating_sub(1);
+        // Drop responses older than a list already applied so out-of-order replies cannot revert
+        // contact names or newer chat ordering.
+        if seq <= self.applied_chats_list_seq {
+            self.finish_contacts_refresh(out);
+            return;
+        }
         // Without `chats.get` the list is what answers for a chat named by a new row; one that
         // is still missing, or a list that failed, must not leave the chat unasked for.
         if !self.chats_get {
@@ -2350,6 +2474,7 @@ impl State {
             self.finish_contacts_refresh(out);
             return;
         };
+        self.applied_chats_list_seq = seq;
         // Chat by chat, so one that does not parse cannot hide the rest.
         let chats: Vec<Chat> = entries
             .iter()
@@ -2456,8 +2581,10 @@ impl State {
     /// An edit or unsend replaces the loaded row. It is not a new row, so it moves neither the
     /// cursor nor the chat's time.
     fn mutate(&mut self, row: Message) {
-        if row.unsent_at.is_some() {
+        if row.unsent_at.is_some() || row.kind == Some(Mutation::Unsent) {
             self.previews.drop_queued_message(row.id);
+            // Cancel any in-flight attachment open/fetch so an unsent message's file never opens.
+            self.opening.retain(|&(id, _), _| id != row.id);
         }
         let Some(open) = self
             .open
@@ -2482,8 +2609,8 @@ impl State {
     /// the chat list changed.
     fn add_row(&mut self, row: Message, now: Now, out: &mut Vec<Effect>) -> bool {
         // The feed delivers rows in id order, so one at or below the newest seen is a repeat.
-        let fresh = self.max_rowid < Some(row.id);
-        self.max_rowid = self.max_rowid.max(Some(row.id));
+        let fresh = self.watch_rowid < Some(row.id);
+        self.watch_rowid = self.watch_rowid.max(Some(row.id));
         if !row.is_reaction {
             self.row_for_sends(&row, fresh);
         }
@@ -2499,48 +2626,54 @@ impl State {
                 open.react(&row);
             }
         } else {
-            if self.open.as_ref().is_some_and(|open| {
+            let already_in_open = self.open.as_ref().is_some_and(|open| {
                 open.chat_id == chat_id && open.messages.iter().any(|m| m.id == row.id)
-            }) {
-                // A row seen twice, as after a resubscribe, changes nothing.
-                return false;
-            }
-            if self.previews.config.is_some() {
-                self.previews.schedule_message_auto(
-                    &PreviewMessage {
-                        chat_id,
-                        id: row.id,
-                        guid: &row.guid,
-                        created_at,
-                        unsent: row.unsent_at.is_some(),
-                        attachments: &row.attachments,
-                    },
-                    self.attachments_dir.as_deref(),
-                    &self.cache_dir,
-                    false,
-                );
-                self.previews.pump(out);
-            }
-            if let Some(open) = self
-                .open
-                .as_mut()
-                .filter(|open| open.chat_id == chat_id && !open.has_newer)
-            {
-                open.messages.push(Loaded::new(row));
-                open.messages.sort_by_key(|m| (m.created_at, m.id));
+            });
+            if !already_in_open {
+                if self.previews.config.is_some() {
+                    self.previews.schedule_message_auto(
+                        &PreviewMessage {
+                            chat_id,
+                            id: row.id,
+                            guid: &row.guid,
+                            created_at,
+                            unsent: row.unsent_at.is_some() || row.kind == Some(Mutation::Unsent),
+                            attachments: &row.attachments,
+                        },
+                        self.attachments_dir.as_deref(),
+                        &self.cache_dir,
+                        false,
+                    );
+                    self.previews.pump(out);
+                }
+                if let Some(open) = self
+                    .open
+                    .as_mut()
+                    .filter(|open| open.chat_id == chat_id && !open.has_newer)
+                {
+                    open.messages.push(Loaded::new(row));
+                    open.messages.sort_by_key(|m| (m.created_at, m.id));
+                }
             }
         }
+        let count_unread = fresh && unread && !is_live_open;
         let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) else {
-            self.hold(chat_id, created_at, unread, now, out);
+            self.hold(chat_id, created_at, count_unread, now, out);
             return false;
         };
-        // Forward only: a row delivered late must not move its chat down.
+        // Forward only: a row delivered late must not move its chat down. Updating even when
+        // `already_in_open` covers history beating watch to the same row.
+        let prev_time = chat.last_message_at;
         chat.last_message_at = chat.last_message_at.max(Some(created_at));
-        if unread && !is_live_open {
+        let mut changed = chat.last_message_at != prev_time;
+        if count_unread {
             chat.unread_count = Some(chat.unread_count.unwrap_or(0) + 1);
+            changed = true;
         }
-        self.sort_chats();
-        true
+        if changed {
+            self.sort_chats();
+        }
+        changed
     }
 
     /// Notes a row of a chat the list does not hold, and asks for the chat once.
@@ -2556,23 +2689,36 @@ impl State {
         let held = self.held.entry(chat_id).or_default();
         held.newest = held.newest.max(Some(created_at));
         held.unread += u32::from(unread);
-        if !first {
-            return;
-        }
         if self.chats_get {
-            out.push(request(
-                "chats.get",
-                Some(json!({"chat_id": chat_id})),
-                Tag::ChatsGet(chat_id),
-            ));
-        } else if self.lists_waiting == 0 {
+            self.request_chat_get(chat_id, out);
+        } else if first && self.lists_waiting == 0 {
             self.list_chats(now, out);
         }
     }
 
+    /// Sends at most one in-flight `chats.get` per `chat_id`, numbered so stale answers are
+    /// ignored.
+    fn request_chat_get(&mut self, chat_id: i64, out: &mut Vec<Effect>) {
+        if self.chats_getting.contains_key(&chat_id) {
+            return;
+        }
+        self.chats_get_seq = self.chats_get_seq.wrapping_add(1);
+        let seq = self.chats_get_seq;
+        self.chats_getting.insert(chat_id, seq);
+        out.push(request(
+            "chats.get",
+            Some(json!({"chat_id": chat_id})),
+            Tag::ChatsGet { chat_id, seq },
+        ));
+    }
+
     /// The answer to `chats.get`. `chats.get` carries no time or unread count, so the rows held
     /// while it was out supply them; when requested by `open_chat`, opens the chat directly.
-    fn chat_fetched(&mut self, chat_id: i64, chat: Option<Chat>, out: &mut Vec<Effect>) {
+    fn chat_fetched(&mut self, chat_id: i64, seq: u64, chat: Option<Chat>, out: &mut Vec<Effect>) {
+        if self.chats_getting.get(&chat_id) != Some(&seq) {
+            return;
+        }
+        self.chats_getting.remove(&chat_id);
         let held = self.held.remove(&chat_id);
         let opening = self
             .pending_open
@@ -2664,24 +2810,28 @@ impl State {
 
     /// Asks for the chat list and moves the next refresh a full period on.
     fn list_chats(&mut self, now: Now, out: &mut Vec<Effect>) {
+        self.chats_list_seq = self.chats_list_seq.wrapping_add(1);
+        let seq = self.chats_list_seq;
         self.lists_waiting += 1;
-        self.ask_for_list(now, out);
+        self.ask_for_list(seq, now, out);
     }
 
     /// `list_chats` for a list already counted as waiting.
-    fn ask_for_list(&mut self, now: Now, out: &mut Vec<Effect>) {
+    fn ask_for_list(&mut self, seq: u64, now: Now, out: &mut Vec<Effect>) {
         self.next_refresh = Some(now.mono + self.timing.chats_refresh);
         out.push(request(
             "chats.list",
             Some(json!({"limit": CHATS_LIMIT})),
-            Tag::ChatsList,
+            Tag::ChatsList { seq },
         ));
     }
 
     fn subscribe_params(&self) -> Value {
         let mut params = json!({"attachments": true, "include_reactions": true});
-        // Left out until a row is known, which subscribes at the current tail.
-        if let Some(rowid) = self.max_rowid {
+        // Prefer the global watch cursor once watch has delivered a row so out-of-band per-chat
+        // history reads cannot skip undelivered watch rows in other chats; fall back to the
+        // history-seeded rowid before the first watch row arrives.
+        if let Some(rowid) = self.watch_rowid.or(self.seeded_rowid) {
             params["since_rowid"] = rowid.into();
         }
         params
@@ -2778,11 +2928,13 @@ impl State {
         self.lists_waiting = 0;
         self.next_refresh = None;
         self.held.clear();
+        self.chats_getting.clear();
     }
 }
 
 impl Loaded {
     fn new(message: Message) -> Self {
+        let unsent = message.unsent_at.is_some() || message.kind == Some(Mutation::Unsent);
         let sender = if message.is_from_me {
             None
         } else {
@@ -2796,12 +2948,26 @@ impl Loaded {
             created_at: message.created_at,
             from_me: message.is_from_me,
             sender,
-            text: clean_text(message.text.as_deref()),
-            unsent: message.unsent_at.is_some(),
+            // An unsent message keeps neither its text, reactions, nor attachments so withdrawn
+            // content cannot stay visible or openable.
+            text: if unsent {
+                String::new()
+            } else {
+                clean_text(message.text.as_deref())
+            },
+            unsent,
             edited: message.edited_at.is_some(),
             reply_to: message.reply_to_guid,
-            reactions: message.reactions.iter().map(ReactionEntry::new).collect(),
-            attachments: message.attachments,
+            reactions: if unsent {
+                Vec::new()
+            } else {
+                message.reactions.iter().map(ReactionEntry::new).collect()
+            },
+            attachments: if unsent {
+                Vec::new()
+            } else {
+                message.attachments
+            },
         }
     }
 
@@ -2945,8 +3111,9 @@ impl Open {
             .or_else(|| self.anchor.map(|(id, at)| (at, id)))
     }
 
-    /// Applies a reaction row to the message it answers, if that message is loaded. Adding one
-    /// already there, or removing one that is not, changes nothing.
+    /// Applies a reaction row to the message it answers, if that message is loaded. Each reactor
+    /// holds at most one active tapback on a message, so adding a different kind replaces their
+    /// previous reaction; adding one already there, or removing one that is not, changes nothing.
     fn react(&mut self, row: &Message) {
         let Some(target) = row.reacted_to_guid.as_deref().map(strip_part_prefix) else {
             return;
@@ -2954,6 +3121,9 @@ impl Open {
         let Some(message) = self.messages.iter_mut().find(|m| m.guid == target) else {
             return;
         };
+        if message.unsent {
+            return;
+        }
         let Some(kind) = reaction_kind(row.reaction_type.as_deref(), row.reaction_emoji.as_deref())
         else {
             return;
@@ -2962,13 +3132,18 @@ impl Open {
             kind,
             reactor: reactor(row.is_from_me, row.sender.as_deref().unwrap_or_default()),
         };
-        let at = message.reactions.iter().position(|known| *known == entry);
-        match (row.is_reaction_add != Some(false), at) {
-            (true, None) => message.reactions.push(entry),
-            (false, Some(at)) => {
-                message.reactions.remove(at);
+        if row.is_reaction_add != Some(false) {
+            if message.reactions.contains(&entry) {
+                return;
             }
-            _ => {}
+            if !entry.reactor.is_empty() {
+                message
+                    .reactions
+                    .retain(|known| known.reactor != entry.reactor);
+            }
+            message.reactions.push(entry);
+        } else if let Some(at) = message.reactions.iter().position(|known| *known == entry) {
+            message.reactions.remove(at);
         }
     }
 }
@@ -3097,6 +3272,12 @@ fn anchor_end(at: Timestamp) -> Timestamp {
 }
 
 fn anchor_retry_end(at: Timestamp) -> Timestamp {
+    at.checked_add(Duration::from_millis(1)).unwrap_or(at)
+}
+
+/// Pads `LoadOlder`'s `end` by 1 ms so `.3` formatting truncation and exclusive `< end` server
+/// filters cannot skip sibling messages at the oldest loaded timestamp.
+fn older_end(at: Timestamp) -> Timestamp {
     at.checked_add(Duration::from_millis(1)).unwrap_or(at)
 }
 
@@ -3356,6 +3537,11 @@ pub(crate) fn chat_title(chat: &Chat, names: &HashMap<String, String>) -> String
             .collect::<Vec<_>>()
             .join(", ");
     }
+    if !chat.is_group
+        && let Some(name) = names.get(&chat.identifier)
+    {
+        return name.clone();
+    }
     chat.identifier.clone()
 }
 
@@ -3417,6 +3603,26 @@ mod tests {
         fn tag(&self, chat_id: i64, older: bool) -> Tag {
             let open = self.state.open.as_ref().map_or(0, |open| open.generation);
             history_tag(chat_id, older, open)
+        }
+
+        /// The tag of the latest `chats.list` request issued by this state.
+        fn list_tag(&self) -> Tag {
+            Tag::ChatsList {
+                seq: self.state.chats_list_seq,
+            }
+        }
+
+        /// The tag of the latest `chats.get` request for `chat_id`.
+        fn get_tag(&self, chat_id: i64) -> Tag {
+            Tag::ChatsGet {
+                chat_id,
+                seq: self
+                    .state
+                    .chats_getting
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or(self.state.chats_get_seq),
+            }
         }
 
         fn now(&self) -> Now {
@@ -3617,7 +3823,7 @@ mod tests {
                 ("chats.list", Some(list_params()))
             ]
         );
-        assert_eq!(tags(&effects), [Tag::Subscribe, Tag::ChatsList]);
+        assert_eq!(tags(&effects), [Tag::Subscribe, run.list_tag()]);
         // Connected waits for the watch feed: until it answers, no new message can arrive.
         assert!(events(&effects).is_empty(), "{effects:?}");
 
@@ -3671,10 +3877,10 @@ mod tests {
 
         let mut run = Run::new();
         let mut effects = run.connect(status);
-        effects.extend(run.answer(Tag::ChatsList, chats()));
+        effects.extend(run.answer(run.list_tag(), chats()));
         effects.extend(run.ticks_until(secs(2)));
         effects.extend(run.answer(CONTACTS, ready()));
-        effects.extend(run.answer(Tag::ChatsList, chats()));
+        effects.extend(run.answer(run.list_tag(), chats()));
         effects.extend(run.ticks_until(secs(180)));
 
         let called: BTreeSet<&str> = requests(&effects).into_iter().map(|(m, _)| m).collect();
@@ -3688,7 +3894,7 @@ mod tests {
     fn contacts_warm_up_refetches_chats() {
         let mut run = Run::new();
         run.connect(pending());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         let early = run.tick_at(secs(1));
         assert!(early.is_empty(), "{early:?}");
 
@@ -3699,7 +3905,7 @@ mod tests {
         let effects = run.answer(CONTACTS, ready());
         assert_eq!(requests(&effects), [("chats.list", Some(list_params()))]);
         // Names are in, so polling stops.
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         let later = run.ticks_until(secs(30));
         assert!(later.is_empty(), "{later:?}");
     }
@@ -3708,7 +3914,7 @@ mod tests {
     fn contacts_give_up_after_a_minute() {
         let mut run = Run::new();
         run.connect(pending());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         let mut notices = Vec::new();
         let mut polls = 0;
         for s in 1..=61 {
@@ -3738,7 +3944,7 @@ mod tests {
     fn waiting_contacts_poll_is_not_repeated() {
         let mut run = Run::new();
         run.connect(pending());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         assert_eq!(tags(&run.ticks_until(secs(2))), [CONTACTS]);
         let unanswered = run.ticks_until(secs(9));
         assert!(unanswered.is_empty(), "{unanswered:?}");
@@ -3753,7 +3959,7 @@ mod tests {
         let mut run = Run::new();
         run.connect(ready());
 
-        let effects = run.answer(Tag::ChatsList, list.clone());
+        let effects = run.answer(run.list_tag(), list.clone());
         let emitted = events(&effects);
         let [Event::Chats(views)] = &emitted[..] else {
             panic!("no chat list: {effects:?}");
@@ -3773,12 +3979,14 @@ mod tests {
         let unread: Vec<bool> = views.iter().map(|v| v.unread).collect();
         assert_eq!(unread, [true, false, false, false]);
 
-        let again = run.answer(Tag::ChatsList, list.clone());
+        run.tick_at(secs(60));
+        let again = run.answer(run.list_tag(), list.clone());
         assert!(events(&again).is_empty(), "{again:?}");
 
         // Reversed, the first entry is chat 4.
+        run.tick_at(secs(120));
         list["chats"][0]["unread_count"] = json!(1);
-        let changed = run.answer(Tag::ChatsList, list);
+        let changed = run.answer(run.list_tag(), list);
         assert!(
             matches!(events(&changed)[..], [Event::Chats(_)]),
             "{changed:?}"
@@ -3794,7 +4002,7 @@ mod tests {
             .push(json!({"id": "not a number"}));
         let mut run = Run::new();
         run.connect(ready());
-        let effects = run.answer(Tag::ChatsList, list);
+        let effects = run.answer(run.list_tag(), list);
         let emitted = events(&effects);
         let [Event::Chats(views)] = &emitted[..] else {
             panic!("no chat list: {effects:?}");
@@ -3857,7 +4065,7 @@ mod tests {
     fn chats_refresh_every_minute() {
         let mut run = Run::new();
         run.connect(ready());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         let early = run.ticks_until(secs(59));
         assert!(early.is_empty(), "{early:?}");
         assert_eq!(
@@ -3867,7 +4075,7 @@ mod tests {
         // An unanswered list is not asked for again on top of itself.
         let waiting = run.ticks_until(secs(130));
         assert!(waiting.is_empty(), "{waiting:?}");
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         assert_eq!(
             requests(&run.tick_at(secs(131))),
             [("chats.list", Some(list_params()))]
@@ -3878,7 +4086,7 @@ mod tests {
     fn link_end_starts_it_again_after_backoff_start() {
         let mut run = Run::new();
         run.connect(ready());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run.at = secs(10);
         assert_eq!(run.handle(ended()), [reconnecting()]);
         let early = run.tick_at(Duration::from_millis(10_500));
@@ -4225,7 +4433,7 @@ mod tests {
     fn a_list_not_sent_does_not_hold_up_the_refresh() {
         let mut run = Run::new();
         run.connect(ready());
-        let effects = run.handle(not_sent(Tag::ChatsList));
+        let effects = run.handle(not_sent(run.list_tag()));
         assert!(effects.is_empty(), "{effects:?}");
         let early = run.ticks_until(secs(59));
         assert!(early.is_empty(), "{early:?}");
@@ -4239,7 +4447,7 @@ mod tests {
     fn a_contacts_poll_not_sent_is_asked_again() {
         let mut run = Run::new();
         run.connect(pending());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         assert_eq!(tags(&run.ticks_until(secs(2))), [CONTACTS]);
         run.handle(not_sent(CONTACTS));
         assert_eq!(tags(&run.tick_at(secs(4))), [CONTACTS]);
@@ -4249,11 +4457,11 @@ mod tests {
     fn a_chat_fetch_not_sent_drops_the_held_rows() {
         let mut run = ready_run();
         run.handle(live(incoming(9, 400, "2026-12-09T13:00:00.000Z")));
-        let effects = run.handle(not_sent(Tag::ChatsGet(9)));
+        let effects = run.handle(not_sent(run.get_tag(9)));
         assert!(effects.is_empty(), "{effects:?}");
         assert!(run.state.held.is_empty());
         let effects = run.handle(live(incoming(9, 401, "2026-12-09T13:01:00.000Z")));
-        assert_eq!(tags(&effects), [Tag::ChatsGet(9)]);
+        assert_eq!(tags(&effects), [run.get_tag(9)]);
     }
 
     #[test]
@@ -4324,7 +4532,7 @@ mod tests {
     fn ready_run() -> Run {
         let mut run = Run::new();
         run.connect(ready());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run
     }
 
@@ -4381,7 +4589,7 @@ mod tests {
         ]);
         let mut run = Run::new();
         run.connect(status);
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         let effects = run.handle(open(99));
         assert_eq!(
             effects,
@@ -4419,7 +4627,7 @@ mod tests {
             [(
                 "messages.history",
                 Some(
-                    json!({"chat_id": 1, "limit": 50, "attachments": true, "end": "2027-01-15T09:40:00.000Z"})
+                    json!({"chat_id": 1, "limit": 50, "attachments": true, "end": "2027-01-15T09:40:00.001Z"})
                 )
             )]
         );
@@ -4764,7 +4972,7 @@ mod tests {
         run.start();
         run.handle(Input::LinkStarted);
         run.answer(STARTUP, ready());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run.handle(open(1));
         let early = conversation(&run.answer(run.tag(1, false), page(1..3))).unwrap();
         assert!(!early.can_send, "not connected yet");
@@ -4783,7 +4991,7 @@ mod tests {
     fn unchanged_conversation_is_not_sent_again() {
         let mut run = ready_run();
         opened(&mut run, 1, page(1..3));
-        let again = run.answer(Tag::ChatsList, chats());
+        let again = run.answer(run.list_tag(), chats());
         assert!(events(&again).is_empty(), "{again:?}");
         let ticks = run.ticks_until(secs(5));
         assert!(ticks.is_empty(), "{ticks:?}");
@@ -4804,7 +5012,7 @@ mod tests {
     fn contacts_ready_reloads_open_chat() {
         let mut run = Run::new();
         run.connect(pending());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run.handle(open(1));
         run.answer(run.tag(1, false), page(1..3));
         run.tick_at(secs(2));
@@ -4836,7 +5044,7 @@ mod tests {
     fn contacts_ready_without_an_open_chat_asks_only_for_the_list() {
         let mut run = Run::new();
         run.connect(pending());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run.tick_at(secs(2));
         let effects = run.answer(CONTACTS, ready());
         assert_eq!(requests(&effects), [("chats.list", Some(list_params()))]);
@@ -4903,7 +5111,7 @@ mod tests {
         let view = conversation(&effects).expect("no conversation");
         assert_eq!(ids(&view), [101, 102, 103, 301]);
         assert_eq!(view.messages[3].body, Body::Text("Running late".to_owned()));
-        assert_eq!(run.state.max_rowid, Some(301));
+        assert_eq!(run.state.watch_rowid, Some(301));
     }
 
     #[test]
@@ -4917,7 +5125,7 @@ mod tests {
             Some(at_time("2026-12-09T13:00:00Z"))
         );
         assert!(list[0].unread, "an incoming unread row in a closed chat");
-        assert_eq!(run.state.max_rowid, Some(400));
+        assert_eq!(run.state.watch_rowid, Some(400));
     }
 
     #[test]
@@ -4958,7 +5166,7 @@ mod tests {
         run.handle(notify(&fixture("notify-new.json")));
         let effects = run.handle(notify(&fixture("notify-new.json")));
         assert!(effects.is_empty(), "{effects:?}");
-        assert_eq!(run.state.max_rowid, Some(301));
+        assert_eq!(run.state.watch_rowid, Some(301));
     }
 
     #[test]
@@ -5019,7 +5227,7 @@ mod tests {
         let before = run.state.chats.clone();
         run.handle(notify(&fixture("notify-edited.json")));
         run.handle(notify(&fixture("notify-unsent.json")));
-        assert_eq!(run.state.max_rowid, Some(500));
+        assert_eq!(run.state.watch_rowid, Some(500));
         assert_eq!(run.state.chats, before);
     }
 
@@ -5057,7 +5265,7 @@ mod tests {
         run.handle(notify(&remove));
         let effects = run.handle(notify(&remove));
         assert!(conversation(&effects).is_none());
-        assert_eq!(run.state.max_rowid, Some(304));
+        assert_eq!(run.state.watch_rowid, Some(304));
     }
 
     #[test]
@@ -5069,7 +5277,7 @@ mod tests {
             list[0].last_message_at,
             Some(at_time("2026-12-09T13:05:00Z"))
         );
-        assert_eq!(run.state.max_rowid, Some(302));
+        assert_eq!(run.state.watch_rowid, Some(302));
     }
 
     #[test]
@@ -5121,7 +5329,7 @@ mod tests {
             requests(&effects),
             [("chats.get", Some(json!({"chat_id": 9})))]
         );
-        assert_eq!(tags(&effects), [Tag::ChatsGet(9)]);
+        assert_eq!(tags(&effects), [run.get_tag(9)]);
 
         // One request while it is pending; the rows are held.
         let mut read = incoming(9, 401, "2026-12-09T13:02:00.000Z");
@@ -5134,7 +5342,7 @@ mod tests {
         assert!(effects.is_empty(), "{effects:?}");
 
         let reply = fixture("chats-get.json");
-        let list = chat_list(&run.answer(Tag::ChatsGet(9), reply)).expect("no chat list");
+        let list = chat_list(&run.answer(run.get_tag(9), reply)).expect("no chat list");
         assert_eq!(list_ids(&list), [9, 1, 2, 3, 4]);
         assert_eq!(
             list[0].last_message_at,
@@ -5152,7 +5360,7 @@ mod tests {
         let reply = json!({
             "id": 9, "identifier": "+15555550104", "guid": "G9", "is_group": false,
         });
-        run.answer(Tag::ChatsGet(9), reply);
+        run.answer(run.get_tag(9), reply);
         let chat = run.state.chats.iter().find(|chat| chat.id == 9).unwrap();
         assert_eq!(chat.unread_count, Some(2));
     }
@@ -5161,22 +5369,23 @@ mod tests {
     fn failed_fetch_drops_the_held_rows() {
         let mut run = ready_run();
         run.handle(live(incoming(9, 400, "2026-12-09T13:00:00.000Z")));
-        let effects = run.refuse(Tag::ChatsGet(9));
+        let effects = run.refuse(run.get_tag(9));
         assert!(chat_list(&effects).is_none());
         assert!(run.state.held.is_empty());
         // The next row for it asks again.
         let effects = run.handle(live(incoming(9, 401, "2026-12-09T13:01:00.000Z")));
-        assert_eq!(tags(&effects), [Tag::ChatsGet(9)]);
+        assert_eq!(tags(&effects), [run.get_tag(9)]);
     }
 
     #[test]
     fn fetched_chat_already_listed_is_not_inserted_twice() {
         let mut run = ready_run();
         run.handle(live(incoming(9, 400, "2026-12-09T13:00:00.000Z")));
+        run.tick_at(secs(60));
         let listed = json!({"chats": [{"id": 9, "identifier": "x", "guid": "G9"}]});
-        run.answer(Tag::ChatsList, listed);
+        run.answer(run.list_tag(), listed);
         let reply = json!({"id": 9, "identifier": "x", "guid": "G9"});
-        run.answer(Tag::ChatsGet(9), reply);
+        run.answer(run.get_tag(9), reply);
         assert_eq!(run.state.chats.len(), 1);
     }
 
@@ -5192,7 +5401,7 @@ mod tests {
         ]);
         let mut run = Run::new();
         run.connect(status);
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
 
         let effects = run.handle(live(incoming(9, 400, "2026-12-09T13:00:00.000Z")));
         assert_eq!(requests(&effects), [("chats.list", Some(list_params()))]);
@@ -5201,7 +5410,7 @@ mod tests {
         assert!(requests(&effects).is_empty(), "{effects:?}");
 
         // Its answer brings the chats, so nothing is held after it.
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         assert!(run.state.held.is_empty());
     }
 
@@ -5303,7 +5512,7 @@ mod tests {
         run.connect(ready());
         // The link stays: the same imsg answers once the database can be read.
         assert_eq!(
-            run.answer_error(Tag::ChatsList, database_unavailable()),
+            run.answer_error(run.list_tag(), database_unavailable()),
             [database_notice()]
         );
         let early = run.tick_at(Duration::from_millis(500));
@@ -5314,15 +5523,15 @@ mod tests {
         );
 
         // Told once while it lasts, and each retry waits twice as long.
-        let again = run.answer_error(Tag::ChatsList, database_unavailable());
+        let again = run.answer_error(run.list_tag(), database_unavailable());
         assert!(again.is_empty(), "{again:?}");
         let early = run.ticks_until(secs(2));
         assert!(early.is_empty(), "{early:?}");
-        assert_eq!(tags(&run.tick_at(secs(3))), [Tag::ChatsList]);
+        assert_eq!(tags(&run.tick_at(secs(3))), [run.list_tag()]);
 
         // A success ends it, so the next failure is told again and waits the least. A history
         // page is asked for again the same way.
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run.handle(open(1));
         assert_eq!(
             run.answer_error(run.tag(1, false), database_unavailable()),
@@ -5421,11 +5630,11 @@ mod tests {
         let mut run = Run::new();
         run.connect(ready());
         assert_eq!(
-            run.answer_error(Tag::ChatsList, database_unavailable()),
+            run.answer_error(run.list_tag(), database_unavailable()),
             [database_notice()]
         );
-        assert_eq!(tags(&run.tick_at(secs(1))), [Tag::ChatsList]);
-        let again = run.answer_error(Tag::ChatsList, database_unavailable());
+        assert_eq!(tags(&run.tick_at(secs(1))), [run.list_tag()]);
+        let again = run.answer_error(run.list_tag(), database_unavailable());
         assert!(again.is_empty(), "{again:?}");
 
         // The link drops before the database is back. A window may take a connected link as a
@@ -5434,10 +5643,10 @@ mod tests {
         assert_eq!(run.ticks_until(secs(2)), [Effect::StartLink]);
         link_up(&mut run);
         assert_eq!(
-            run.answer_error(Tag::ChatsList, database_unavailable()),
+            run.answer_error(run.list_tag(), database_unavailable()),
             [database_notice()]
         );
-        assert_eq!(tags(&run.tick_at(secs(3))), [Tag::ChatsList]);
+        assert_eq!(tags(&run.tick_at(secs(3))), [run.list_tag()]);
 
         // The same for a startup status that finds the database down.
         run.handle(ended());
@@ -5454,7 +5663,7 @@ mod tests {
         run.answer(STARTUP, ready());
         // imsg answers out of order: the list's refusal comes before the subscription's answer.
         assert_eq!(
-            run.answer_error(Tag::ChatsList, database_unavailable()),
+            run.answer_error(run.list_tag(), database_unavailable()),
             [database_notice()]
         );
         assert_eq!(
@@ -5462,9 +5671,9 @@ mod tests {
             [Effect::Emit(Event::Link(LinkState::Connected))]
         );
         // A window clears the notice when the link connects, so the next refusal tells it again.
-        assert_eq!(tags(&run.tick_at(secs(1))), [Tag::ChatsList]);
+        assert_eq!(tags(&run.tick_at(secs(1))), [run.list_tag()]);
         assert_eq!(
-            run.answer_error(Tag::ChatsList, database_unavailable()),
+            run.answer_error(run.list_tag(), database_unavailable()),
             [database_notice()]
         );
     }
@@ -5485,7 +5694,7 @@ mod tests {
     fn a_contacts_poll_answered_after_giving_up_is_taken() {
         let mut run = Run::new();
         run.connect(pending());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         assert_eq!(tags(&run.ticks_until(secs(2))), [CONTACTS]);
         // The poll is still out when the minute ends.
         let gave_up = run.ticks_until(secs(60));
@@ -5518,7 +5727,7 @@ mod tests {
         let mut run = Run::new();
         run.state.seen = known;
         run.connect(ready());
-        let list = chat_list(&run.answer(Tag::ChatsList, chats())).expect("no chat list");
+        let list = chat_list(&run.answer(run.list_tag(), chats())).expect("no chat list");
         // Chat 1 has unread messages, but none newer than what was seen.
         assert!(!list[0].unread);
         let mut newer = SeenMap::default();
@@ -6158,7 +6367,7 @@ mod tests {
     fn photo_open(remote: bool, fields: &Value) -> Run {
         let mut run = Run::with(remote);
         run.connect(ready());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         let mut page = fixture("history-direct.json");
         let photo = page["messages"][2]["attachments"][0]
             .as_object_mut()
@@ -6297,7 +6506,7 @@ mod tests {
         for remote in [false, true] {
             let mut run = Run::with(remote);
             run.connect(status.clone());
-            run.answer(Tag::ChatsList, chats());
+            run.answer(run.list_tag(), chats());
             opened(&mut run, 1, fixture("history-direct.json"));
             assert_eq!(
                 run.handle(open_attachment(103, 0)),
@@ -6378,7 +6587,7 @@ mod tests {
             wall_base: Timestamp::UNIX_EPOCH,
         };
         run.connect(ready());
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run
     }
 
@@ -6799,7 +7008,7 @@ mod tests {
             wall_base: Timestamp::UNIX_EPOCH,
         };
         no_db.connect(status);
-        no_db.answer(Tag::ChatsList, chats());
+        no_db.answer(no_db.list_tag(), chats());
         no_db.handle(open(1));
         let effects = no_db.answer(
             no_db.tag(1, false),
@@ -6916,7 +7125,7 @@ mod tests {
         }));
         let mut run = Run::new();
         run.connect(ready());
-        let effects = run.answer(Tag::ChatsList, list);
+        let effects = run.answer(run.list_tag(), list);
         let views = chat_list(&effects).expect("chat list");
         let by_id = |id: i64| views.iter().find(|c| c.id == id).unwrap();
 
@@ -6967,13 +7176,15 @@ mod tests {
             "is_group": false,
             "participants": []
         }));
-        run.answer(Tag::ChatsList, solo);
+        run.tick_at(secs(60));
+        run.answer(run.list_tag(), solo);
         let mut dm = incoming(6, 501, "2026-12-09T14:05:00.000Z");
         dm["sender"] = json!("+15555550106");
         dm["sender_name"] = json!("Taylor Example");
         let effects = run.handle(live(dm));
         let views = chat_list(&effects).expect("updated chat list with learned 1:1 name");
         let chat6 = views.iter().find(|c| c.id == 6).unwrap();
+        assert_eq!(chat6.title, "Taylor Example");
         assert!(chat6.known_contact);
         assert!(chat6.search_terms.contains("+15555550106"));
         assert!(chat6.search_terms.contains("Taylor Example"));
@@ -6989,13 +7200,13 @@ mod tests {
         run.answer(Tag::Subscribe, json!({"subscription": 1}));
         let mut initial = chats();
         initial["chats"][0]["contact_name"] = json!("");
-        run.answer(Tag::ChatsList, initial);
+        run.answer(run.list_tag(), initial);
         run.tick_at(secs(2));
         // Contacts become ready and request a fresh chats.list; ContactsLoading(false) waits for
         // that refresh so known-only lists never flash empty in between.
         let effects = run.answer(CONTACTS, ready());
         assert!(!events(&effects).contains(&&Event::ContactsLoading(false)));
-        let effects = run.answer(Tag::ChatsList, chats());
+        let effects = run.answer(run.list_tag(), chats());
         let emitted = events(&effects);
         let chats_pos = emitted
             .iter()
@@ -7280,7 +7491,7 @@ mod tests {
             requests(&effects),
             [("chats.get", Some(json!({"chat_id": 9})))]
         );
-        let effects = run.answer(Tag::ChatsGet(9), fixture("chats-get.json"));
+        let effects = run.answer(run.get_tag(9), fixture("chats-get.json"));
         assert_eq!(
             requests(&effects),
             [(
@@ -7302,18 +7513,18 @@ mod tests {
         run.handle(Input::Action(Action::CloseChat));
         let mut chat10 = fixture("chats-get.json");
         chat10["id"] = json!(10);
-        let late = run.answer(Tag::ChatsGet(10), chat10);
+        let late = run.answer(run.get_tag(10), chat10);
         assert!(late.is_empty(), "{late:?}");
 
         // RPC failure, mismatched id, or link drop while pending_open emits OpenChatFailed.
         run.handle(open(11));
         assert_eq!(
-            events(&run.refuse(Tag::ChatsGet(11))),
+            events(&run.refuse(run.get_tag(11))),
             [&Event::OpenChatFailed { chat_id: 11 }]
         );
         run.handle(open(12));
         assert_eq!(
-            events(&run.answer(Tag::ChatsGet(12), fixture("chats-get.json"))),
+            events(&run.answer(run.get_tag(12), fixture("chats-get.json"))),
             [&Event::OpenChatFailed { chat_id: 12 }]
         );
         run.handle(open(13));
@@ -7454,7 +7665,7 @@ mod tests {
 
         let mut fetched = fixture("chats-get.json");
         fetched["id"] = json!(99);
-        let effects = run.answer(Tag::ChatsGet(99), fetched);
+        let effects = run.answer(run.get_tag(99), fetched);
         assert_eq!(
             requests(&effects),
             [(
@@ -7481,7 +7692,7 @@ mod tests {
         run.handle(Input::Action(Action::CloseChat));
         let mut chat10 = fixture("chats-get.json");
         chat10["id"] = json!(10);
-        assert_eq!(run.answer(Tag::ChatsGet(10), chat10), []);
+        assert_eq!(run.answer(run.get_tag(10), chat10), []);
 
         // Disconnected or unsupported chats.get emits OpenChatFailed.
         run.handle(ended());
@@ -7739,7 +7950,7 @@ mod tests {
         // contacts_status ready does NOT reload the detached chat either.
         let mut pending_run = Run::new();
         pending_run.connect(pending());
-        pending_run.answer(Tag::ChatsList, chats());
+        pending_run.answer(pending_run.list_tag(), chats());
         pending_run.handle(open_at(1, 42, anchor_at));
         pending_run.tick_at(secs(2));
         let effects = pending_run.answer(CONTACTS, ready());
@@ -7765,7 +7976,7 @@ mod tests {
         assert!(run.state.pending_open.is_none());
         let mut chat99 = fixture("chats-get.json");
         chat99["id"] = json!(99);
-        assert_eq!(run.answer(Tag::ChatsGet(99), chat99), []);
+        assert_eq!(run.answer(run.get_tag(99), chat99), []);
         assert_eq!(
             requests(&effects),
             [(
@@ -7848,7 +8059,7 @@ mod tests {
             .push(json!("messages.after"));
         let mut run = Run::new();
         run.connect(status);
-        run.answer(Tag::ChatsList, chats());
+        run.answer(run.list_tag(), chats());
         run
     }
 
@@ -8732,7 +8943,8 @@ mod tests {
         assert!(open_state.loaded);
         assert!(!open_state.anchor_retrying);
 
-        // Non-retryable RPC error on AnchorRetry settles loaded=true and starts load_newer.
+        // Non-retryable RPC error on AnchorRetry keeps loaded=false and anchor_retrying=true so
+        // reconnect re-issues AnchorRetry instead of treating an empty view as loaded.
         let mut err_run = ready_run();
         err_run.handle(open_at(1, 42, anchor_at));
         err_run.answer(
@@ -8743,13 +8955,20 @@ mod tests {
             history_kind_tag(1, HistoryKind::AnchorRetry, 1),
             rpc_error(-32603),
         );
-        assert_eq!(tags(&failed), [history_kind_tag(1, HistoryKind::Newer, 1)]);
+        assert!(requests(&failed).is_empty(), "{failed:?}");
         let err_open = err_run.state.open.as_ref().unwrap();
-        assert!(err_open.loaded);
-        assert!(!err_open.anchor_retrying);
-        assert!(err_open.loading_newer);
+        assert!(!err_open.loaded);
+        assert!(err_open.anchor_retrying);
+        assert!(!err_open.loading_newer);
+        err_run.handle(ended());
+        err_run.ticks_until(secs(1));
+        let err_reconnect = link_up(&mut err_run);
+        assert!(
+            tags(&err_reconnect).contains(&history_kind_tag(1, HistoryKind::AnchorRetry, 1)),
+            "failed AnchorRetry should re-issue on reconnect: {err_reconnect:?}"
+        );
 
-        // not_sent on AnchorRetry also settles loaded=true and starts load_newer (messages.after).
+        // not_sent (closed link) on AnchorRetry also keeps loaded=false so reconnect recovers.
         let mut not_sent_run = ready_with_messages_after();
         not_sent_run.handle(open_at(2, 70, anchor_at));
         not_sent_run.answer(
@@ -8758,17 +8977,18 @@ mod tests {
         );
         let failed =
             not_sent_run.handle(not_sent(history_kind_tag(2, HistoryKind::AnchorRetry, 1)));
-        assert_eq!(
-            tags(&failed),
-            [Tag::After {
-                chat_id: 2,
-                open: 1
-            }]
-        );
+        assert!(requests(&failed).is_empty(), "{failed:?}");
         let ns_open = not_sent_run.state.open.as_ref().unwrap();
-        assert!(ns_open.loaded);
-        assert!(!ns_open.anchor_retrying);
-        assert!(ns_open.loading_newer);
+        assert!(!ns_open.loaded);
+        assert!(ns_open.anchor_retrying);
+        assert!(!ns_open.loading_newer);
+        not_sent_run.handle(ended());
+        not_sent_run.ticks_until(secs(1));
+        let ns_reconnect = link_up(&mut not_sent_run);
+        assert!(
+            tags(&ns_reconnect).contains(&history_kind_tag(2, HistoryKind::AnchorRetry, 1)),
+            "closed AnchorRetry should re-issue on reconnect: {ns_reconnect:?}"
+        );
     }
 
     #[test]
@@ -8777,5 +8997,779 @@ mod tests {
         run_adjacent_ms_burst(true, 1, 2);
         // 1 message at T and >=50 burst messages at T + 1 ms under exclusive filtering.
         run_adjacent_ms_burst(false, 0, 1);
+    }
+
+    #[test]
+    fn seeded_rowid_from_history_and_after_settles_maybe_sent_on_reconnect() {
+        let sent_row = json!({
+            "id": 111,
+            "chat_id": 1,
+            "guid": "MSG-0111",
+            "is_from_me": true,
+            "text": "Check in",
+            "created_at": "2026-12-09T12:35:00.000Z",
+            "attachments": [],
+            "reactions": [],
+        });
+
+        // 1. Watch replay arrives before messages.history reload.
+        let mut watch_first = direct_open();
+        assert_eq!(watch_first.state.seeded_rowid, Some(110));
+        assert_eq!(watch_first.state.watch_rowid, None);
+        watch_first.handle(say("Check in"));
+        watch_first.handle(ended());
+        watch_first.ticks_until(secs(1));
+        watch_first.handle(Input::LinkStarted);
+        let startup = watch_first.answer(STARTUP, ready());
+        assert_eq!(
+            requests(&startup)[0],
+            (
+                "watch.subscribe",
+                Some(json!({
+                    "attachments": true,
+                    "include_reactions": true,
+                    "since_rowid": 110,
+                }))
+            )
+        );
+        watch_first.answer(Tag::Subscribe, json!({"subscription": 2}));
+
+        let view = conversation(&watch_first.handle(live(sent_row.clone()))).unwrap();
+        assert!(view.messages.iter().all(|m| m.send_state.is_none()));
+        assert_eq!(
+            view.messages
+                .iter()
+                .filter(|m| m.key == MessageKey::Row(111))
+                .count(),
+            1
+        );
+        assert_eq!(watch_first.state.watch_rowid, Some(111));
+
+        let mut reloaded = fixture("history-direct.json");
+        reloaded["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(sent_row.clone());
+        let after_reload = watch_first.answer(watch_first.tag(1, false), reloaded.clone());
+        assert!(conversation(&after_reload).is_none());
+        assert_eq!(watch_first.state.seeded_rowid, Some(111));
+
+        // 2. messages.history reload beats watch replay: history does not advance watch_rowid or
+        // push echoes, so the subsequent watch replay is still fresh and settles MaybeSent cleanly.
+        let mut history_first = direct_open();
+        assert_eq!(history_first.state.seeded_rowid, Some(110));
+        assert_eq!(history_first.state.watch_rowid, None);
+        history_first.handle(say("Check in"));
+        history_first.handle(ended());
+        history_first.ticks_until(secs(1));
+        history_first.handle(Input::LinkStarted);
+        let startup = history_first.answer(STARTUP, ready());
+        assert_eq!(
+            requests(&startup)[0],
+            (
+                "watch.subscribe",
+                Some(json!({
+                    "attachments": true,
+                    "include_reactions": true,
+                    "since_rowid": 110,
+                }))
+            )
+        );
+        history_first.answer(Tag::Subscribe, json!({"subscription": 2}));
+
+        let mid = conversation(&history_first.answer(history_first.tag(1, false), reloaded))
+            .expect("history reload view");
+        assert_eq!(local_rows(&mid), [(1, SendState::MaybeSent)]);
+        assert_eq!(history_first.state.seeded_rowid, Some(111));
+        assert_eq!(history_first.state.watch_rowid, None);
+        assert!(history_first.state.echoes.is_empty());
+
+        let settled = conversation(&history_first.handle(live(sent_row))).unwrap();
+        assert!(settled.messages.iter().all(|m| m.send_state.is_none()));
+        assert_eq!(
+            settled
+                .messages
+                .iter()
+                .filter(|m| m.key == MessageKey::Row(111))
+                .count(),
+            1
+        );
+        assert_eq!(history_first.state.watch_rowid, Some(111));
+    }
+
+    #[test]
+    fn messages_after_seeds_seeded_rowid_without_moving_watch_rowid() {
+        let mut after_run = ready_with_messages_after();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        after_run.handle(open_at(1, 42, anchor_at));
+        after_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        assert_eq!(after_run.state.seeded_rowid, Some(42));
+        assert_eq!(after_run.state.watch_rowid, None);
+        after_run.answer(
+            Tag::After {
+                chat_id: 1,
+                open: 1,
+            },
+            json!({
+                "messages": [row_ts(44, at_time("2026-06-01T12:01:00.000Z"), "newer")],
+                "next_rowid": 48,
+                "has_more": true,
+            }),
+        );
+        assert_eq!(after_run.state.seeded_rowid, Some(48));
+        assert_eq!(after_run.state.watch_rowid, None);
+    }
+
+    #[test]
+    fn initial_unseeded_history_does_not_falsely_settle_pending_send() {
+        let mut run = ready_run();
+        assert_eq!(run.state.watch_rowid, None);
+        assert_eq!(run.state.seeded_rowid, None);
+        run.handle(open(1));
+        run.handle(say("Yes, noon works."));
+        run.answer_error(send_tag(1), maybe_sent());
+
+        let effects = run.answer(run.tag(1, false), fixture("history-direct.json"));
+        let view = conversation(&effects).expect("initial history view");
+        assert_eq!(local_rows(&view), [(1, SendState::MaybeSent)]);
+        assert_eq!(run.state.seeded_rowid, Some(110));
+        assert_eq!(run.state.watch_rowid, None);
+
+        let mut sending_run = ready_run();
+        sending_run.handle(open(1));
+        sending_run.handle(say("Yes, noon works."));
+        let effects = sending_run.answer(sending_run.tag(1, false), fixture("history-direct.json"));
+        let view = conversation(&effects).expect("initial history view");
+        assert_eq!(local_rows(&view), [(1, SendState::Sending)]);
+        assert!(sending_run.state.echoes.is_empty());
+    }
+
+    #[test]
+    fn history_batches_never_hide_or_falsely_settle_sends_across_anchor_or_chat_switch() {
+        // 1. jump_to_latest from an older anchor: a newer historical own row (id 120) must not
+        // hide a Sending row or falsely settle a MaybeSent row.
+        for settle_as_maybe in [false, true] {
+            let mut run = ready_run();
+            let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+            run.handle(open_at(1, 50, anchor_at));
+            run.answer(
+                history_kind_tag(1, HistoryKind::Anchor, 1),
+                json!({"messages": [row_ts(50, anchor_at, "old anchor")]}),
+            );
+            assert_eq!(run.state.seeded_rowid, Some(50));
+            assert_eq!(run.state.watch_rowid, None);
+
+            let sent = run.handle(say("Duplicate text"));
+            assert!(
+                tags(&sent).contains(&history_kind_tag(1, HistoryKind::Initial, 2)),
+                "sending while viewing an older anchor jumps to latest: {sent:?}"
+            );
+            if settle_as_maybe {
+                run.answer_error(send_tag(1), maybe_sent());
+            }
+
+            let view = conversation(&run.answer(
+                history_kind_tag(1, HistoryKind::Initial, 2),
+                json!({"messages": [own_row(120, "Duplicate text")]}),
+            ))
+            .expect("jump_to_latest initial history view");
+            let expected = if settle_as_maybe {
+                SendState::MaybeSent
+            } else {
+                SendState::Sending
+            };
+            assert_eq!(local_rows(&view), [(1, expected)]);
+            assert!(run.state.echoes.is_empty());
+            assert_eq!(run.state.seeded_rowid, Some(120));
+            assert_eq!(run.state.watch_rowid, None);
+        }
+
+        // 2. Switching from Chat 1 (id 100) to Chat 2 and sending before Chat 2's initial history
+        // arrives: Chat 2's historical own row (id 120) must not hide or falsely settle the send.
+        for settle_as_maybe in [false, true] {
+            let mut run = ready_run();
+            opened(&mut run, 1, json!({"messages": [row(100, "chat 1")]}));
+            assert_eq!(run.state.seeded_rowid, Some(100));
+
+            run.handle(open(2));
+            run.handle(say("Chat two echo"));
+            if settle_as_maybe {
+                run.answer_error(send_tag(1), maybe_sent());
+            }
+
+            let mut chat2_hist_own = own_row(120, "Chat two echo");
+            chat2_hist_own["chat_id"] = json!(2);
+            let view =
+                conversation(&run.answer(run.tag(2, false), json!({"messages": [chat2_hist_own]})))
+                    .expect("chat 2 initial history view");
+            let expected = if settle_as_maybe {
+                SendState::MaybeSent
+            } else {
+                SendState::Sending
+            };
+            assert_eq!(local_rows(&view), [(1, expected)]);
+            assert!(run.state.echoes.is_empty());
+            assert_eq!(run.state.seeded_rowid, Some(120));
+            assert_eq!(run.state.watch_rowid, None);
+        }
+    }
+
+    #[test]
+    fn out_of_band_history_does_not_advance_watch_rowid_past_other_chat() {
+        // Seed watch_rowid = 100, load higher-rowid (102) history in Chat 1, then verify:
+        // (a) reconnect before row 101 still subscribes with since_rowid = 100,
+        // (b) a subsequent watch row 101 in Chat 2 is still fresh (increments unread), and
+        // (c) a subsequent watch row 101 in Chat 2 settles a MaybeSent send in Chat 2.
+        let mut unread_run = ready_run();
+        unread_run.handle(live(incoming(1, 100, "2026-12-09T13:00:00.000Z")));
+        assert_eq!(unread_run.state.watch_rowid, Some(100));
+
+        opened(
+            &mut unread_run,
+            1,
+            json!({"messages": [row(102, "newer in chat 1")]}),
+        );
+        assert_eq!(unread_run.state.watch_rowid, Some(100));
+        assert_eq!(unread_run.state.seeded_rowid, Some(102));
+
+        let before_unread = unread_run
+            .state
+            .chats
+            .iter()
+            .find(|c| c.id == 2)
+            .unwrap()
+            .unread_count
+            .unwrap_or(0);
+        unread_run.handle(live(incoming(2, 101, "2026-12-09T13:01:00.000Z")));
+        assert_eq!(unread_run.state.watch_rowid, Some(101));
+        assert_eq!(
+            unread_run
+                .state
+                .chats
+                .iter()
+                .find(|c| c.id == 2)
+                .unwrap()
+                .unread_count,
+            Some(before_unread + 1)
+        );
+
+        // Reconnect before row 101 arrives must subscribe with since_rowid = 100, not 102, and
+        // live replay of row 101 in Chat 2 must still settle a MaybeSent send in Chat 2.
+        let mut send_run = ready_run();
+        send_run.handle(live(incoming(1, 100, "2026-12-09T13:00:00.000Z")));
+        let mut chat2_old = row(90, "earlier in chat 2");
+        chat2_old["chat_id"] = json!(2);
+        opened(&mut send_run, 2, json!({"messages": [chat2_old]}));
+        send_run.handle(say("Cross-chat pending"));
+        send_run.answer_error(send_tag(1), maybe_sent());
+
+        opened(
+            &mut send_run,
+            1,
+            json!({"messages": [row(102, "newer in chat 1")]}),
+        );
+        assert_eq!(send_run.state.watch_rowid, Some(100));
+        assert_eq!(send_run.state.seeded_rowid, Some(102));
+
+        send_run.handle(ended());
+        send_run.ticks_until(secs(1));
+        send_run.handle(Input::LinkStarted);
+        let startup = send_run.answer(STARTUP, ready());
+        assert_eq!(
+            requests(&startup)[0],
+            (
+                "watch.subscribe",
+                Some(json!({
+                    "attachments": true,
+                    "include_reactions": true,
+                    "since_rowid": 100,
+                }))
+            )
+        );
+        send_run.answer(Tag::Subscribe, json!({"subscription": 2}));
+
+        let mut chat2_echo = own_row(101, "Cross-chat pending");
+        chat2_echo["chat_id"] = json!(2);
+        send_run.handle(live(chat2_echo));
+        assert_eq!(send_run.state.watch_rowid, Some(101));
+        assert!(
+            send_run.state.sends.is_empty(),
+            "watch row 101 must settle MaybeSent send in chat 2"
+        );
+    }
+
+    #[test]
+    fn reaction_change_replaces_existing_reaction_from_same_reactor() {
+        let mut run = direct_open();
+        // Second reactor also likes MSG-0002.
+        let mut other_like = fixture("notify-reaction.json");
+        other_like["params"]["message"]["id"] = json!(302);
+        other_like["params"]["message"]["sender"] = json!("+15555550102");
+        let view = conversation(&run.handle(notify(&other_like))).unwrap();
+        assert_eq!(liked_count(&view, 1), 2);
+
+        // First reactor (+15555550101) changes like -> love: replaces their like, keeping other's.
+        let mut change = fixture("notify-reaction.json");
+        change["params"]["message"]["id"] = json!(303);
+        change["params"]["message"]["reaction_type"] = json!("love");
+        let view = conversation(&run.handle(notify(&change))).unwrap();
+        assert_eq!(liked_count(&view, 1), 1);
+        assert!(
+            view.messages[1]
+                .reactions
+                .iter()
+                .any(|r| r.kind == "love" && r.count == 1)
+        );
+
+        // Duplicate love from same reactor is a no-op.
+        let mut dup = change.clone();
+        dup["params"]["message"]["id"] = json!(304);
+        assert!(conversation(&run.handle(notify(&dup))).is_none());
+
+        // Stale removal of old kind (like) from first reactor leaves love and other's like intact.
+        let mut stale_rm = fixture("notify-reaction.json");
+        stale_rm["params"]["message"]["id"] = json!(305);
+        stale_rm["params"]["message"]["is_reaction_add"] = json!(false);
+        assert!(conversation(&run.handle(notify(&stale_rm))).is_none());
+
+        // Removal of love removes first reactor's love only.
+        let mut rm_love = change;
+        rm_love["params"]["message"]["id"] = json!(306);
+        rm_love["params"]["message"]["is_reaction_add"] = json!(false);
+        let view = conversation(&run.handle(notify(&rm_love))).unwrap();
+        assert_eq!(liked_count(&view, 1), 1);
+        assert!(!view.messages[1].reactions.iter().any(|r| r.kind == "love"));
+    }
+
+    #[test]
+    fn finish_newer_batch_reloads_open_when_reaching_live_tail() {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        set_wall(&mut run, at_time("2026-06-01T12:30:00.000Z"));
+        run.handle(open_at(1, 42, anchor_at));
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        let [newer_tag] = tags(&effects)[..] else {
+            panic!("expected newer tag: {effects:?}");
+        };
+        let tail = run.answer(
+            newer_tag,
+            json!({"messages": [row_ts(43, at_time("2026-06-01T12:10:00.000Z"), "tail")]}),
+        );
+        assert_eq!(tags(&tail), [history_kind_tag(1, HistoryKind::Initial, 1)]);
+        let view = conversation(&tail).expect("live tail view");
+        assert!(!view.has_newer);
+    }
+
+    #[test]
+    fn add_row_guards_unread_and_updates_last_message_at_after_history() {
+        // 1. History beats watch for row 301 in open chat 1: watch still advances last_message_at.
+        let mut run = ready_run();
+        let mut with_301 = fixture("history-direct.json");
+        with_301["messages"].as_array_mut().unwrap().push(json!({
+            "id": 301,
+            "chat_id": 1,
+            "guid": "MSG-0201",
+            "sender": "+15555550101",
+            "sender_name": "Alex Example",
+            "is_from_me": false,
+            "is_read": false,
+            "text": "Running late",
+            "created_at": "2026-12-09T13:00:00.000Z",
+            "attachments": [],
+            "reactions": [],
+        }));
+        opened(&mut run, 1, with_301);
+        let effects = run.handle(notify(&fixture("notify-new.json")));
+        let list = chat_list(&effects).expect("chat list should update last_message_at");
+        assert_eq!(
+            list[0].last_message_at,
+            Some(at_time("2026-12-09T13:00:00Z"))
+        );
+        // Row 301 is not duplicated in open.messages.
+        assert_eq!(run.state.open.as_ref().unwrap().messages.len(), 4);
+
+        // 2. Duplicate delivery for a closed chat does not increment unread_count twice.
+        let before = run
+            .state
+            .chats
+            .iter()
+            .find(|c| c.id == 2)
+            .unwrap()
+            .unread_count
+            .unwrap_or(0);
+        let dup_row = incoming(2, 400, "2026-12-09T13:05:00.000Z");
+        run.handle(live(dup_row.clone()));
+        assert_eq!(
+            run.state
+                .chats
+                .iter()
+                .find(|c| c.id == 2)
+                .unwrap()
+                .unread_count,
+            Some(before + 1)
+        );
+        let again = run.handle(live(dup_row));
+        assert!(chat_list(&again).is_none());
+        assert_eq!(
+            run.state
+                .chats
+                .iter()
+                .find(|c| c.id == 2)
+                .unwrap()
+                .unread_count,
+            Some(before + 1)
+        );
+
+        // 3. Unlisted chat that is currently open live passes unread=false to hold().
+        run.tick_at(secs(60));
+        run.answer(run.list_tag(), json!({"chats": []}));
+        run.handle(live(incoming(1, 401, "2026-12-09T13:10:00.000Z")));
+        assert_eq!(run.state.held.get(&1).unwrap().unread, 0);
+    }
+
+    #[test]
+    fn chats_get_deduplicates_in_flight_and_ignores_stale_responses() {
+        let mut run = ready_run();
+        let first = run.handle(open(9));
+        let first_tag = run.get_tag(9);
+        assert_eq!(tags(&first), [first_tag]);
+
+        // Repeated open and a live row for chat 9 do not spam duplicate chats.get RPCs.
+        assert_eq!(requests(&run.handle(open(9))), []);
+        assert_eq!(
+            requests(&run.handle(live(incoming(9, 400, "2026-12-09T13:00:00.000Z")))),
+            []
+        );
+
+        // A stale response with a wrong sequence number is ignored.
+        let stale = Tag::ChatsGet {
+            chat_id: 9,
+            seq: 999,
+        };
+        assert_eq!(run.refuse(stale), []);
+        assert!(run.state.pending_open.is_some());
+        assert!(run.state.held.contains_key(&9));
+
+        // The active sequence opens chat 9 and preserves the held row's metadata.
+        let effects = run.answer(first_tag, fixture("chats-get.json"));
+        assert!(chat_list(&effects).is_some());
+        assert_eq!(run.state.open.as_ref().unwrap().chat_id, 9);
+    }
+
+    #[test]
+    fn preview_queue_bounds_live_arrivals_and_evicts_pruned_ready_states() {
+        let mut run = ready_with_previews(false, 10_000);
+        // Deliver MAX_QUEUED_LIVE_PREVIEWS + 5 live photos across chats without finishing any.
+        let total = MAX_QUEUED_LIVE_PREVIEWS + 5;
+        for i in 0..total {
+            let id = i64::try_from(i + 1).unwrap();
+            let mut msg = attachment_msg(2, id, &[valid_photo_att(id, Some(500))]);
+            msg["created_at"] = json!(at(id));
+            run.handle(live(msg));
+        }
+        assert_eq!(run.state.previews.in_flight.len(), MAX_CONCURRENT_PREVIEWS);
+        assert_eq!(run.state.previews.queue.len(), MAX_QUEUED_LIVE_PREVIEWS);
+        // The oldest queued items (3..=5, since 1..=2 are in_flight) were evicted from queue/states.
+        for dropped in 3..=5 {
+            assert!(!run.state.previews.states.contains_key(&(dropped, 0)));
+        }
+        assert!(
+            run.state
+                .previews
+                .states
+                .contains_key(&(i64::try_from(total).unwrap(), 0))
+        );
+
+        // Evicting a Ready preview lets LoadPreview regenerate it.
+        let mut evict_run = ready_with_previews(false, 10_000);
+        evict_run.handle(open(1));
+        evict_run.answer(
+            evict_run.tag(1, false),
+            json!({"messages": [attachment_msg(1, 10, &[valid_photo_att(10, Some(500))])]}),
+        );
+        let ready_path = PathBuf::from("/synthetic/cache/previews/MSG-0010-0.jpg");
+        evict_run.handle(preview_done(10, 0, Ok(ready_path)));
+        assert_eq!(evict_run.handle(load_preview(10, 0)), []);
+
+        let evicted = evict_run.handle(Input::PreviewsEvicted(vec![(10, 0)]));
+        let view = conversation(&evicted).expect("conversation updates on eviction");
+        assert_eq!(*preview_of(&view, 10, 0), PreviewState::None);
+        let reloaded = evict_run.handle(load_preview(10, 0));
+        assert_eq!(convert_ids(&reloaded), [10]);
+    }
+
+    #[test]
+    fn load_older_and_db_retry_pad_end_by_1ms() {
+        let mut run = ready_run();
+        let mut rows: Vec<Value> = (1..=50)
+            .map(|i| {
+                row_ts(
+                    i,
+                    ms_after(at_time("2026-12-09T12:00:00.123Z"), i * 1_000),
+                    "m",
+                )
+            })
+            .collect();
+        // Sub-millisecond oldest row: .123900Z truncates to .123Z without +1ms padding.
+        rows[0]["created_at"] = json!("2026-12-09T12:00:00.123900Z");
+        opened(&mut run, 1, json!({"messages": rows}));
+
+        let first = run.handle(Input::Action(Action::LoadOlder));
+        assert_eq!(
+            requests(&first)[0].1.as_ref().unwrap()["end"],
+            json!("2026-12-09T12:00:00.124Z")
+        );
+
+        run.answer_error(run.tag(1, true), database_unavailable());
+        let retry = run.tick_at(secs(1));
+        assert_eq!(
+            requests(&retry)[0].1.as_ref().unwrap()["end"],
+            json!("2026-12-09T12:00:00.124Z")
+        );
+    }
+
+    #[test]
+    fn chats_list_ignores_out_of_order_stale_responses() {
+        let mut run = Run::new();
+        run.connect(pending());
+        let stale_tag = run.list_tag();
+        run.tick_at(secs(2));
+        // Contacts become ready before the startup chats.list has answered, issuing seq 2.
+        run.answer(CONTACTS, ready());
+        let fresh_tag = run.list_tag();
+        assert_ne!(stale_tag, fresh_tag);
+
+        // Fresh list (seq 2) arrives first with resolved contact names.
+        let fresh_effects = run.answer(fresh_tag, chats());
+        let views = chat_list(&fresh_effects).expect("fresh chat list");
+        assert_eq!(views[0].title, "Alex Example");
+
+        // Stale list (seq 1) arrives late without contact names and is dropped.
+        let mut stale_list = chats();
+        stale_list["chats"][0]["contact_name"] = json!("");
+        let stale_effects = run.answer(stale_tag, stale_list);
+        assert!(chat_list(&stale_effects).is_none());
+        assert_eq!(run.state.shown.as_ref().unwrap()[0].title, "Alex Example");
+    }
+
+    #[test]
+    fn unsent_message_cannot_keep_fetch_or_open_attachments() {
+        let mut run = ready_with_previews(true, 10_000);
+        let mut unsent_row = attachment_msg(1, 50, &[valid_photo_att(50, Some(500))]);
+        unsent_row["unsent_at"] = json!("2026-12-09T12:35:00.000Z");
+        let view = opened(&mut run, 1, json!({"messages": [unsent_row]}));
+        assert_eq!(view.messages[0].body, Body::Unsent);
+        assert_eq!(view.messages[0].attachments, []);
+        assert_eq!(
+            run.handle(Input::Action(Action::OpenAttachment {
+                message_id: 50,
+                index: 0,
+            })),
+            []
+        );
+        assert_eq!(run.handle(load_preview(50, 0)), []);
+
+        // If an attachment is already fetching when the message is unsent, Fetch completion must
+        // not open the file.
+        let live_att = attachment_msg(1, 51, &[valid_photo_att(51, Some(500))]);
+        run.handle(live(live_att));
+        let start_fetch = run.handle(Input::Action(Action::OpenAttachment {
+            message_id: 51,
+            index: 0,
+        }));
+        assert!(start_fetch.iter().any(|e| matches!(e, Effect::Fetch(_))));
+
+        let mut unsent_live = attachment_msg(1, 51, &[valid_photo_att(51, Some(500))]);
+        unsent_live["type"] = json!("unsent");
+        unsent_live["unsent_at"] = json!("2026-12-09T13:05:00.000Z");
+        let after_unsend = run.handle(live(unsent_live));
+        let view = conversation(&after_unsend).unwrap();
+        let msg51 = view
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Row(51))
+            .unwrap();
+        assert_eq!(msg51.body, Body::Unsent);
+        assert_eq!(msg51.attachments, []);
+
+        let after_fetch = run.handle(Input::Fetch(FetchOutcome {
+            message_id: 51,
+            index: 0,
+            result: Ok(PathBuf::from(
+                "/synthetic/cache/attachments/MSG-0051-0/photo.heic",
+            )),
+        }));
+        assert!(
+            !after_fetch.iter().any(|e| matches!(e, Effect::Open { .. })),
+            "unsent attachment must not open: {after_fetch:?}"
+        );
+    }
+
+    #[test]
+    fn unsent_row_from_history_cancels_in_flight_fetch_and_drops_queued_previews() {
+        let mut run = ready_with_previews(true, 10_000);
+        // Three photo messages: newest two (55, 54) fill the two preview slots while 53 stays
+        // queued so we can verify an unsend arriving via messages.history drops it.
+        let mut m53 = attachment_msg(1, 53, &[valid_photo_att(53, Some(500))]);
+        m53["created_at"] = json!("2026-12-09T12:00:00.000Z");
+        let mut m54 = attachment_msg(1, 54, &[valid_photo_att(54, Some(500))]);
+        m54["created_at"] = json!("2026-12-09T12:01:00.000Z");
+        let mut m55 = attachment_msg(1, 55, &[valid_photo_att(55, Some(500))]);
+        m55["created_at"] = json!("2026-12-09T12:02:00.000Z");
+        opened(
+            &mut run,
+            1,
+            json!({"messages": [m53.clone(), m54.clone(), m55.clone()]}),
+        );
+        assert!(
+            run.state
+                .previews
+                .queue
+                .iter()
+                .any(|item| item.job.message_id == 53)
+        );
+
+        let start_fetch = run.handle(Input::Action(Action::OpenAttachment {
+            message_id: 53,
+            index: 0,
+        }));
+        assert!(start_fetch.iter().any(|e| matches!(e, Effect::Fetch(_))));
+        assert!(run.state.opening.contains_key(&(53, 0)));
+
+        // Reconnect triggers a history reload where message 53 is now unsent.
+        run.handle(ended());
+        run.ticks_until(secs(1));
+        link_up(&mut run);
+        let mut unsent_53 = m53;
+        unsent_53["unsent_at"] = json!("2026-12-09T12:05:00.000Z");
+        let reloaded = run.answer(
+            run.tag(1, false),
+            json!({"messages": [unsent_53, m54, m55]}),
+        );
+        let view = conversation(&reloaded).unwrap();
+        let msg53 = view
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Row(53))
+            .unwrap();
+        assert_eq!(msg53.body, Body::Unsent);
+        assert_eq!(msg53.attachments, []);
+        assert!(
+            !run.state
+                .previews
+                .queue
+                .iter()
+                .any(|item| item.job.message_id == 53)
+        );
+        assert!(!run.state.opening.contains_key(&(53, 0)));
+
+        let after_fetch = run.handle(Input::Fetch(FetchOutcome {
+            message_id: 53,
+            index: 0,
+            result: Ok(PathBuf::from(
+                "/synthetic/cache/attachments/MSG-0053-0/photo.heic",
+            )),
+        }));
+        assert!(
+            !after_fetch.iter().any(|e| matches!(e, Effect::Open { .. })),
+            "history-unsent attachment must not open: {after_fetch:?}"
+        );
+
+        // Defense-in-depth in State::fetched: even if opening still holds an entry for a message
+        // marked unsent in the open conversation, Fetch completion clears it without opening.
+        run.state.opening.insert((53, 0), Some(500));
+        let guarded = run.handle(Input::Fetch(FetchOutcome {
+            message_id: 53,
+            index: 0,
+            result: Ok(PathBuf::from(
+                "/synthetic/cache/attachments/MSG-0053-0/photo.heic",
+            )),
+        }));
+        assert!(!guarded.iter().any(|e| matches!(e, Effect::Open { .. })));
+        assert!(!run.state.opening.contains_key(&(53, 0)));
+    }
+
+    #[test]
+    fn reaction_targeting_unsent_message_is_ignored() {
+        // 1. Live reaction targeting an unsent message is ignored.
+        let mut run = direct_open();
+        let mut unsent_102 = incoming(1, 102, "2026-12-09T12:05:00.000Z");
+        unsent_102["guid"] = json!("MSG-0002");
+        unsent_102["type"] = json!("unsent");
+        unsent_102["unsent_at"] = json!("2026-12-09T12:40:00.000Z");
+        let after_unsend = conversation(&run.handle(live(unsent_102))).unwrap();
+        let msg102 = after_unsend
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Row(102))
+            .unwrap();
+        assert_eq!(msg102.body, Body::Unsent);
+        assert_eq!(msg102.reactions, []);
+
+        let reaction_effects = run.handle(notify(&fixture("notify-reaction.json")));
+        assert!(conversation(&reaction_effects).is_none());
+        let loaded = run
+            .state
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.id == 102)
+            .unwrap();
+        assert!(loaded.unsent);
+        assert_eq!(loaded.reactions, []);
+
+        // 2. Replayed reaction via messages.after targeting an unsent message is also ignored.
+        let mut after_run = ready_with_messages_after();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        let mut anchor_unsent = row_ts(42, anchor_at, "gone");
+        anchor_unsent["guid"] = json!("MSG-0042");
+        anchor_unsent["unsent_at"] = json!("2026-06-01T12:00:30.000Z");
+        after_run.handle(open_at(1, 42, anchor_at));
+        after_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [anchor_unsent]}),
+        );
+        let replayed_reaction = json!({
+            "id": 43,
+            "chat_id": 1,
+            "guid": "R-0043",
+            "sender": "+15555550101",
+            "is_from_me": false,
+            "created_at": "2026-06-01T12:01:00.000Z",
+            "is_reaction": true,
+            "reaction_type": "love",
+            "is_reaction_add": true,
+            "reacted_to_guid": "p:0/MSG-0042",
+        });
+        after_run.answer(
+            Tag::After {
+                chat_id: 1,
+                open: 1,
+            },
+            json!({
+                "messages": [replayed_reaction],
+                "next_rowid": 43,
+                "has_more": true,
+            }),
+        );
+        let msg42 = after_run
+            .state
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.id == 42)
+            .unwrap();
+        assert!(msg42.unsent);
+        assert_eq!(msg42.reactions, []);
     }
 }
