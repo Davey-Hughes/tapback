@@ -1238,3 +1238,119 @@ fn contacts_loading_lifecycle_over_session() {
         (event == Event::ContactsLoading(false)).then_some(())
     });
 }
+
+fn synthetic_history_rows(
+    base: Timestamp,
+    ids_range: std::ops::RangeInclusive<i64>,
+) -> serde_json::Value {
+    let messages: Vec<serde_json::Value> = ids_range
+        .rev()
+        .map(|id| {
+            let ts = base
+                .checked_add(Duration::from_secs(u64::try_from(id).unwrap() * 10))
+                .unwrap();
+            json!({
+                "id": id,
+                "chat_id": 1,
+                "guid": format!("MSG-SYN-{id}"),
+                "sender": "+15555550101",
+                "is_from_me": id % 2 == 0,
+                "text": format!("synthetic message {id}"),
+                "created_at": format!("{ts:.3}"),
+            })
+        })
+        .collect();
+    json!({ "messages": messages })
+}
+
+fn msg_ids(view: &ConversationView) -> Vec<i64> {
+    view.messages
+        .iter()
+        .map(|m| match m.key {
+            MessageKey::Row(id) => id,
+            MessageKey::Local(_) => panic!("unexpected local row"),
+        })
+        .collect()
+}
+
+#[test]
+fn session_anchored_open_bidirectional_paging_and_jump_to_latest() {
+    let base = at("2025-01-01T12:00:00.000Z");
+    let anchor_at = base.checked_add(Duration::from_mins(10)).unwrap();
+
+    // 1. Anchor (50 rows: 11..=60), 2. Auto LoadNewer (50 rows: 60..=109),
+    // 3. LoadOlder (11 rows: 1..=11), 4. LoadNewer (12 rows: 109..=120),
+    // 5. JumpToLatest (3 rows: 200..=202).
+    let fake = ready_fake()
+        .reply_once("messages.history", synthetic_history_rows(base, 11..=60))
+        .reply_once("messages.history", synthetic_history_rows(base, 60..=109))
+        .reply_once("messages.history", synthetic_history_rows(base, 1..=11))
+        .reply_once("messages.history", synthetic_history_rows(base, 109..=120))
+        .reply_once("messages.history", synthetic_history_rows(base, 200..=202));
+
+    let run = Run::open(Arc::new(fake.clone()));
+    run.chats();
+
+    run.session.send(Action::OpenChatAt {
+        chat_id: 1,
+        message_id: 60,
+        at: anchor_at,
+    });
+
+    // Backward slice arrives and auto-starts forward context (loading_newer: true), then settles.
+    let loading_forward = run.conversation_where("backward anchor + auto load_newer", |view| {
+        view.chat_id == 1
+            && view.has_newer
+            && view.loading_newer
+            && view.has_older
+            && view.messages.len() == 50
+    });
+    assert_eq!(msg_ids(&loading_forward), (11..=60).collect::<Vec<_>>());
+
+    let after_initial_forward = run.conversation_where("initial forward settled", |view| {
+        view.chat_id == 1 && !view.loading_newer && view.messages.len() == 99
+    });
+    assert!(after_initial_forward.has_newer);
+    assert!(after_initial_forward.has_older);
+    assert_eq!(
+        msg_ids(&after_initial_forward),
+        (11..=109).collect::<Vec<_>>()
+    );
+
+    // Page older upward.
+    run.session.send(Action::LoadOlder);
+    let after_older = run.conversation_where("older page merged", |view| {
+        !view.loading_older && view.messages.len() == 109
+    });
+    assert!(!after_older.has_older);
+    assert!(after_older.has_newer);
+    assert_eq!(msg_ids(&after_older), (1..=109).collect::<Vec<_>>());
+
+    // Page newer downward.
+    run.session.send(Action::LoadNewer);
+    let after_newer = run.conversation_where("newer page merged", |view| {
+        !view.loading_newer && view.messages.len() == 120
+    });
+    assert!(after_newer.has_newer);
+    assert_eq!(msg_ids(&after_newer), (1..=120).collect::<Vec<_>>());
+
+    // Jump to latest live tail.
+    run.session.send(Action::JumpToLatest);
+    let live = run.conversation_where("jumped to latest live tail", |view| {
+        !view.has_newer && !view.loading_newer && view.messages.len() == 3
+    });
+    assert_eq!(msg_ids(&live), [200, 201, 202]);
+
+    let history_reqs: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|req| req["method"] == "messages.history")
+        .map(|req| req["params"].clone())
+        .collect();
+    assert_eq!(history_reqs.len(), 5, "{history_reqs:?}");
+    assert!(history_reqs[0].get("start").is_none() && history_reqs[0].get("end").is_some());
+    assert!(history_reqs[1].get("start").is_some() && history_reqs[1].get("end").is_some());
+    assert!(history_reqs[2].get("start").is_none() && history_reqs[2].get("end").is_some());
+    assert!(history_reqs[3].get("start").is_some() && history_reqs[3].get("end").is_some());
+    assert!(history_reqs[4].get("start").is_none() && history_reqs[4].get("end").is_none());
+}

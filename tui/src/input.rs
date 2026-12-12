@@ -51,6 +51,7 @@ impl App {
         let Some(conversation) = &self.conversation else {
             self.seen_newest = None;
             self.older_asked = None;
+            self.newer_asked = None;
             if !self.initial_open_attempted
                 && self.opened.is_none()
                 && let Some(chat_id) = self.selected_chat_id()
@@ -62,6 +63,10 @@ impl App {
             return Vec::new();
         };
         let mut actions = Vec::new();
+        let disconnected = matches!(
+            self.link,
+            LinkState::Reconnecting { .. } | LinkState::Failed { .. }
+        );
         // Each is asked once while its message stays on screen: every frame would otherwise
         // ask again. Leaving the screen forgets it, so scrolling away and back retries a load
         // that failed.
@@ -70,12 +75,23 @@ impl App {
             .last()
             .map(|message| message.key)
             .filter(|_| self.areas.newest_on_screen);
-        if newest.is_some() && newest != self.seen_newest {
-            actions.push(Action::Seen {
-                chat_id: conversation.chat_id,
-            });
+        if conversation.has_newer {
+            self.seen_newest = None;
+            if newest.is_none() {
+                self.newer_asked = None;
+            } else if !disconnected && newest != self.newer_asked && !conversation.loading_newer {
+                actions.push(Action::LoadNewer);
+                self.newer_asked = newest;
+            }
+        } else {
+            self.newer_asked = None;
+            if newest.is_some() && newest != self.seen_newest {
+                actions.push(Action::Seen {
+                    chat_id: conversation.chat_id,
+                });
+            }
+            self.seen_newest = newest;
         }
-        self.seen_newest = newest;
         let oldest = conversation
             .messages
             .first()
@@ -83,7 +99,8 @@ impl App {
             .filter(|_| self.areas.oldest_on_screen);
         if oldest.is_none() {
             self.older_asked = None;
-        } else if oldest != self.older_asked
+        } else if !disconnected
+            && oldest != self.older_asked
             && conversation.has_older
             && !conversation.loading_older
         {
@@ -188,6 +205,7 @@ impl App {
             (KeyCode::Down | KeyCode::Char('j'), Focus::Messages) => {
                 self.step_message_cursor(Toward::Bottom);
             }
+            (KeyCode::End, Focus::Messages) => return self.jump_to_latest_or_bottom(),
             (KeyCode::Enter, Focus::Messages) => return self.open_attachment(0),
             (KeyCode::Char(digit @ '1'..='9'), Focus::Messages) => {
                 // 1 opens the first.
@@ -203,7 +221,7 @@ impl App {
                 return self.preview_selected_chat();
             }
             (KeyCode::Char('G'), Focus::Messages) if self.vim => {
-                self.jump_messages_bottom();
+                return self.jump_to_latest_or_bottom();
             }
             (KeyCode::Char('i' | 'a'), Focus::List | Focus::Messages)
                 if self.vim && self.compose_chat().is_some() =>
@@ -343,6 +361,8 @@ impl App {
         self.message_cursor = Some(matches[next]);
         self.reveal_cursor = true;
         self.scroll_anchor = None;
+        self.pending_recenter = None;
+        self.center_cursor = false;
     }
 
     fn search_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -407,26 +427,42 @@ impl App {
                     .unwrap_or_else(|| self.search.query.text().trim().to_owned());
                 let mut actions = self.close_search();
                 self.active_message_search = (!query.is_empty()).then_some(query.clone());
-                self.pending_search_jump = Some((hit.chat_id, hit.message_id, query));
-                if self.opened == Some(hit.chat_id)
-                    && self
-                        .conversation
-                        .as_ref()
-                        .is_some_and(|c| c.chat_id == hit.chat_id && !c.messages.is_empty())
+                self.pending_search_jump = Some((hit.chat_id, hit.message_id, hit.at, query));
+                if let Some(pos) = self
+                    .visible_chats()
+                    .iter()
+                    .position(|chat| chat.id == hit.chat_id)
                 {
-                    if let Some(pos) = self
-                        .visible_chats()
-                        .iter()
-                        .position(|chat| chat.id == hit.chat_id)
-                    {
-                        self.chat_cursor = pos;
-                    }
-                    self.opened = Some(hit.chat_id);
-                    self.set_focus(Focus::Messages);
+                    self.chat_cursor = pos;
+                }
+                let loaded_in_open_chat = self.opened == Some(hit.chat_id)
+                    && self.conversation.as_ref().is_some_and(|c| {
+                        c.chat_id == hit.chat_id
+                            && c.messages
+                                .iter()
+                                .any(|m| m.key == MessageKey::Row(hit.message_id))
+                    });
+                self.initial_open_attempted = true;
+                self.opened = Some(hit.chat_id);
+                self.focus = Focus::Messages;
+                self.clear_vim_pending();
+                self.insert_undo_saved = false;
+                if loaded_in_open_chat {
+                    self.pending_recenter = None;
                     self.apply_pending_search_jump();
                     return actions;
                 }
-                actions.extend(self.open_chat_id(hit.chat_id, Focus::Messages));
+                self.message_cursor = None;
+                self.center_cursor = false;
+                self.scroll_anchor = None;
+                self.pending_recenter = None;
+                self.newer_asked = None;
+                self.older_asked = None;
+                actions.push(Action::OpenChatAt {
+                    chat_id: hit.chat_id,
+                    message_id: hit.message_id,
+                    at: hit.at,
+                });
                 actions
             }
         }
@@ -688,6 +724,10 @@ impl App {
             .conversation
             .as_ref()
             .map(|conversation| conversation.chat_id);
+        let has_newer = self
+            .conversation
+            .as_ref()
+            .is_some_and(|conversation| conversation.has_newer);
         let Some(draft) = self
             .compose_chat()
             .filter(|&chat_id| Some(chat_id) == shown)
@@ -700,6 +740,12 @@ impl App {
         // The message shows at once at the bottom, as sending.
         self.scroll_from_bottom = 0;
         self.scroll_anchor = None;
+        if has_newer {
+            self.pending_search_jump = None;
+            self.pending_recenter = None;
+            self.center_cursor = false;
+            self.newer_asked = None;
+        }
         vec![Action::SendText { text }]
     }
 
@@ -762,6 +808,13 @@ impl App {
             self.insert_undo_saved = false;
         }
         if already_open {
+            if self
+                .conversation
+                .as_ref()
+                .is_some_and(|c| c.chat_id == chat_id && c.has_newer)
+            {
+                return self.jump_to_latest();
+            }
             Vec::new()
         } else {
             vec![Action::OpenChat { chat_id }]
@@ -806,7 +859,32 @@ impl App {
         self.scroll_from_bottom = u16::MAX;
         self.reveal_cursor = true;
         self.scroll_anchor = None;
+        self.pending_recenter = None;
+        self.center_cursor = false;
         self.sync_search_match_to_cursor();
+    }
+
+    fn jump_to_latest(&mut self) -> Vec<Action> {
+        self.scroll_from_bottom = 0;
+        self.scroll_anchor = None;
+        self.message_cursor = None;
+        self.center_cursor = false;
+        self.pending_search_jump = None;
+        self.pending_recenter = None;
+        self.newer_asked = None;
+        vec![Action::JumpToLatest]
+    }
+
+    fn jump_to_latest_or_bottom(&mut self) -> Vec<Action> {
+        if self
+            .conversation
+            .as_ref()
+            .is_some_and(|conversation| conversation.has_newer)
+        {
+            return self.jump_to_latest();
+        }
+        self.jump_messages_bottom();
+        Vec::new()
     }
 
     fn jump_messages_bottom(&mut self) {
@@ -821,6 +899,8 @@ impl App {
         self.scroll_from_bottom = 0;
         self.reveal_cursor = true;
         self.scroll_anchor = None;
+        self.pending_recenter = None;
+        self.center_cursor = false;
         self.sync_search_match_to_cursor();
     }
 
@@ -845,6 +925,8 @@ impl App {
         });
         self.reveal_cursor = true;
         self.scroll_anchor = None;
+        self.pending_recenter = None;
+        self.center_cursor = false;
         self.sync_search_match_to_cursor();
     }
 
@@ -962,6 +1044,8 @@ impl App {
 
     fn scroll_messages(&mut self, toward: Toward, rows: u16) {
         self.scroll_anchor = None;
+        self.pending_recenter = None;
+        self.center_cursor = false;
         // Drawing clamps the scroll to the conversation's height.
         self.scroll_from_bottom = match toward {
             Toward::Top => self.scroll_from_bottom.saturating_add(rows),
@@ -1059,6 +1143,8 @@ impl App {
             // What was clicked is on screen already: revealing it could move the view under the
             // pointer.
             self.message_cursor = Some(index);
+            self.pending_recenter = None;
+            self.center_cursor = false;
             self.sync_search_match_to_cursor();
             self.set_focus(Focus::Messages);
         }
@@ -1161,7 +1247,7 @@ mod tests {
     use crate::compose::Draft;
     use crate::test_support::{
         app, app_with_images, chat, conversation, draw, finish_decodes, finish_jobs, message, mine,
-        photo, screen,
+        now, photo, screen,
     };
 
     fn key(code: KeyCode) -> Event {
@@ -2986,12 +3072,19 @@ mod tests {
         assert_eq!(app.search.cursor, 1);
         assert_eq!(
             press(&mut app, KeyCode::Enter),
-            [Action::OpenChat { chat_id: 2 }]
+            [Action::OpenChatAt {
+                chat_id: 2,
+                message_id: 55,
+                at: now(),
+            }]
         );
         assert!(!app.search.open);
         assert_eq!(app.focus, Focus::Messages);
         assert_eq!(app.active_message_search.as_deref(), Some("book"));
-        assert_eq!(app.pending_search_jump, Some((2, 55, "book".to_owned())));
+        assert_eq!(
+            app.pending_search_jump,
+            Some((2, 55, now(), "book".to_owned()))
+        );
     }
 
     #[test]
@@ -3424,8 +3517,8 @@ mod tests {
         assert_eq!(app.opened, Some(2));
         assert_eq!(app.conversation.as_ref().map(|c| c.chat_id), Some(1));
 
-        // Selecting a message hit in chat 1 must emit OpenChat { chat_id: 1 } so core does not
-        // stay opening chat 2 and overwrite chat 1 when chat 2's history arrives.
+        // Selecting a message hit in chat 1 must emit OpenChatAt { chat_id: 1, ... } so core
+        // does not stay opening chat 2 and overwrite chat 1 when chat 2's history arrives.
         press(&mut app, KeyCode::Char('/'));
         typed(&mut app, "dinner");
         app.search.submitted_query = Some("dinner".to_owned());
@@ -3437,9 +3530,340 @@ mod tests {
         });
         assert_eq!(
             press(&mut app, KeyCode::Enter),
-            [Action::OpenChat { chat_id: 1 }]
+            [Action::OpenChatAt {
+                chat_id: 1,
+                message_id: 10,
+                at: now(),
+            }]
         );
         assert_eq!(app.opened, Some(1));
         assert_eq!(app.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn search_hit_already_loaded_jumps_in_place_without_rpc_while_unloaded_emits_open_chat_at() {
+        use crate::test_support::search_hit;
+
+        let mut app = connected();
+        open(&mut app, 1, lines(50..=100));
+        app.focus = Focus::Messages;
+
+        // Hit 75 is already loaded in open chat 1 -> jumps in place with 0 RPCs.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "message");
+        app.search.submitted_query = Some("message".to_owned());
+        app.on_session(SessionEvent::SearchResults {
+            query: "message".to_owned(),
+            results: vec![
+                search_hit(1, "Avery Example", 75, "message 75"),
+                search_hit(1, "Avery Example", 12, "message 12"),
+                search_hit(2, "Book Club", 8, "message 8"),
+            ],
+            unsupported: false,
+            error: None,
+        });
+        // Query "message" matches no chat names, so search targets 0..3 are the three message hits.
+        assert_eq!(app.search.cursor, 0);
+        app.reveal_cursor = false;
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+        assert_eq!(app.message_cursor, Some(25));
+        assert!(app.reveal_cursor);
+
+        // Hit 12 in same chat 1 is older than loaded window [50..=100] -> emits OpenChatAt and
+        // clears stale cursor/scroll_anchor.
+        app.scroll_anchor = Some((MessageKey::Row(75), 1));
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "message");
+        app.search.submitted_query = Some("message".to_owned());
+        app.on_session(SessionEvent::SearchResults {
+            query: "message".to_owned(),
+            results: vec![
+                search_hit(1, "Avery Example", 75, "message 75"),
+                search_hit(1, "Avery Example", 12, "message 12"),
+                search_hit(2, "Book Club", 8, "message 8"),
+            ],
+            unsupported: false,
+            error: None,
+        });
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::OpenChatAt {
+                chat_id: 1,
+                message_id: 12,
+                at: now(),
+            }]
+        );
+        assert_eq!(app.message_cursor, None);
+        assert_eq!(app.scroll_anchor, None);
+
+        // Hit 8 in closed chat 2 -> emits OpenChatAt.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "message");
+        app.search.submitted_query = Some("message".to_owned());
+        app.on_session(SessionEvent::SearchResults {
+            query: "message".to_owned(),
+            results: vec![
+                search_hit(1, "Avery Example", 75, "message 75"),
+                search_hit(1, "Avery Example", 12, "message 12"),
+                search_hit(2, "Book Club", 8, "message 8"),
+            ],
+            unsupported: false,
+            error: None,
+        });
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::OpenChatAt {
+                chat_id: 2,
+                message_id: 8,
+                at: now(),
+            }]
+        );
+        assert_eq!(app.opened, Some(2));
+        assert_eq!(app.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn after_draw_suppresses_seen_and_triggers_load_newer_while_detached() {
+        let mut app = connected();
+        let mut view = conversation(1, lines(20..=50));
+        view.has_newer = true;
+        view.loading_newer = false;
+        open_view(&mut app, view.clone());
+        draw(&mut app, 80, 20);
+        assert!(app.areas.newest_on_screen);
+
+        // Detached newest_on_screen triggers LoadNewer and suppresses Seen.
+        assert_eq!(app.after_draw(), [Action::LoadNewer]);
+        // Repeated after_draw on same newest key does not re-emit.
+        draw(&mut app, 80, 20);
+        assert_eq!(app.after_draw(), []);
+
+        // Scrolling away resets newer_asked; scrolling back retries LoadNewer.
+        press(&mut app, KeyCode::PageUp);
+        draw(&mut app, 80, 20);
+        assert!(!app.areas.newest_on_screen);
+        assert_eq!(app.after_draw(), []);
+        assert_eq!(app.newer_asked, None);
+
+        press(&mut app, KeyCode::PageDown);
+        draw(&mut app, 80, 20);
+        assert!(app.areas.newest_on_screen);
+        assert_eq!(app.after_draw(), [Action::LoadNewer]);
+
+        // loading_newer: true suppresses LoadNewer without wedging newer_asked.
+        app.newer_asked = None;
+        view.loading_newer = true;
+        app.on_session(SessionEvent::Conversation(Some(view.clone())));
+        draw(&mut app, 80, 20);
+        assert_eq!(app.after_draw(), []);
+        assert_eq!(app.newer_asked, None);
+
+        // Once has_newer flips false, after_draw emits Seen.
+        view.loading_newer = false;
+        view.has_newer = false;
+        app.on_session(SessionEvent::Conversation(Some(view)));
+        draw(&mut app, 80, 20);
+        assert_eq!(app.after_draw(), [Action::Seen { chat_id: 1 }]);
+    }
+
+    #[test]
+    fn end_g_and_reopening_chat_from_list_emit_jump_to_latest_when_detached() {
+        let mut app = connected();
+        let mut view = conversation(1, lines(10..=30));
+        view.has_newer = true;
+        open_view(&mut app, view.clone());
+        app.focus = Focus::Messages;
+        app.scroll_from_bottom = 5;
+        app.scroll_anchor = Some((MessageKey::Row(20), 1));
+        app.message_cursor = Some(10);
+        app.center_cursor = true;
+        app.pending_search_jump = Some((1, 20, now(), "q".to_owned()));
+        app.pending_recenter = Some((1, MessageKey::Row(20)));
+
+        // Non-Vim End while detached emits JumpToLatest and resets state.
+        assert_eq!(press(&mut app, KeyCode::End), [Action::JumpToLatest]);
+        assert_eq!(app.scroll_from_bottom, 0);
+        assert_eq!(app.scroll_anchor, None);
+        assert_eq!(app.message_cursor, None);
+        assert!(!app.center_cursor);
+        assert_eq!(app.pending_search_jump, None);
+        assert_eq!(app.pending_recenter, None);
+
+        // Vim End and G while detached emit JumpToLatest.
+        app.vim = true;
+        app.scroll_from_bottom = 4;
+        app.message_cursor = Some(5);
+        assert_eq!(press(&mut app, KeyCode::End), [Action::JumpToLatest]);
+        assert_eq!((app.scroll_from_bottom, app.message_cursor), (0, None));
+        app.scroll_from_bottom = 4;
+        app.message_cursor = Some(5);
+        assert_eq!(press(&mut app, KeyCode::Char('G')), [Action::JumpToLatest]);
+        assert_eq!((app.scroll_from_bottom, app.message_cursor), (0, None));
+
+        // Re-opening already-open detached chat via Enter or click in chat list emits JumpToLatest.
+        draw(&mut app, 80, 20);
+        app.focus = Focus::List;
+        app.chat_cursor = 0;
+        assert_eq!(press(&mut app, KeyCode::Enter), [Action::JumpToLatest]);
+        let (chat1_rect, chat1_id) = app.areas.chat_rows[0];
+        assert_eq!(chat1_id, 1);
+        assert_eq!(app.on_input(&click(chat1_rect)), [Action::JumpToLatest]);
+
+        // When attached (has_newer=false), End and G jump to bottom loaded message with [].
+        view.has_newer = false;
+        app.on_session(SessionEvent::Conversation(Some(view)));
+        app.focus = Focus::Messages;
+        app.scroll_from_bottom = 5;
+        app.vim = false;
+        assert_eq!(press(&mut app, KeyCode::End), []);
+        assert_eq!((app.message_cursor, app.scroll_from_bottom), (Some(20), 0));
+        app.vim = true;
+        app.message_cursor = Some(0);
+        app.scroll_from_bottom = 5;
+        assert_eq!(press(&mut app, KeyCode::Char('G')), []);
+        assert_eq!((app.message_cursor, app.scroll_from_bottom), (Some(20), 0));
+    }
+
+    #[test]
+    fn manual_scroll_or_cursor_clears_pending_recenter() {
+        let mut app = connected();
+        let mut view = conversation(1, lines(1..=30));
+        view.has_newer = true;
+        view.loading_newer = true;
+        open_view(&mut app, view.clone());
+        draw(&mut app, 80, 20);
+
+        // Pressing k clears pending_recenter.
+        app.pending_recenter = Some((1, MessageKey::Row(15)));
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.pending_recenter, None);
+
+        // Pressing PageUp clears pending_recenter.
+        app.pending_recenter = Some((1, MessageKey::Row(15)));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.pending_recenter, None);
+
+        // Scrolling the wheel clears pending_recenter, so !loading_newer does not override scroll.
+        app.pending_recenter = Some((1, MessageKey::Row(15)));
+        app.message_cursor = Some(10);
+        let scroll_before = app.scroll_from_bottom;
+        app.on_input(&mouse(MouseEventKind::ScrollUp, app.areas.messages));
+        assert_eq!(app.pending_recenter, None);
+        assert!(app.scroll_from_bottom > scroll_before);
+
+        view.loading_newer = false;
+        app.on_session(SessionEvent::Conversation(Some(view)));
+        assert_eq!(app.message_cursor, Some(10));
+    }
+
+    #[test]
+    fn after_draw_skips_paging_while_disconnected_and_resets_asked_on_reconnect() {
+        let mut app = connected();
+        let mut view = conversation(1, lines(10..=12));
+        view.has_older = true;
+        view.has_newer = true;
+        open_view(&mut app, view);
+
+        app.on_session(SessionEvent::Link(LinkState::Reconnecting {
+            attempt: 1,
+            retry_in: std::time::Duration::from_secs(1),
+        }));
+        draw(&mut app, 80, 20);
+        assert!(app.areas.oldest_on_screen);
+        assert!(app.areas.newest_on_screen);
+        assert_eq!(app.after_draw(), []);
+        assert_eq!(app.newer_asked, None);
+        assert_eq!(app.older_asked, None);
+
+        app.on_session(SessionEvent::Link(LinkState::Failed {
+            reason: FailReason::ImsgNotFound,
+        }));
+        assert_eq!(app.after_draw(), []);
+        assert_eq!(app.newer_asked, None);
+        assert_eq!(app.older_asked, None);
+
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        assert_eq!(app.after_draw(), [Action::LoadNewer, Action::LoadOlder]);
+        assert_eq!(app.newer_asked, Some(MessageKey::Row(12)));
+        assert_eq!(app.older_asked, Some(MessageKey::Row(10)));
+
+        // Reconnect clears previously recorded keys so stalled paging retries on the new link.
+        app.on_session(SessionEvent::Link(LinkState::Reconnecting {
+            attempt: 1,
+            retry_in: std::time::Duration::from_secs(1),
+        }));
+        assert_eq!(app.after_draw(), []);
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        assert_eq!(app.newer_asked, None);
+        assert_eq!(app.older_asked, None);
+        assert_eq!(app.after_draw(), [Action::LoadNewer, Action::LoadOlder]);
+    }
+
+    #[test]
+    fn manual_navigation_and_detached_send_clear_center_cursor() {
+        let mut app = connected();
+        let mut view = conversation(1, lines(1..=30));
+        view.has_newer = true;
+        open_view(&mut app, view.clone());
+        draw(&mut app, 80, 20);
+        app.focus = Focus::Messages;
+
+        app.center_cursor = true;
+        press(&mut app, KeyCode::Char('k'));
+        assert!(!app.center_cursor);
+
+        app.center_cursor = true;
+        press(&mut app, KeyCode::PageUp);
+        assert!(!app.center_cursor);
+
+        app.center_cursor = true;
+        app.on_input(&mouse(MouseEventKind::ScrollUp, app.areas.messages));
+        assert!(!app.center_cursor);
+
+        app.active_message_search = Some("message".to_owned());
+        app.center_cursor = true;
+        press(&mut app, KeyCode::Char('n'));
+        assert!(!app.center_cursor);
+
+        app.vim = true;
+        app.center_cursor = true;
+        typed(&mut app, "gg");
+        assert!(!app.center_cursor);
+        app.vim = false;
+
+        let (row_rect, _) = app.areas.message_rows[0];
+        app.center_cursor = true;
+        app.on_input(&click(row_rect));
+        assert!(!app.center_cursor);
+
+        // Sending while detached clears pending jump/recenter/center_cursor and newer_asked.
+        app.pending_search_jump = Some((1, 15, now(), "message".to_owned()));
+        app.pending_recenter = Some((1, MessageKey::Row(15)));
+        app.center_cursor = true;
+        app.newer_asked = Some(MessageKey::Row(30));
+        app.focus = Focus::Compose;
+        typed(&mut app, "back to live");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendText {
+                text: "back to live".to_owned()
+            }]
+        );
+        assert_eq!(app.pending_search_jump, None);
+        assert_eq!(app.pending_recenter, None);
+        assert!(!app.center_cursor);
+        assert_eq!(app.newer_asked, None);
+
+        // Attached End also clears center_cursor via jump_messages_bottom.
+        view.has_newer = false;
+        app.on_session(SessionEvent::Conversation(Some(view)));
+        app.focus = Focus::Messages;
+        app.center_cursor = true;
+        press(&mut app, KeyCode::End);
+        assert!(!app.center_cursor);
     }
 }

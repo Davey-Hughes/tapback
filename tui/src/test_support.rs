@@ -148,6 +148,8 @@ pub fn conversation(chat_id: i64, messages: Vec<MessageView>) -> ConversationVie
         messages,
         has_older: false,
         loading_older: false,
+        has_newer: false,
+        loading_newer: false,
         can_send: true,
     }
 }

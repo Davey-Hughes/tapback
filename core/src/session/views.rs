@@ -53,6 +53,10 @@ pub struct ConversationView {
     /// An older page may exist: the last page loaded was full and had something new in it.
     pub has_older: bool,
     pub loading_older: bool,
+    /// A newer page may exist: the conversation was opened at a historical anchor and has not
+    /// reached the live tail.
+    pub has_newer: bool,
+    pub loading_newer: bool,
     /// The link is connected, imsg has not said its send lane is blocked, and the session is not
     /// read-only.
     pub can_send: bool,

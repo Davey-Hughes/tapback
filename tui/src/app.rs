@@ -158,6 +158,8 @@ pub struct App {
     pub areas: Areas,
     /// The next frame scrolls the selected message fully on screen, then clears this.
     pub(crate) reveal_cursor: bool,
+    /// The next frame centers the selected message vertically, then clears this.
+    pub(crate) center_cursor: bool,
     /// The next loop iteration clears and redraws the full terminal (set by Ctrl-L).
     pub(crate) clear_screen: bool,
     /// The first chat on screen.
@@ -194,6 +196,8 @@ pub struct App {
     pub(crate) seen_newest: Option<MessageKey>,
     /// The oldest message `LoadOlder` was sent for, kept while it stays on screen.
     pub(crate) older_asked: Option<MessageKey>,
+    /// The newest message `LoadNewer` was sent for, kept while it stays on screen.
+    pub(crate) newer_asked: Option<MessageKey>,
     /// Per-conversation decoded image store, `None` when inline photos are disabled or unsupported.
     pub(crate) images: Option<ImageStore>,
     /// Whether opt-in modal Vim motions and compose editing are enabled (`[ui].vim`).
@@ -216,8 +220,10 @@ pub struct App {
     pub(crate) message_search_match: Option<usize>,
     /// Unified Search modal overlay (`/` outside compose, `Ctrl-F`, `Ctrl-K`).
     pub(crate) search: SearchState,
-    /// Deferred jump from a search hit `(chat_id, message_id, query)` once history loads.
-    pub(crate) pending_search_jump: Option<(i64, i64, String)>,
+    /// Deferred jump from a search hit `(chat_id, message_id, at, query)` once history loads.
+    pub(crate) pending_search_jump: Option<(i64, i64, Timestamp, String)>,
+    /// Search hit waiting for initial `loading_newer` completion so the cursor stays on it.
+    pub(crate) pending_recenter: Option<(i64, MessageKey)>,
     pub(crate) quit: bool,
 }
 
@@ -239,6 +245,7 @@ impl App {
             drafts: HashMap::new(),
             areas: Areas::default(),
             reveal_cursor: false,
+            center_cursor: false,
             clear_screen: false,
             list_offset: 0,
             chats: Vec::new(),
@@ -258,6 +265,7 @@ impl App {
             initial_open_attempted: false,
             seen_newest: None,
             older_asked: None,
+            newer_asked: None,
             images,
             vim: false,
             vim_mode: VimMode::Insert,
@@ -270,6 +278,7 @@ impl App {
             message_search_match: None,
             search: SearchState::default(),
             pending_search_jump: None,
+            pending_recenter: None,
             quit: false,
         }
     }
@@ -440,6 +449,8 @@ impl App {
                 if link == LinkState::Connected {
                     self.notices
                         .retain(|(notice, _)| *notice == Notice::ContactsUnavailable);
+                    self.newer_asked = None;
+                    self.older_asked = None;
                 }
                 // The time of the next try rather than the wait: the window redraws only on
                 // events, so a wait would still read "4 s" long after they had passed.
@@ -563,6 +574,9 @@ impl App {
         {
             self.pending_search_jump = None;
         }
+        if self.pending_recenter.is_some_and(|(cid, _)| cid == chat_id) {
+            self.pending_recenter = None;
+        }
         self.activity = Some(Activity {
             message_id: 0,
             index: 0,
@@ -645,14 +659,17 @@ impl App {
             }
             _ => {
                 self.message_cursor = None;
+                self.center_cursor = false;
                 self.scroll_from_bottom = 0;
                 self.scroll_anchor = None;
+                self.newer_asked = None;
+                self.pending_recenter = None;
                 self.clear_vim_pending();
                 self.insert_undo_saved = false;
                 let keep_jump = next.as_ref().is_some_and(|new| {
                     self.pending_search_jump
                         .as_ref()
-                        .is_some_and(|(cid, _, _)| *cid == new.chat_id)
+                        .is_some_and(|(cid, ..)| *cid == new.chat_id)
                 });
                 if !keep_jump {
                     self.active_message_search = None;
@@ -663,6 +680,19 @@ impl App {
         }
         self.conversation = next;
         self.apply_pending_search_jump();
+        if let Some((chat_id, key)) = self.pending_recenter
+            && let Some(conversation) = &self.conversation
+            && conversation.chat_id == chat_id
+            && !conversation.loading_newer
+        {
+            self.pending_recenter = None;
+            if let Some(idx) = conversation.messages.iter().position(|m| m.key == key) {
+                self.message_cursor = Some(idx);
+                self.reveal_cursor = true;
+                self.center_cursor = true;
+                self.scroll_anchor = None;
+            }
+        }
         self.sync_message_search_match();
         if self.images_enabled() {
             self.record_preview_failures(previous.as_ref());
@@ -758,7 +788,7 @@ impl App {
     /// When a chat opened from a global search hit receives its messages, highlight the search
     /// query and jump to the hit message (or the first matching message if it is on an older page).
     pub(crate) fn apply_pending_search_jump(&mut self) {
-        let Some((chat_id, message_id, query)) = self.pending_search_jump.clone() else {
+        let Some((chat_id, message_id, at, query)) = self.pending_search_jump.clone() else {
             return;
         };
         let Some(conversation) = &self.conversation else {
@@ -770,25 +800,52 @@ impl App {
         if self.active_message_search.as_deref() != Some(query.as_str()) {
             self.active_message_search = (!query.is_empty()).then_some(query);
         }
-        if conversation.messages.is_empty() {
-            return;
-        }
-        self.pending_search_jump = None;
-        let matches = self.message_search_matches();
         if let Some(msg_idx) = conversation
             .messages
             .iter()
             .position(|m| m.key == MessageKey::Row(message_id))
         {
+            let loading_newer = conversation.loading_newer;
+            self.pending_search_jump = None;
             self.message_cursor = Some(msg_idx);
             self.reveal_cursor = true;
+            self.center_cursor = true;
             self.scroll_anchor = None;
+            if loading_newer {
+                self.pending_recenter = Some((chat_id, MessageKey::Row(message_id)));
+            }
+            let matches = self.message_search_matches();
             self.message_search_match = matches.iter().position(|&idx| idx == msg_idx);
-        } else if let Some(&first_idx) = matches.first() {
+            return;
+        }
+        if conversation.loading_newer {
+            return;
+        }
+        if conversation.messages.is_empty() {
+            if !conversation.has_newer {
+                self.pending_search_jump = None;
+            }
+            return;
+        }
+        self.pending_search_jump = None;
+        let matches = self.message_search_matches();
+        if let Some(&first_idx) = matches.first() {
             self.message_cursor = Some(first_idx);
             self.reveal_cursor = true;
+            self.center_cursor = true;
             self.scroll_anchor = None;
             self.message_search_match = Some(0);
+        } else if let Some((closest_idx, _)) = conversation
+            .messages
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| m.at.duration_since(at).abs())
+        {
+            self.message_cursor = Some(closest_idx);
+            self.reveal_cursor = true;
+            self.center_cursor = true;
+            self.scroll_anchor = None;
+            self.message_search_match = None;
         } else {
             self.message_search_match = None;
         }
@@ -1258,8 +1315,10 @@ mod tests {
         assert_eq!(app.search.results.len(), 1);
 
         // Deferred jump survives initial empty ConversationView and applies once messages load.
-        app.pending_search_jump = Some((1, 20, "dinner".to_owned()));
-        app.on_session(Event::Conversation(Some(conversation(1, Vec::new()))));
+        app.pending_search_jump = Some((1, 20, now(), "dinner".to_owned()));
+        let mut empty_view = conversation(1, Vec::new());
+        empty_view.has_newer = true;
+        app.on_session(Event::Conversation(Some(empty_view)));
         assert_eq!(app.active_message_search.as_deref(), Some("dinner"));
         assert!(app.pending_search_jump.is_some());
 
@@ -1328,7 +1387,7 @@ mod tests {
 
         // OpenChatFailed restores `opened`, clears pending jump, and records status activity.
         app.opened = Some(99);
-        app.pending_search_jump = Some((99, 500, "lunch".to_owned()));
+        app.pending_search_jump = Some((99, 500, now(), "lunch".to_owned()));
         app.on_session(Event::OpenChatFailed { chat_id: 99 });
         assert_eq!(app.opened, Some(2));
         assert_eq!(app.pending_search_jump, None);
@@ -1336,5 +1395,104 @@ mod tests {
             app.activity.as_ref().map(|a| &a.state),
             Some(&ActivityState::ChatUnavailable)
         );
+    }
+
+    #[test]
+    fn pending_search_jump_centers_hit_and_recenters_after_initial_load_newer() {
+        let mut app = app();
+        app.pending_search_jump = Some((1, 50, at("2026-12-09T14:00:00Z"), "needle".to_owned()));
+
+        // Backward anchored slice arrives with loading_newer=true, has_newer=true.
+        let mut slice = conversation(1, vec![message(49, "before"), message(50, "needle hit")]);
+        slice.has_newer = true;
+        slice.loading_newer = true;
+        app.on_session(Event::Conversation(Some(slice)));
+        assert_eq!(app.message_cursor, Some(1));
+        assert!(app.reveal_cursor);
+        assert!(app.center_cursor);
+        assert_eq!(app.scroll_anchor, None);
+        assert_eq!(app.pending_search_jump, None);
+        assert_eq!(app.pending_recenter, Some((1, MessageKey::Row(50))));
+
+        // Case 1: newer batch finishes with has_newer still true.
+        app.reveal_cursor = false;
+        app.center_cursor = false;
+        app.scroll_anchor = Some((MessageKey::Row(49), 2));
+        let mut settled_mid = conversation(
+            1,
+            vec![
+                message(49, "before"),
+                message(50, "needle hit"),
+                message(51, "after"),
+            ],
+        );
+        settled_mid.has_newer = true;
+        settled_mid.loading_newer = false;
+        app.on_session(Event::Conversation(Some(settled_mid)));
+        assert_eq!(app.message_cursor, Some(1));
+        assert!(app.reveal_cursor);
+        assert!(app.center_cursor);
+        assert_eq!(app.scroll_anchor, None);
+        assert_eq!(app.pending_recenter, None);
+
+        // Case 2: near-tail hit where has_newer flips false when loading_newer finishes.
+        app.pending_search_jump = Some((2, 90, at("2026-12-09T14:00:00Z"), "tail".to_owned()));
+        let mut tail_slice = conversation(2, vec![message(89, "prev"), message(90, "tail hit")]);
+        tail_slice.has_newer = true;
+        tail_slice.loading_newer = true;
+        app.on_session(Event::Conversation(Some(tail_slice)));
+        assert_eq!(app.pending_recenter, Some((2, MessageKey::Row(90))));
+
+        app.reveal_cursor = false;
+        app.center_cursor = false;
+        app.scroll_anchor = Some((MessageKey::Row(89), 1));
+        let mut settled_tail = conversation(
+            2,
+            vec![
+                message(89, "prev"),
+                message(90, "tail hit"),
+                message(91, "latest"),
+            ],
+        );
+        settled_tail.has_newer = false;
+        settled_tail.loading_newer = false;
+        app.on_session(Event::Conversation(Some(settled_tail)));
+        assert_eq!(app.message_cursor, Some(1));
+        assert!(app.reveal_cursor);
+        assert!(app.center_cursor);
+        assert_eq!(app.scroll_anchor, None);
+        assert_eq!(app.pending_recenter, None);
+    }
+
+    #[test]
+    fn pending_search_jump_falls_back_to_nearest_timestamp_when_hit_missing() {
+        let mut app = app();
+        let target_at = at("2026-12-09T14:05:00Z");
+        app.pending_search_jump = Some((1, 999, target_at, "missing".to_owned()));
+
+        let mut early = message(10, "early");
+        early.at = at("2026-12-09T14:00:00Z");
+        let mut closest = message(11, "closest");
+        closest.at = at("2026-12-09T14:04:30Z");
+        let mut later = message(12, "later");
+        later.at = at("2026-12-09T14:10:00Z");
+
+        // While loading_newer=true, missing hit keeps pending_search_jump waiting.
+        let mut loading_view = conversation(1, vec![early.clone(), closest.clone(), later.clone()]);
+        loading_view.has_newer = true;
+        loading_view.loading_newer = true;
+        app.on_session(Event::Conversation(Some(loading_view)));
+        assert!(app.pending_search_jump.is_some());
+
+        // Once loading_newer=false with no text match, falls back to nearest timestamp.
+        let mut settled = conversation(1, vec![early, closest, later]);
+        settled.has_newer = true;
+        settled.loading_newer = false;
+        app.on_session(Event::Conversation(Some(settled)));
+        assert_eq!(app.message_cursor, Some(1));
+        assert!(app.reveal_cursor);
+        assert!(app.center_cursor);
+        assert_eq!(app.scroll_anchor, None);
+        assert_eq!(app.pending_search_jump, None);
     }
 }

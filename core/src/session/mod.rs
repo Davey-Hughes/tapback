@@ -12,6 +12,8 @@ mod views;
 
 use std::time::Duration;
 
+use jiff::Timestamp;
+
 pub use runner::{PreviewOptions, Session, SessionOptions};
 pub use seen::SeenMap;
 pub use views::{
@@ -26,9 +28,19 @@ pub enum Action {
     OpenChat {
         chat_id: i64,
     },
+    /// Show this chat's messages around a historical message instead of the live tail.
+    OpenChatAt {
+        chat_id: i64,
+        message_id: i64,
+        at: Timestamp,
+    },
     CloseChat,
     /// Load the page of history before the oldest message shown.
     LoadOlder,
+    /// Load the page of history after the newest message shown.
+    LoadNewer,
+    /// Return a detached historical conversation to the live tail.
+    JumpToLatest,
     /// The chat's newest message is on screen.
     Seen {
         chat_id: i64,

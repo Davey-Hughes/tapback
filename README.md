@@ -110,6 +110,7 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | Enter | list | Open the selected chat and move focus to compose if you can send, otherwise to the messages. |
 | Up, Down, k, j | messages | Move the message selection. |
 | Left, h | messages | Move focus to the chat list. |
+| End | messages | Jump to the newest message, or return to live messages when viewing older history. |
 | n, N | messages | Step forward or backward through highlighted matches after jumping from Search (`Esc` clears highlights). |
 | Enter | messages | Load the selected message's first photo preview if unloaded, or open its first attachment in your viewer. |
 | 1 to 9 | messages | Load that photo preview if unloaded, or open that attachment of the selected message in your viewer. |
@@ -135,7 +136,7 @@ the compose box (displaying `INSERT` or `NORMAL` in the compose border when focu
 
 | Key | Where | Does |
 |---|---|---|
-| `gg`, `G` | list, messages | Jump to the first/last chat or oldest/newest loaded message. |
+| `gg`, `G` | list, messages | Jump to the first/last chat or oldest/newest loaded message (`G` in messages also returns to live messages when viewing older history). |
 | `Ctrl-D`, `Ctrl-U` | list, messages | Scroll half a page down or up. |
 | `i`, `a` | list, messages | Focus the compose box in Insert mode when the chat can send. |
 | `Esc` | compose (Insert) | Switch from Insert to Normal mode without leaving compose. |

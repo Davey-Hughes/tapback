@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -35,6 +35,11 @@ const CHATS_LIMIT: u32 = 100;
 const HISTORY_LIMIT: usize = 50;
 /// How many hits one `messages.search` request asks for.
 const SEARCH_LIMIT: usize = 50;
+/// Expanding forward-probe window durations (1h, 1d, 7d, 30d, 365d) before falling back to an
+/// open-ended query to the live tail.
+const EXPAND_STEPS_SECS: [i64; 5] = [3_600, 86_400, 7 * 86_400, 30 * 86_400, 365 * 86_400];
+/// Caps bisection halvings in Path 2 forward probing so timestamp collisions cannot loop.
+const MAX_BISECT: u8 = 40;
 /// The reactor of the user's own reactions.
 const ME: &str = "me";
 /// iMessage's stand-in for an attachment in a message's text.
@@ -166,6 +171,15 @@ pub(crate) enum Effect {
     ConvertPreview(PreviewJob),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryKind {
+    Initial,
+    Older,
+    Anchor,
+    AnchorRetry,
+    Newer,
+}
+
 /// What a request was for, so its answer reaches the code that asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tag {
@@ -175,9 +189,13 @@ pub(crate) enum Tag {
     ChatsGet(i64),
     History {
         chat_id: i64,
-        older: bool,
+        kind: HistoryKind,
         /// Which opening of the chat asked, so an answer to an earlier opening cannot change
         /// the current one.
+        open: u64,
+    },
+    After {
+        chat_id: i64,
         open: u64,
     },
     /// A send, by the local id of the row that shows it.
@@ -270,6 +288,28 @@ struct Loaded {
     attachments: Vec<Attachment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NewerProbe {
+    floor_ts: Timestamp,
+    floor_id: i64,
+    phase: ProbePhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbePhase {
+    Expanding {
+        known_empty_up_to: Timestamp,
+        step_index: usize,
+        window_end: Option<Timestamp>,
+    },
+    Bisecting {
+        low: Timestamp,
+        high: Timestamp,
+        probe_end: Timestamp,
+        steps: u8,
+    },
+}
+
 /// The chat the window has open.
 // Each flag is a separate fact about the chat's paging, so none folds into another.
 #[allow(clippy::struct_excessive_bools)]
@@ -288,6 +328,18 @@ struct Open {
     loaded: bool,
     has_older: bool,
     loading_older: bool,
+    anchor: Option<(i64, Timestamp)>,
+    anchor_retrying: bool,
+    has_newer: bool,
+    loading_newer: bool,
+    after_cursor: Option<i64>,
+    newer_probe: Option<NewerProbe>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingOpen {
+    chat_id: i64,
+    anchor: Option<(i64, Timestamp)>,
 }
 
 /// A message the user sent, from the Enter until a row imsg stored takes its place.
@@ -336,7 +388,7 @@ pub(crate) struct State {
     /// chat: the cursor replays new rows but not the edits and unsends made in between.
     relinked: bool,
     /// Requests that found the database unreadable, with when each is asked again. Only
-    /// `chats.list`, `messages.history` and the startup `status` are kept here.
+    /// `chats.list`, `messages.history`, `messages.after` and the startup `status` are kept here.
     db_retries: Vec<(Instant, Tag)>,
     /// How many answers in a row on this link found the database unreadable: back to 0 once one
     /// gets through, when the link connects, or when it goes. Retries wait on the link's
@@ -360,12 +412,14 @@ pub(crate) struct State {
     /// across a reconnect.
     max_rowid: Option<i64>,
     open: Option<Open>,
-    /// Chat id waiting on `chats.get` to open when absent from `chats` (e.g. a search hit).
-    pending_open: Option<i64>,
+    /// Chat id (and optional anchor) waiting on `chats.get` to open when absent from `chats`.
+    pending_open: Option<PendingOpen>,
     /// Whether this link's imsg lists `chats.get`, which an older one may not.
     chats_get: bool,
     /// Whether this link's imsg lists `messages.search`.
     messages_search: bool,
+    /// Whether this link's imsg lists `messages.after`.
+    messages_after: bool,
     /// Monotonic counter for `messages.search` requests so late answers are ignored.
     search_seq: u64,
     /// The in-flight search's sequence number and trimmed query, if any.
@@ -645,6 +699,7 @@ impl State {
             pending_open: None,
             chats_get: false,
             messages_search: false,
+            messages_after: false,
             search_seq: 0,
             active_search: None,
             held: HashMap::new(),
@@ -745,6 +800,11 @@ impl State {
     fn action(&mut self, action: &Action, now: Now, out: &mut Vec<Effect>) {
         match action {
             Action::OpenChat { chat_id } => self.open_chat(*chat_id, out),
+            Action::OpenChatAt {
+                chat_id,
+                message_id,
+                at,
+            } => self.open_chat_at(*chat_id, *message_id, *at, out),
             Action::CloseChat => {
                 self.pending_open = None;
                 if let Some(old) = self.open.take() {
@@ -754,6 +814,8 @@ impl State {
                 }
             }
             Action::LoadOlder => self.load_older(out),
+            Action::LoadNewer => self.load_newer(now, out),
+            Action::JumpToLatest => self.jump_to_latest(out),
             Action::Seen { chat_id } => self.mark_seen(*chat_id, out),
             Action::SendText { text } => self.send_text(text, now, out),
             Action::Reconnect => self.reconnect_now(out),
@@ -805,6 +867,7 @@ impl State {
         let Some(open) = &self.open else {
             return;
         };
+        let reset_to_live = open.has_newer;
         self.sent += 1;
         let local = self.sent;
         self.sends.push(Outgoing {
@@ -826,6 +889,9 @@ impl State {
                 Some(json!({"chat_guid": open.guid, "text": text})),
                 Tag::Send { local },
             ));
+        }
+        if reset_to_live {
+            self.jump_to_latest(out);
         }
     }
 
@@ -1124,15 +1190,40 @@ impl State {
     }
 
     fn open_chat(&mut self, chat_id: i64, out: &mut Vec<Effect>) {
+        self.open_target(chat_id, None, out);
+    }
+
+    fn open_chat_at(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        at: Timestamp,
+        out: &mut Vec<Effect>,
+    ) {
+        if self.open.as_ref().is_some_and(|open| {
+            open.chat_id == chat_id && open.messages.iter().any(|m| m.id == message_id)
+        }) {
+            self.pending_open = None;
+            return;
+        }
+        self.open_target(chat_id, Some((message_id, at)), out);
+    }
+
+    fn open_target(
+        &mut self,
+        chat_id: i64,
+        anchor: Option<(i64, Timestamp)>,
+        out: &mut Vec<Effect>,
+    ) {
         if let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id).cloned() {
             self.pending_open = None;
-            self.open_loaded_chat(&chat, out);
+            self.open_loaded(&chat, anchor, out);
             return;
         }
         // A chat outside the top-N list (for example from a search hit) can still be opened when
         // imsg supports `chats.get`, which supplies the title and GUID needed to show and send.
         if self.chats_get && self.phase == Phase::Connected {
-            self.pending_open = Some(chat_id);
+            self.pending_open = Some(PendingOpen { chat_id, anchor });
             if !self.held.contains_key(&chat_id) {
                 out.push(request(
                     "chats.get",
@@ -1141,15 +1232,22 @@ impl State {
                 ));
             }
         } else {
+            self.pending_open = None;
             out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
         }
     }
 
-    fn open_loaded_chat(&mut self, chat: &Chat, out: &mut Vec<Effect>) {
+    fn open_loaded(
+        &mut self,
+        chat: &Chat,
+        anchor: Option<(i64, Timestamp)>,
+        out: &mut Vec<Effect>,
+    ) {
         if let Some(old) = self.open.take() {
             self.previews.drop_open_chat(old.chat_id);
         }
         self.opened += 1;
+        let has_newer = anchor.is_some();
         self.open = Some(Open {
             chat_id: chat.id,
             guid: chat.guid.clone(),
@@ -1160,9 +1258,50 @@ impl State {
             loaded: false,
             has_older: false,
             loading_older: false,
+            anchor,
+            anchor_retrying: false,
+            has_newer,
+            loading_newer: false,
+            after_cursor: None,
+            newer_probe: None,
         });
         self.shown_conversation = None;
-        out.push(history_request(chat.id, self.opened, None));
+        let (kind, end) = match anchor {
+            Some((_, at)) => (HistoryKind::Anchor, Some(anchor_end(at))),
+            None => (HistoryKind::Initial, None),
+        };
+        out.push(history_request(chat.id, self.opened, kind, end));
+    }
+
+    fn jump_to_latest(&mut self, out: &mut Vec<Effect>) {
+        self.pending_open = None;
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if !open.has_newer {
+            return;
+        }
+        let chat_id = open.chat_id;
+        self.previews.drop_open_chat(chat_id);
+        self.opened += 1;
+        open.generation = self.opened;
+        open.messages.clear();
+        open.loaded = false;
+        open.has_older = false;
+        open.loading_older = false;
+        open.anchor = None;
+        open.anchor_retrying = false;
+        open.has_newer = false;
+        open.loading_newer = false;
+        open.after_cursor = None;
+        open.newer_probe = None;
+        self.shown_conversation = None;
+        out.push(history_request(
+            chat_id,
+            self.opened,
+            HistoryKind::Initial,
+            None,
+        ));
     }
 
     fn search_messages(&mut self, query: &str, chat_id: Option<i64>, out: &mut Vec<Effect>) {
@@ -1344,24 +1483,79 @@ impl State {
         out.push(history_request(
             open.chat_id,
             open.generation,
+            HistoryKind::Older,
             Some(oldest.created_at),
         ));
     }
 
-    /// Asks for the open chat's newest page again, for what a change since it was loaded could
-    /// have altered.
-    fn reload_open(&self, out: &mut Vec<Effect>) {
-        if let Some(open) = &self.open {
-            out.push(history_request(open.chat_id, open.generation, None));
+    fn load_newer(&mut self, now: Now, out: &mut Vec<Effect>) {
+        if self.phase != Phase::Connected {
+            return;
         }
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if !open.loaded || !open.has_newer || open.loading_newer {
+            return;
+        }
+        let Some((floor_ts, floor_id)) = open.forward_floor() else {
+            return;
+        };
+        open.loading_newer = true;
+        if self.messages_after {
+            let since_rowid = open.after_cursor.unwrap_or(floor_id);
+            out.push(after_request(open.chat_id, open.generation, since_rowid));
+            return;
+        }
+        let window_end = next_expand_window(floor_ts, 0, now.wall);
+        open.newer_probe = Some(NewerProbe {
+            floor_ts,
+            floor_id,
+            phase: ProbePhase::Expanding {
+                known_empty_up_to: floor_ts,
+                step_index: 0,
+                window_end,
+            },
+        });
+        out.push(padded_history_range_request(
+            open.chat_id,
+            open.generation,
+            floor_ts,
+            window_end,
+        ));
+    }
+
+    /// Asks for the open chat's newest page again, for what a change since it was loaded could
+    /// have altered. A detached historical window stays anchored instead of jumping to the live
+    /// tail.
+    fn reload_open(&self, out: &mut Vec<Effect>) {
+        if let Some(open) = self.open.as_ref().filter(|open| !open.has_newer) {
+            out.push(history_request(
+                open.chat_id,
+                open.generation,
+                HistoryKind::Initial,
+                None,
+            ));
+        }
+    }
+
+    fn absorb_batch_meta(&mut self, rows: &[Message]) -> bool {
+        let mut names_changed = false;
+        for row in rows {
+            names_changed |= self.learn_name(row);
+        }
+        self.sends
+            .retain(|send| send.id.is_none_or(|id| rows.iter().all(|row| row.id != id)));
+        names_changed
     }
 
     fn history(
         &mut self,
         chat_id: i64,
-        older: bool,
+        kind: HistoryKind,
         generation: u64,
         result: Option<Value>,
+        now: Now,
         out: &mut Vec<Effect>,
     ) {
         // The answer to an opening the window has since left, even if it opened the same chat
@@ -1378,9 +1572,7 @@ impl State {
             _ => None,
         });
         let Some(entries) = entries else {
-            if let Some(open) = &mut self.open {
-                open.loading_older &= !older;
-            }
+            self.history_failed(kind, now, out);
             return;
         };
         let full = entries.len() >= HISTORY_LIMIT;
@@ -1389,38 +1581,67 @@ impl State {
             .iter()
             .filter_map(|entry| Message::deserialize(entry).ok())
             .collect();
-
-        let mut names_changed = false;
-        for row in &rows {
-            names_changed |= self.learn_name(row);
+        if kind == HistoryKind::Newer {
+            self.newer_history_answered(chat_id, generation, full, rows, now, out);
+            return;
         }
-        self.sends
-            .retain(|send| send.id.is_none_or(|id| rows.iter().all(|row| row.id != id)));
 
+        let Some(open) = &self.open else {
+            return;
+        };
+        let retry_anchor = match (kind, open.anchor) {
+            (HistoryKind::Anchor, Some((_, at)))
+                if full && !rows.is_empty() && rows.iter().all(|row| row.created_at > at) =>
+            {
+                Some(at)
+            }
+            _ => None,
+        };
+        // Keep the open view unloaded and unmerged while AnchorRetry fetches the true anchor
+        // window; merging the over-shot burst would emit an un-anchored view and skip any rows in
+        // between once forward paging starts.
+        if let Some(at) = retry_anchor {
+            if let Some(open) = &mut self.open {
+                open.anchor_retrying = true;
+                open.has_older = false;
+                open.loaded = false;
+            }
+            out.push(history_request(
+                chat_id,
+                generation,
+                HistoryKind::AnchorRetry,
+                Some(anchor_retry_end(at)),
+            ));
+            return;
+        }
+
+        let names_changed = self.absorb_batch_meta(&rows);
         let Some(open) = &mut self.open else {
             return;
         };
-        let mut added = 0;
-        for row in rows {
-            let loaded = Loaded::new(row);
-            if let Some(known) = open.messages.iter_mut().find(|m| m.id == loaded.id) {
-                *known = loaded;
-            } else {
-                open.messages.push(loaded);
-                added += 1;
+        let added = open.merge_rows(rows);
+        match kind {
+            HistoryKind::Initial => {
+                if !open.loaded {
+                    open.has_older = full;
+                }
             }
-        }
-        // Rows can share a timestamp, so the id settles their order.
-        open.messages.sort_by_key(|m| (m.created_at, m.id));
-        if older {
-            open.loading_older = false;
-            open.has_older = full && added > 0;
-        } else if !open.loaded {
-            open.has_older = full;
+            HistoryKind::Older => {
+                open.loading_older = false;
+                open.has_older = full && added > 0;
+            }
+            HistoryKind::Anchor => {
+                open.has_older = full;
+            }
+            HistoryKind::AnchorRetry => {
+                open.has_older = full;
+                open.anchor_retrying = false;
+            }
+            HistoryKind::Newer => unreachable!(),
         }
         open.loaded = true;
 
-        if !older && self.previews.config.is_some() {
+        if kind == HistoryKind::Initial && self.previews.config.is_some() {
             let chat_id = open.chat_id;
             for message in open.messages.iter().rev().take(PREFETCH_NEWEST_MESSAGES) {
                 self.previews.schedule_message_auto(
@@ -1444,6 +1665,274 @@ impl State {
         if names_changed {
             self.emit_chats(out);
         }
+        if matches!(kind, HistoryKind::Anchor | HistoryKind::AnchorRetry) {
+            self.load_newer(now, out);
+        }
+    }
+
+    fn history_failed(&mut self, kind: HistoryKind, now: Now, out: &mut Vec<Effect>) {
+        let mut start_newer = false;
+        if let Some(open) = &mut self.open {
+            match kind {
+                HistoryKind::Older => open.loading_older = false,
+                HistoryKind::Newer => {
+                    open.loading_newer = false;
+                    open.newer_probe = None;
+                }
+                HistoryKind::AnchorRetry => {
+                    open.loaded = true;
+                    open.anchor_retrying = false;
+                    start_newer = true;
+                }
+                HistoryKind::Initial | HistoryKind::Anchor => {}
+            }
+        }
+        if start_newer {
+            self.load_newer(now, out);
+        }
+    }
+
+    fn after_answered(
+        &mut self,
+        chat_id: i64,
+        generation: u64,
+        result: Result<Value, RpcError>,
+        now: Now,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.chat_id != chat_id || open.generation != generation {
+            return;
+        }
+        let value = match result {
+            Ok(value) => value,
+            Err(error) if matches!(error.code, METHOD_NOT_FOUND | INVALID_PARAMS) => {
+                self.messages_after = false;
+                open.loading_newer = false;
+                open.after_cursor = None;
+                open.newer_probe = None;
+                self.load_newer(now, out);
+                return;
+            }
+            Err(_) => {
+                open.loading_newer = false;
+                open.newer_probe = None;
+                return;
+            }
+        };
+        let Some(entries) = value.get("messages").and_then(Value::as_array) else {
+            self.clear_loading_newer(chat_id, generation);
+            return;
+        };
+        let next_rowid = value.get("next_rowid").and_then(Value::as_i64);
+        let has_more = value.get("has_more").and_then(Value::as_bool);
+        let rows: Vec<Message> = entries
+            .iter()
+            .filter_map(|entry| Message::deserialize(entry).ok())
+            .collect();
+        let max_id_in_batch = rows.iter().map(|row| row.id).max();
+        let names_changed = self.absorb_batch_meta(&rows);
+        let (reactions, messages): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|row| row.is_reaction);
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        open.merge_rows(messages);
+        for reaction in &reactions {
+            open.react(reaction);
+        }
+        open.after_cursor = next_rowid.or(max_id_in_batch).or(open.after_cursor);
+        open.loading_newer = false;
+        let reached_tail =
+            has_more == Some(false) || (has_more.is_none() && entries.len() < HISTORY_LIMIT);
+        if reached_tail {
+            open.has_newer = false;
+            open.after_cursor = None;
+            open.newer_probe = None;
+            self.reload_open(out);
+        }
+        if names_changed {
+            self.emit_chats(out);
+        }
+    }
+
+    fn newer_history_answered(
+        &mut self,
+        chat_id: i64,
+        generation: u64,
+        full: bool,
+        rows: Vec<Message>,
+        now: Now,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        if open.chat_id != chat_id || open.generation != generation {
+            return;
+        }
+        let Some(probe) = open.newer_probe else {
+            if let Some(open) = &mut self.open {
+                open.loading_newer = false;
+            }
+            return;
+        };
+        match probe.phase {
+            ProbePhase::Expanding { .. } => self.newer_expanding(probe, full, rows, now, out),
+            ProbePhase::Bisecting { .. } => self.newer_bisecting(probe, full, rows, out),
+        }
+    }
+
+    fn newer_expanding(
+        &mut self,
+        probe: NewerProbe,
+        full: bool,
+        rows: Vec<Message>,
+        now: Now,
+        out: &mut Vec<Effect>,
+    ) {
+        let ProbePhase::Expanding {
+            known_empty_up_to,
+            step_index,
+            window_end,
+        } = probe.phase
+        else {
+            return;
+        };
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let added = open.count_new(&rows);
+        if !full {
+            if window_end.is_none() {
+                self.finish_newer_batch(rows, false, out);
+            } else if added > 0 {
+                self.finish_newer_batch(rows, true, out);
+            } else if let Some(next_empty) = window_end {
+                advance_expand_step(open, probe, next_empty, step_index + 1, now.wall, out);
+            }
+            return;
+        }
+        let Some((connected, min_ts)) = batch_continuity(open, probe, known_empty_up_to, &rows)
+        else {
+            open.loading_newer = false;
+            open.newer_probe = None;
+            return;
+        };
+        if connected {
+            if added > 0 {
+                self.finish_newer_batch(rows, window_end.is_some(), out);
+            } else if let Some(next_empty) = window_end {
+                advance_expand_step(open, probe, next_empty, step_index + 1, now.wall, out);
+            } else {
+                self.finish_newer_batch(Vec::new(), false, out);
+            }
+            return;
+        }
+        // Full disconnected page: hold off merging and bisect [known_empty_up_to, min_ts].
+        open.newer_probe = Some(NewerProbe {
+            phase: ProbePhase::Bisecting {
+                low: known_empty_up_to,
+                high: min_ts,
+                probe_end: min_ts,
+                steps: 0,
+            },
+            ..probe
+        });
+        out.push(padded_history_range_request(
+            open.chat_id,
+            open.generation,
+            known_empty_up_to,
+            Some(min_ts),
+        ));
+    }
+
+    fn newer_bisecting(
+        &mut self,
+        probe: NewerProbe,
+        full: bool,
+        rows: Vec<Message>,
+        out: &mut Vec<Effect>,
+    ) {
+        let ProbePhase::Bisecting {
+            low,
+            high,
+            probe_end,
+            steps,
+        } = probe.phase
+        else {
+            return;
+        };
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let added = open.count_new(&rows);
+        if !full {
+            if added > 0 {
+                self.finish_newer_batch(rows, true, out);
+            } else {
+                advance_bisect_left_empty(open, probe, high, probe_end, steps, out);
+            }
+            return;
+        }
+        let Some((connected, min_ts)) = batch_continuity(open, probe, low, &rows) else {
+            open.loading_newer = false;
+            open.newer_probe = None;
+            return;
+        };
+        if connected {
+            if added > 0 {
+                self.finish_newer_batch(rows, true, out);
+            } else {
+                advance_bisect_left_empty(open, probe, high, probe_end, steps, out);
+            }
+            return;
+        }
+        let new_high = min_ts.min(probe_end);
+        // Require `< 1 ms` (not `<= 1 ms`): `+1 ms` end padding means `probe_end = low + 1 ms`
+        // queries up to `low + 2 ms`, so one more midpoint halving is needed to isolate a message at
+        // `low` or `low + 1 ms` ahead of an adjacent-millisecond burst.
+        if new_high.duration_since(low) < SignedDuration::from_millis(1) {
+            self.finish_newer_batch(rows, true, out);
+            return;
+        }
+        let next_steps = steps + 1;
+        if next_steps >= MAX_BISECT {
+            open.loading_newer = false;
+            open.newer_probe = None;
+            return;
+        }
+        let next_probe = midpoint(low, new_high);
+        open.newer_probe = Some(NewerProbe {
+            phase: ProbePhase::Bisecting {
+                low,
+                high: new_high,
+                probe_end: next_probe,
+                steps: next_steps,
+            },
+            ..probe
+        });
+        out.push(padded_history_range_request(
+            open.chat_id,
+            open.generation,
+            low,
+            Some(next_probe),
+        ));
+    }
+
+    fn finish_newer_batch(&mut self, rows: Vec<Message>, has_newer: bool, out: &mut Vec<Effect>) {
+        let names_changed = self.absorb_batch_meta(&rows);
+        if let Some(open) = &mut self.open {
+            open.merge_rows(rows);
+            open.loading_newer = false;
+            open.newer_probe = None;
+            open.has_newer = has_newer;
+        }
+        if names_changed {
+            self.emit_chats(out);
+        }
     }
 
     /// Emits the open conversation when it differs from the one last emitted.
@@ -1461,25 +1950,29 @@ impl State {
             .iter()
             .map(|message| message.view(&open.messages, &self.previews.states))
             .collect();
-        // An echo that beat its send's answer stands for that send: showing both would draw the
-        // message twice. Each echo hides one send, oldest first, as `claim_echoes` pairs them.
-        let mut unmatched: Vec<&Echo> = self.echoes.iter().collect();
-        messages.extend(
-            self.sends
-                .iter()
-                .filter(|send| {
-                    if send.state != SendState::Sending {
-                        return true;
-                    }
-                    let echo = unmatched.iter().position(|echo| send.could_be(echo));
-                    echo.map(|at| unmatched.remove(at)).is_none()
-                })
-                .filter(|send| send.chat_id == open.chat_id)
-                .map(Outgoing::view),
-        );
-        // Stable, so loaded rows keep their order and a send goes after a loaded row of the same
-        // instant.
-        messages.sort_by_key(|message| (message.at, matches!(message.key, MessageKey::Local(_))));
+        if !open.has_newer {
+            // An echo that beat its send's answer stands for that send: showing both would draw
+            // the message twice. Each echo hides one send, oldest first, as `claim_echoes` pairs
+            // them.
+            let mut unmatched: Vec<&Echo> = self.echoes.iter().collect();
+            messages.extend(
+                self.sends
+                    .iter()
+                    .filter(|send| {
+                        if send.state != SendState::Sending {
+                            return true;
+                        }
+                        let echo = unmatched.iter().position(|echo| send.could_be(echo));
+                        echo.map(|at| unmatched.remove(at)).is_none()
+                    })
+                    .filter(|send| send.chat_id == open.chat_id)
+                    .map(Outgoing::view),
+            );
+            // Stable, so loaded rows keep their order and a send goes after a loaded row of the
+            // same instant.
+            messages
+                .sort_by_key(|message| (message.at, matches!(message.key, MessageKey::Local(_))));
+        }
         let view = ConversationView {
             chat_id: open.chat_id,
             title: open.title.clone(),
@@ -1487,6 +1980,8 @@ impl State {
             messages,
             has_older: open.has_older,
             loading_older: open.loading_older,
+            has_newer: open.has_newer,
+            loading_newer: open.loading_newer,
             can_send,
         };
         if self.shown_conversation.as_ref() != Some(&view) {
@@ -1509,7 +2004,14 @@ impl State {
                 }
             }
             // The database answered, so it is readable again.
-            Ok(_) if matches!(tag, Tag::ChatsList | Tag::History { .. }) => self.db_tries = 0,
+            Ok(_)
+                if matches!(
+                    tag,
+                    Tag::ChatsList | Tag::History { .. } | Tag::After { .. }
+                ) =>
+            {
+                self.db_tries = 0;
+            }
             Ok(_) => {}
         }
         match tag {
@@ -1519,9 +2021,10 @@ impl State {
             Tag::ChatsList => self.chats_listed(result.as_ref().ok(), out),
             Tag::History {
                 chat_id,
-                older,
+                kind,
                 open,
-            } => self.history(chat_id, older, open, result.ok(), out),
+            } => self.history(chat_id, kind, open, result.ok(), now, out),
+            Tag::After { chat_id, open } => self.after_answered(chat_id, open, result, now, out),
             Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, parse(result), out),
             Tag::Send { local } => self.send_answered(local, result, now, out),
             Tag::Search { seq } => self.search_answered(seq, result, out),
@@ -1532,7 +2035,7 @@ impl State {
     /// answer needs; false passes it on to the request's own handler.
     fn refused(&mut self, tag: Tag, code: i64, now: Now, out: &mut Vec<Effect>) -> bool {
         match (tag, code) {
-            (Tag::ChatsList | Tag::History { .. }, DATABASE_UNAVAILABLE) => {
+            (Tag::ChatsList | Tag::History { .. } | Tag::After { .. }, DATABASE_UNAVAILABLE) => {
                 // A list stays counted as waiting, so no refresh goes out on top of the retry.
                 let wait = self.database_unreadable(out);
                 self.db_retries.push((now.mono + wait, tag));
@@ -1597,9 +2100,10 @@ impl State {
                 Tag::ChatsList => self.ask_for_list(now, out),
                 Tag::History {
                     chat_id,
-                    older,
+                    kind,
                     open,
-                } => self.ask_history_again(chat_id, older, open, out),
+                } => self.ask_history_again(chat_id, kind, open, out),
+                Tag::After { chat_id, open } => self.ask_after_again(chat_id, open, out),
                 Tag::Status(StatusFor::Startup) => {
                     out.push(request("status", None, Tag::Status(StatusFor::Startup)));
                 }
@@ -1611,7 +2115,13 @@ impl State {
 
     /// Asks again for a page that found the database unreadable, unless the window has since left
     /// the opening that asked.
-    fn ask_history_again(&self, chat_id: i64, older: bool, generation: u64, out: &mut Vec<Effect>) {
+    fn ask_history_again(
+        &self,
+        chat_id: i64,
+        kind: HistoryKind,
+        generation: u64,
+        out: &mut Vec<Effect>,
+    ) {
         let Some(open) = self
             .open
             .as_ref()
@@ -1619,13 +2129,75 @@ impl State {
         else {
             return;
         };
-        let end = match (older, open.messages.first()) {
-            (false, _) => None,
-            (true, Some(oldest)) => Some(oldest.created_at),
-            // `LoadOlder` asks only once a message is loaded, and loaded messages stay.
-            (true, None) => return,
+        if kind == HistoryKind::Newer {
+            let Some(probe) = open.newer_probe else {
+                return;
+            };
+            let (start, end) = match probe.phase {
+                ProbePhase::Expanding {
+                    known_empty_up_to,
+                    window_end,
+                    ..
+                } => (known_empty_up_to, window_end),
+                ProbePhase::Bisecting { low, probe_end, .. } => (low, Some(probe_end)),
+            };
+            out.push(padded_history_range_request(
+                chat_id, generation, start, end,
+            ));
+            return;
+        }
+        let end = match kind {
+            HistoryKind::Initial => None,
+            HistoryKind::Older => {
+                // `LoadOlder` asks only once a message is loaded, and loaded messages stay.
+                let Some(oldest) = open.messages.first() else {
+                    return;
+                };
+                Some(oldest.created_at)
+            }
+            HistoryKind::Anchor => {
+                let Some((_, at)) = open.anchor else {
+                    return;
+                };
+                Some(anchor_end(at))
+            }
+            HistoryKind::AnchorRetry => {
+                let Some((_, at)) = open.anchor else {
+                    return;
+                };
+                Some(anchor_retry_end(at))
+            }
+            HistoryKind::Newer => unreachable!(),
         };
-        out.push(history_request(chat_id, generation, end));
+        out.push(history_request(chat_id, generation, kind, end));
+    }
+
+    fn ask_after_again(&self, chat_id: i64, generation: u64, out: &mut Vec<Effect>) {
+        let Some(open) = self
+            .open
+            .as_ref()
+            .filter(|open| open.chat_id == chat_id && open.generation == generation)
+        else {
+            return;
+        };
+        let Some(since_rowid) = open
+            .after_cursor
+            .or_else(|| open.forward_floor().map(|(_, id)| id))
+        else {
+            return;
+        };
+        out.push(after_request(chat_id, generation, since_rowid));
+    }
+
+    fn clear_loading_newer(&mut self, chat_id: i64, generation: u64) {
+        if let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.chat_id == chat_id && open.generation == generation)
+        {
+            open.loading_newer = false;
+            open.newer_probe = None;
+        }
     }
 
     /// A request the runner could not hand to a link: no answer will come, so what waits on it
@@ -1638,9 +2210,10 @@ impl State {
             Tag::ChatsList => self.chats_listed(None, out),
             Tag::History {
                 chat_id,
-                older,
+                kind,
                 open,
-            } => self.history(chat_id, older, open, None, out),
+            } => self.history(chat_id, kind, open, None, now, out),
+            Tag::After { chat_id, open } => self.clear_loading_newer(chat_id, open),
             Tag::ChatsGet(chat_id) => self.chat_fetched(chat_id, None, out),
             Tag::Send { local } => self.send_not_taken(local, now, out),
             Tag::Search { seq } => self.search_not_sent(seq, out),
@@ -1676,6 +2249,7 @@ impl State {
         }
         self.chats_get = status.methods.iter().any(|m| m == "chats.get");
         self.messages_search = status.methods.iter().any(|m| m == "messages.search");
+        self.messages_after = status.methods.iter().any(|m| m == "messages.after");
         self.attachments_dir = status.database.path.as_deref().and_then(messages_dir);
         self.phase = Phase::Subscribing;
         out.push(request(
@@ -1739,6 +2313,21 @@ impl State {
             out.push(Effect::Emit(Event::Link(LinkState::Connected)));
             if self.relinked {
                 self.reload_open(out);
+                if let Some(open) = self.open.as_ref().filter(|o| o.has_newer && !o.loaded)
+                    && let Some((_, at)) = open.anchor
+                {
+                    let (kind, end) = if open.anchor_retrying {
+                        (HistoryKind::AnchorRetry, anchor_retry_end(at))
+                    } else {
+                        (HistoryKind::Anchor, anchor_end(at))
+                    };
+                    out.push(history_request(
+                        open.chat_id,
+                        open.generation,
+                        kind,
+                        Some(end),
+                    ));
+                }
             }
         } else {
             // Without the watch feed no new message would arrive; a new link subscribes again.
@@ -1901,10 +2490,10 @@ impl State {
         let chat_id = row.chat_id;
         let created_at = row.created_at;
         let unread = !row.is_from_me && row.is_read != Some(true);
-        let is_open = self
+        let is_live_open = self
             .open
             .as_ref()
-            .is_some_and(|open| open.chat_id == chat_id);
+            .is_some_and(|open| open.chat_id == chat_id && !open.has_newer);
         if row.is_reaction {
             if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
                 open.react(&row);
@@ -1932,7 +2521,11 @@ impl State {
                 );
                 self.previews.pump(out);
             }
-            if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
+            if let Some(open) = self
+                .open
+                .as_mut()
+                .filter(|open| open.chat_id == chat_id && !open.has_newer)
+            {
                 open.messages.push(Loaded::new(row));
                 open.messages.sort_by_key(|m| (m.created_at, m.id));
             }
@@ -1943,7 +2536,7 @@ impl State {
         };
         // Forward only: a row delivered late must not move its chat down.
         chat.last_message_at = chat.last_message_at.max(Some(created_at));
-        if unread && !is_open {
+        if unread && !is_live_open {
             chat.unread_count = Some(chat.unread_count.unwrap_or(0) + 1);
         }
         self.sort_chats();
@@ -1981,23 +2574,25 @@ impl State {
     /// while it was out supply them; when requested by `open_chat`, opens the chat directly.
     fn chat_fetched(&mut self, chat_id: i64, chat: Option<Chat>, out: &mut Vec<Effect>) {
         let held = self.held.remove(&chat_id);
-        let opening = self.pending_open == Some(chat_id);
-        if opening {
+        let opening = self
+            .pending_open
+            .filter(|pending| pending.chat_id == chat_id);
+        if opening.is_some() {
             self.pending_open = None;
         }
         let Some(mut chat) = chat else {
-            if opening {
+            if opening.is_some() {
                 out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
             }
             return;
         };
         if chat.id != chat_id {
-            if opening {
+            if opening.is_some() {
                 out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
             }
             return;
         }
-        if held.is_none() && !opening {
+        if held.is_none() && opening.is_none() {
             return;
         }
         let name_changed = self.learn_chat_name(&chat);
@@ -2015,8 +2610,8 @@ impl State {
         } else if name_changed {
             self.emit_chats(out);
         }
-        if opening {
-            self.open_loaded_chat(&chat, out);
+        if let Some(pending) = opening {
+            self.open_loaded(&chat, pending.anchor, out);
         }
     }
 
@@ -2146,8 +2741,10 @@ impl State {
         // so the next link that finds the database unreadable tells it again.
         self.db_retries.clear();
         self.db_tries = 0;
-        if let Some(chat_id) = self.pending_open.take() {
-            out.push(Effect::Emit(Event::OpenChatFailed { chat_id }));
+        if let Some(pending) = self.pending_open.take() {
+            out.push(Effect::Emit(Event::OpenChatFailed {
+                chat_id: pending.chat_id,
+            }));
         }
         if let Some((_, query)) = self.active_search.take() {
             self.search_seq = self.search_seq.wrapping_add(1);
@@ -2160,6 +2757,8 @@ impl State {
         }
         if let Some(open) = &mut self.open {
             open.loading_older = false;
+            open.loading_newer = false;
+            open.newer_probe = None;
         }
         // Every way the state loses or stops a link passes here. A send still waiting may have
         // gone out, and an echo already seen can still settle it.
@@ -2317,6 +2916,35 @@ fn reactor(is_from_me: bool, sender: &str) -> String {
 }
 
 impl Open {
+    fn count_new(&self, rows: &[Message]) -> usize {
+        rows.iter()
+            .filter(|row| !self.messages.iter().any(|known| known.id == row.id))
+            .count()
+    }
+
+    fn merge_rows(&mut self, rows: Vec<Message>) -> usize {
+        let mut added = 0;
+        for row in rows {
+            let loaded = Loaded::new(row);
+            if let Some(known) = self.messages.iter_mut().find(|m| m.id == loaded.id) {
+                *known = loaded;
+            } else {
+                self.messages.push(loaded);
+                added += 1;
+            }
+        }
+        // Rows can share a timestamp, so the id settles their order.
+        self.messages.sort_by_key(|m| (m.created_at, m.id));
+        added
+    }
+
+    fn forward_floor(&self) -> Option<(Timestamp, i64)> {
+        self.messages
+            .last()
+            .map(|m| (m.created_at, m.id))
+            .or_else(|| self.anchor.map(|(id, at)| (at, id)))
+    }
+
     /// Applies a reaction row to the message it answers, if that message is loaded. Adding one
     /// already there, or removing one that is not, changes nothing.
     fn react(&mut self, row: &Message) {
@@ -2464,8 +3092,123 @@ fn fatal_exit(
     }
 }
 
-/// A `messages.history` request for a page; `end` pages back from a message's time.
-fn history_request(chat_id: i64, generation: u64, end: Option<Timestamp>) -> Effect {
+fn anchor_end(at: Timestamp) -> Timestamp {
+    at.checked_add(Duration::from_secs(1)).unwrap_or(at)
+}
+
+fn anchor_retry_end(at: Timestamp) -> Timestamp {
+    at.checked_add(Duration::from_millis(1)).unwrap_or(at)
+}
+
+fn next_expand_window(
+    known_empty_up_to: Timestamp,
+    step_index: usize,
+    now_wall: Timestamp,
+) -> Option<Timestamp> {
+    let secs = *EXPAND_STEPS_SECS.get(step_index)?;
+    let candidate = known_empty_up_to
+        .checked_add(Duration::from_secs(u64::try_from(secs).ok()?))
+        .unwrap_or(Timestamp::MAX);
+    // Only clamp to an open-ended tail query when the wall clock actually lies ahead of the probe.
+    if now_wall > known_empty_up_to && candidate >= now_wall {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+fn midpoint(low: Timestamp, high: Timestamp) -> Timestamp {
+    if high <= low {
+        return high;
+    }
+    let half = high.duration_since(low) / 2;
+    low.checked_add(half).unwrap_or(high)
+}
+
+fn batch_continuity(
+    open: &Open,
+    probe: NewerProbe,
+    known_empty_up_to: Timestamp,
+    rows: &[Message],
+) -> Option<(bool, Timestamp)> {
+    let min_row = rows.iter().min_by_key(|r| (r.created_at, r.id))?;
+    let (min_ts, min_id) = (min_row.created_at, min_row.id);
+    let any_in_open = rows
+        .iter()
+        .any(|r| open.messages.iter().any(|m| m.id == r.id));
+    let reaches_empty = known_empty_up_to > probe.floor_ts && min_ts <= known_empty_up_to;
+    let at_or_before_floor = (min_ts, min_id) <= (probe.floor_ts, probe.floor_id);
+    Some((any_in_open || reaches_empty || at_or_before_floor, min_ts))
+}
+
+fn advance_expand_step(
+    open: &mut Open,
+    probe: NewerProbe,
+    next_empty: Timestamp,
+    next_step: usize,
+    now_wall: Timestamp,
+    out: &mut Vec<Effect>,
+) {
+    let next_end = next_expand_window(next_empty, next_step, now_wall);
+    open.newer_probe = Some(NewerProbe {
+        phase: ProbePhase::Expanding {
+            known_empty_up_to: next_empty,
+            step_index: next_step,
+            window_end: next_end,
+        },
+        ..probe
+    });
+    out.push(padded_history_range_request(
+        open.chat_id,
+        open.generation,
+        next_empty,
+        next_end,
+    ));
+}
+
+fn advance_bisect_left_empty(
+    open: &mut Open,
+    probe: NewerProbe,
+    high: Timestamp,
+    probe_end: Timestamp,
+    steps: u8,
+    out: &mut Vec<Effect>,
+) {
+    let next_steps = steps + 1;
+    if next_steps >= MAX_BISECT || probe_end >= high {
+        open.loading_newer = false;
+        open.newer_probe = None;
+        return;
+    }
+    let next_probe = if high.duration_since(probe_end) <= SignedDuration::from_millis(2) {
+        high
+    } else {
+        midpoint(probe_end, high)
+    };
+    open.newer_probe = Some(NewerProbe {
+        phase: ProbePhase::Bisecting {
+            low: probe_end,
+            high,
+            probe_end: next_probe,
+            steps: next_steps,
+        },
+        ..probe
+    });
+    out.push(padded_history_range_request(
+        open.chat_id,
+        open.generation,
+        probe_end,
+        Some(next_probe),
+    ));
+}
+
+/// A `messages.history` request for a page; `end` pages back from a timestamp.
+fn history_request(
+    chat_id: i64,
+    generation: u64,
+    kind: HistoryKind,
+    end: Option<Timestamp>,
+) -> Effect {
     let mut params = json!({"chat_id": chat_id, "limit": HISTORY_LIMIT, "attachments": true});
     if let Some(end) = end {
         params["end"] = format!("{end:.3}").into();
@@ -2475,7 +3218,53 @@ fn history_request(chat_id: i64, generation: u64, end: Option<Timestamp>) -> Eff
         Some(params),
         Tag::History {
             chat_id,
-            older: end.is_some(),
+            kind,
+            open: generation,
+        },
+    )
+}
+
+/// A `messages.history` forward-probe request padded by 1 ms on each bound so `.3` formatting and
+/// inclusive vs. exclusive server filters never drop boundary-timestamp rows.
+fn padded_history_range_request(
+    chat_id: i64,
+    generation: u64,
+    start: Timestamp,
+    end: Option<Timestamp>,
+) -> Effect {
+    let padded_start = start.checked_sub(Duration::from_millis(1)).unwrap_or(start);
+    let mut params = json!({
+        "chat_id": chat_id,
+        "limit": HISTORY_LIMIT,
+        "attachments": true,
+        "start": format!("{padded_start:.3}"),
+    });
+    if let Some(end) = end {
+        let padded_end = end.checked_add(Duration::from_millis(1)).unwrap_or(end);
+        params["end"] = format!("{padded_end:.3}").into();
+    }
+    request(
+        "messages.history",
+        Some(params),
+        Tag::History {
+            chat_id,
+            kind: HistoryKind::Newer,
+            open: generation,
+        },
+    )
+}
+
+fn after_request(chat_id: i64, generation: u64, since_rowid: i64) -> Effect {
+    request(
+        "messages.after",
+        Some(json!({
+            "chat_id": chat_id,
+            "since_rowid": since_rowid,
+            "limit": HISTORY_LIMIT,
+            "attachments": true,
+        })),
+        Tag::After {
+            chat_id,
             open: generation,
         },
     )
@@ -2594,6 +3383,7 @@ mod tests {
         state: State,
         t0: Instant,
         at: Duration,
+        wall_base: Timestamp,
     }
 
     impl Run {
@@ -2619,6 +3409,7 @@ mod tests {
                 state: State::new(config),
                 t0: Instant::now(),
                 at: Duration::ZERO,
+                wall_base: Timestamp::UNIX_EPOCH,
             }
         }
 
@@ -2631,7 +3422,7 @@ mod tests {
         fn now(&self) -> Now {
             Now {
                 mono: self.t0 + self.at,
-                wall: Timestamp::UNIX_EPOCH.checked_add(self.at).unwrap(),
+                wall: self.wall_base.checked_add(self.at).unwrap(),
             }
         }
 
@@ -3517,11 +4308,12 @@ mod tests {
     }
 
     fn history_tag(chat_id: i64, older: bool, open: u64) -> Tag {
-        Tag::History {
-            chat_id,
-            older,
-            open,
-        }
+        let kind = if older {
+            HistoryKind::Older
+        } else {
+            HistoryKind::Initial
+        };
+        history_kind_tag(chat_id, kind, open)
     }
 
     fn open(chat_id: i64) -> Input {
@@ -5583,6 +6375,7 @@ mod tests {
             }),
             t0: Instant::now(),
             at: Duration::ZERO,
+            wall_base: Timestamp::UNIX_EPOCH,
         };
         run.connect(ready());
         run.answer(Tag::ChatsList, chats());
@@ -6003,6 +6796,7 @@ mod tests {
             }),
             t0: Instant::now(),
             at: Duration::ZERO,
+            wall_base: Timestamp::UNIX_EPOCH,
         };
         no_db.connect(status);
         no_db.answer(Tag::ChatsList, chats());
@@ -6524,5 +7318,1464 @@ mod tests {
         );
         run.handle(open(13));
         assert!(events(&run.handle(ended())).contains(&&Event::OpenChatFailed { chat_id: 13 }));
+    }
+
+    fn open_at(chat_id: i64, message_id: i64, at: Timestamp) -> Input {
+        Input::Action(Action::OpenChatAt {
+            chat_id,
+            message_id,
+            at,
+        })
+    }
+
+    fn history_kind_tag(chat_id: i64, kind: HistoryKind, open: u64) -> Tag {
+        Tag::History {
+            chat_id,
+            kind,
+            open,
+        }
+    }
+
+    #[test]
+    fn open_chat_at_anchors_with_end_plus_one_second_and_sets_has_newer() {
+        let mut run = ready_with_previews(false, 10_000);
+        let anchor_at = at_time("2026-06-01T12:00:00.250Z");
+        let effects = run.handle(open_at(1, 42, anchor_at));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "end": "2026-06-01T12:00:01.250Z",
+                }))
+            )]
+        );
+        assert_eq!(
+            tags(&effects),
+            [history_kind_tag(1, HistoryKind::Anchor, 1)]
+        );
+        let loading_view = conversation(&effects).expect("initial anchored view");
+        assert!(loading_view.has_newer);
+        assert!(!loading_view.loading_newer);
+
+        let mut photo_msg = attachment_msg(1, 42, &[valid_photo_att(42, Some(1_000))]);
+        photo_msg["created_at"] = json!("2026-06-01T12:00:00.250Z");
+        let mut follow_msg = row(43, "synthetic follow-up");
+        follow_msg["created_at"] = json!("2026-06-01T12:00:00.500Z");
+
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [follow_msg, photo_msg]}),
+        );
+        assert!(
+            convert_jobs(&effects).is_empty(),
+            "anchored open must not queue photo auto-prefetch: {effects:?}"
+        );
+        assert_eq!(tags(&effects), [history_kind_tag(1, HistoryKind::Newer, 1)]);
+        let view = conversation(&effects).expect("anchored conversation");
+        assert!(view.has_newer);
+        assert!(view.loading_newer);
+        assert!(!view.has_older);
+        assert_eq!(ids(&view), [42, 43]);
+
+        // An empty anchor page leaves has_older false and auto-starts load_newer from open.anchor.
+        let effects = run.handle(open_at(2, 90, anchor_at));
+        assert_eq!(
+            tags(&effects),
+            [history_kind_tag(2, HistoryKind::Anchor, 2)]
+        );
+        let initial_view = conversation(&effects).expect("initial empty anchored conversation");
+        assert!(initial_view.has_newer);
+        assert!(!initial_view.loading_newer);
+        assert!(!initial_view.has_older);
+        let empty = run.answer(
+            history_kind_tag(2, HistoryKind::Anchor, 2),
+            json!({"messages": []}),
+        );
+        assert_eq!(tags(&empty), [history_kind_tag(2, HistoryKind::Newer, 2)]);
+        let empty_view = conversation(&empty).expect("empty anchor triggers load_newer");
+        assert!(empty_view.loading_newer);
+        let open_state = run.state.open.as_ref().unwrap();
+        assert!(open_state.loaded);
+        assert!(!open_state.has_older);
+        assert!(open_state.has_newer);
+        assert!(open_state.loading_newer);
+        assert_eq!(run.handle(Input::Action(Action::LoadOlder)), []);
+    }
+
+    #[test]
+    fn open_chat_at_is_noop_when_message_already_loaded() {
+        let mut run = ready_run();
+        let initial = opened(&mut run, 1, page(10..15));
+        assert!(!initial.has_newer);
+        assert_eq!(ids(&initial), [10, 11, 12, 13, 14]);
+
+        let effects = run.handle(open_at(1, 10, at_time("2026-06-01T12:00:00.000Z")));
+        assert!(requests(&effects).is_empty(), "{effects:?}");
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(!run.state.open.as_ref().unwrap().has_newer);
+        assert_eq!(run.state.open.as_ref().unwrap().generation, 1);
+
+        let anchor_at = at_time("2026-06-01T10:00:00.000Z");
+        let effects = run.handle(open_at(1, 2, anchor_at));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "end": "2026-06-01T10:00:01.000Z",
+                }))
+            )]
+        );
+        assert_eq!(
+            tags(&effects),
+            [history_kind_tag(1, HistoryKind::Anchor, 2)]
+        );
+        let view = conversation(&effects).expect("bumped generation view");
+        assert!(view.has_newer);
+        assert!(!view.loading_newer);
+    }
+
+    #[test]
+    fn open_chat_at_fetches_unlisted_chat_via_chats_get() {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.250Z");
+        let effects = run.handle(open_at(99, 777, anchor_at));
+        assert_eq!(
+            requests(&effects),
+            [("chats.get", Some(json!({"chat_id": 99})))]
+        );
+
+        let mut fetched = fixture("chats-get.json");
+        fetched["id"] = json!(99);
+        let effects = run.answer(Tag::ChatsGet(99), fetched);
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 99,
+                    "limit": 50,
+                    "attachments": true,
+                    "end": "2026-06-01T12:00:01.250Z",
+                }))
+            )]
+        );
+        assert_eq!(
+            tags(&effects),
+            [history_kind_tag(99, HistoryKind::Anchor, 1)]
+        );
+        let view = conversation(&effects).expect("opened fetched anchored chat");
+        assert_eq!(view.chat_id, 99);
+        assert!(view.has_newer);
+        assert!(!view.loading_newer);
+
+        // CloseChat cancels a pending anchored open before chats.get answers.
+        run.handle(open_at(10, 888, anchor_at));
+        run.handle(Input::Action(Action::CloseChat));
+        let mut chat10 = fixture("chats-get.json");
+        chat10["id"] = json!(10);
+        assert_eq!(run.answer(Tag::ChatsGet(10), chat10), []);
+
+        // Disconnected or unsupported chats.get emits OpenChatFailed.
+        run.handle(ended());
+        assert_eq!(
+            events(&run.handle(open_at(99, 777, anchor_at))),
+            [&Event::OpenChatFailed { chat_id: 99 }]
+        );
+    }
+
+    fn burst_after(anchor_at: Timestamp) -> Vec<Value> {
+        (100..150)
+            .map(|id| {
+                let offset_ms = u64::try_from(id - 99).unwrap() * 10;
+                let ts = anchor_at
+                    .checked_add(Duration::from_millis(offset_ms))
+                    .unwrap();
+                let mut msg = row(id, "burst");
+                msg["created_at"] = json!(format!("{ts:.3}"));
+                msg
+            })
+            .collect()
+    }
+
+    #[test]
+    fn open_chat_at_retries_at_plus_1ms_when_full_page_is_all_after_anchor() {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.250Z");
+        run.handle(open_at(1, 42, anchor_at));
+
+        let burst = burst_after(anchor_at);
+
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": burst}),
+        );
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "end": "2026-06-01T12:00:00.251Z",
+                }))
+            )]
+        );
+        assert_eq!(
+            tags(&effects),
+            [history_kind_tag(1, HistoryKind::AnchorRetry, 1)]
+        );
+        // Un-anchored burst rows are neither emitted nor merged while AnchorRetry is in flight,
+        // and both LoadOlder and premature LoadNewer stay blocked until loaded is true.
+        assert!(conversation(&effects).is_none(), "{effects:?}");
+        let open_state = run.state.open.as_ref().unwrap();
+        assert!(!open_state.loaded);
+        assert!(open_state.anchor_retrying);
+        assert!(!open_state.has_older);
+        assert_eq!(run.handle(Input::Action(Action::LoadOlder)), []);
+        assert_eq!(run.handle(Input::Action(Action::LoadNewer)), []);
+
+        let mut anchor_msg = row(42, "anchor target");
+        anchor_msg["created_at"] = json!("2026-06-01T12:00:00.250Z");
+        let mut before_msg = row(41, "before anchor");
+        before_msg["created_at"] = json!("2026-06-01T11:59:59.000Z");
+
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::AnchorRetry, 1),
+            json!({"messages": [anchor_msg, before_msg]}),
+        );
+        assert_eq!(tags(&effects), [history_kind_tag(1, HistoryKind::Newer, 1)]);
+        let view = conversation(&effects).expect("anchored retry view");
+        assert!(view.has_newer);
+        assert!(view.loading_newer);
+        assert!(!view.has_older);
+        assert_eq!(ids(&view), [41, 42]);
+        let open_state = run.state.open.as_ref().unwrap();
+        assert!(open_state.loaded);
+        assert!(!open_state.anchor_retrying);
+
+        // Forward paging then brings in the burst rows in order from the anchor.
+        let newer = run.answer(
+            history_kind_tag(1, HistoryKind::Newer, 1),
+            json!({"messages": &burst[..10]}),
+        );
+        let newer_view = conversation(&newer).expect("newer burst view");
+        let expected_ids: Vec<i64> = [41, 42].into_iter().chain(100..110).collect();
+        assert_eq!(ids(&newer_view), expected_ids);
+
+        // If any row in a full Anchor page is at or before `at`, no AnchorRetry is issued.
+        let mut with_anchor = burst;
+        with_anchor[0]["created_at"] = json!("2026-06-01T12:00:00.250Z");
+        run.handle(open_at(3, 100, anchor_at));
+        let effects = run.answer(
+            history_kind_tag(3, HistoryKind::Anchor, 2),
+            json!({"messages": with_anchor}),
+        );
+        assert_eq!(tags(&effects), [history_kind_tag(3, HistoryKind::Newer, 2)]);
+        let view3 = conversation(&effects).unwrap();
+        assert!(view3.has_older);
+        assert!(view3.loading_newer);
+    }
+
+    #[test]
+    fn open_chat_at_retries_anchor_and_anchor_retry_on_database_unavailable() {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.250Z");
+        run.handle(open_at(2, 70, anchor_at));
+        run.answer_error(
+            history_kind_tag(2, HistoryKind::Anchor, 1),
+            database_unavailable(),
+        );
+        let retry = run.tick_at(secs(1));
+        assert_eq!(
+            requests(&retry),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 2,
+                    "limit": 50,
+                    "attachments": true,
+                    "end": "2026-06-01T12:00:01.250Z",
+                }))
+            )]
+        );
+        assert_eq!(tags(&retry), [history_kind_tag(2, HistoryKind::Anchor, 1)]);
+
+        run.answer(
+            history_kind_tag(2, HistoryKind::Anchor, 1),
+            json!({"messages": burst_after(anchor_at)}),
+        );
+        run.answer_error(
+            history_kind_tag(2, HistoryKind::AnchorRetry, 1),
+            database_unavailable(),
+        );
+        let retry = run.tick_at(secs(2));
+        assert_eq!(
+            requests(&retry),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 2,
+                    "limit": 50,
+                    "attachments": true,
+                    "end": "2026-06-01T12:00:00.251Z",
+                }))
+            )]
+        );
+        assert_eq!(
+            tags(&retry),
+            [history_kind_tag(2, HistoryKind::AnchorRetry, 1)]
+        );
+    }
+
+    #[test]
+    fn detached_window_blocks_live_splice_preserves_unread_and_skips_reload() {
+        let mut run = ready_run();
+        // Mark chat 1 seen first so unread transitions cleanly from false to true.
+        run.handle(Input::Action(Action::Seen { chat_id: 1 }));
+        let anchor_at = at_time("2026-06-01T12:00:00.250Z");
+        run.handle(open_at(1, 42, anchor_at));
+        let mut anchor_msg = row(42, "anchor");
+        anchor_msg["guid"] = json!("M42");
+        anchor_msg["created_at"] = json!("2026-06-01T12:00:00.250Z");
+        let view = conversation(&run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [anchor_msg]}),
+        ))
+        .unwrap();
+        assert!(view.has_newer);
+        assert_eq!(ids(&view), [42]);
+
+        // Live message for chat 1 updates chat list time & unread, never splices into open.messages.
+        let effects = run.handle(live(incoming(1, 500, "2026-12-09T13:00:00.000Z")));
+        assert!(
+            conversation(&effects).is_none(),
+            "detached conversation must not change on new live row: {effects:?}"
+        );
+        let list = chat_list(&effects).expect("chat list updated");
+        let chat1 = list.iter().find(|c| c.id == 1).unwrap();
+        assert_eq!(chat1.last_message_at, Some(at_time("2026-12-09T13:00:00Z")));
+        assert!(chat1.unread);
+        assert_eq!(run.state.chats[0].unread_count, Some(3));
+
+        // Reactions, edits, and unsends targeting already-loaded rows still apply.
+        let reaction = live(json!({
+            "id": 501,
+            "chat_id": 1,
+            "guid": "R501",
+            "is_from_me": false,
+            "sender": "+15555550101",
+            "created_at": "2026-12-09T13:01:00.000Z",
+            "is_reaction": true,
+            "reaction_type": "like",
+            "is_reaction_add": true,
+            "reacted_to_guid": "p:0/M42",
+        }));
+        let view = conversation(&run.handle(reaction)).expect("reaction applied");
+        assert_eq!(liked_count(&view, 0), 1);
+
+        let edited = live(json!({
+            "id": 42,
+            "chat_id": 1,
+            "guid": "M42",
+            "sender": "+15555550101",
+            "is_from_me": false,
+            "text": "edited anchor",
+            "created_at": "2026-06-01T12:00:00.250Z",
+            "edited_at": "2026-12-09T13:02:00.000Z",
+            "type": "edited",
+        }));
+        let view = conversation(&run.handle(edited)).expect("edit applied");
+        assert_eq!(
+            view.messages[0].body,
+            Body::Text("edited anchor".to_owned())
+        );
+        assert!(view.messages[0].edited);
+        assert_eq!(liked_count(&view, 0), 1);
+
+        let unsent = live(json!({
+            "id": 42,
+            "chat_id": 1,
+            "guid": "M42",
+            "sender": "+15555550101",
+            "is_from_me": false,
+            "text": "",
+            "created_at": "2026-06-01T12:00:00.250Z",
+            "unsent_at": "2026-12-09T13:03:00.000Z",
+            "type": "unsent",
+        }));
+        let view = conversation(&run.handle(unsent)).expect("unsend applied");
+        assert_eq!(view.messages[0].body, Body::Unsent);
+
+        // Reconnect (relinked) does NOT reload the detached chat with live tail.
+        run.handle(ended());
+        run.ticks_until(secs(1));
+        let effects = link_up(&mut run);
+        assert!(
+            requests(&effects)
+                .iter()
+                .all(|(method, _)| *method != "messages.history"),
+            "reconnect must not reload detached window: {effects:?}"
+        );
+
+        // Overflow does NOT reload the detached chat either.
+        let overflow_effects = run.handle(notify(&fixture("notify-overflow.json")));
+        assert_eq!(
+            requests(&overflow_effects)
+                .into_iter()
+                .map(|(method, _)| method)
+                .collect::<Vec<_>>(),
+            ["watch.subscribe"]
+        );
+
+        // contacts_status ready does NOT reload the detached chat either.
+        let mut pending_run = Run::new();
+        pending_run.connect(pending());
+        pending_run.answer(Tag::ChatsList, chats());
+        pending_run.handle(open_at(1, 42, anchor_at));
+        pending_run.tick_at(secs(2));
+        let effects = pending_run.answer(CONTACTS, ready());
+        assert_eq!(requests(&effects), [("chats.list", Some(list_params()))]);
+    }
+
+    #[test]
+    fn send_text_and_jump_to_latest_return_to_live_tail() {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.250Z");
+        run.handle(open_at(1, 42, anchor_at));
+        let view = conversation(&run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row(42, "old message")]}),
+        ))
+        .unwrap();
+        assert!(view.has_newer);
+
+        // JumpToLatest also cancels any pending_open for an unlisted chat.
+        run.handle(open(99));
+        assert!(run.state.pending_open.is_some());
+        let effects = run.handle(Input::Action(Action::JumpToLatest));
+        assert!(run.state.pending_open.is_none());
+        let mut chat99 = fixture("chats-get.json");
+        chat99["id"] = json!(99);
+        assert_eq!(run.answer(Tag::ChatsGet(99), chat99), []);
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({"chat_id": 1, "limit": 50, "attachments": true}))
+            )]
+        );
+        assert_eq!(
+            tags(&effects),
+            [history_kind_tag(1, HistoryKind::Initial, 2)]
+        );
+        let reset_view = conversation(&effects).expect("reset view");
+        assert_eq!(reset_view.messages, []);
+        assert!(!reset_view.has_newer);
+        assert!(!reset_view.loading_newer);
+
+        // Stale response from generation 1 is ignored; generation 2 loads live tail.
+        assert_eq!(
+            run.answer(
+                history_kind_tag(1, HistoryKind::AnchorRetry, 1),
+                page(40..42),
+            ),
+            []
+        );
+        let live_view =
+            conversation(&run.answer(history_kind_tag(1, HistoryKind::Initial, 2), page(200..203)))
+                .unwrap();
+        assert_eq!(ids(&live_view), [200, 201, 202]);
+        assert!(!live_view.has_newer);
+
+        // JumpToLatest while already at live tail is a no-op.
+        assert_eq!(run.handle(Input::Action(Action::JumpToLatest)), []);
+
+        // SendText while detached sends AND resets back to the live tail with outgoing shown.
+        run.handle(open_at(1, 42, anchor_at));
+        run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 3),
+            json!({"messages": [row(42, "old message")]}),
+        );
+        let effects = run.handle(say("back to live"));
+        assert_eq!(
+            requests(&effects),
+            [
+                (
+                    "send",
+                    Some(json!({"chat_guid": "iMessage;-;+15555550101", "text": "back to live"}))
+                ),
+                (
+                    "messages.history",
+                    Some(json!({"chat_id": 1, "limit": 50, "attachments": true}))
+                ),
+            ]
+        );
+        assert_eq!(
+            tags(&effects),
+            [send_tag(1), history_kind_tag(1, HistoryKind::Initial, 4),]
+        );
+        let sending_view = conversation(&effects).expect("sending view after jump");
+        assert!(!sending_view.has_newer);
+        assert!(!sending_view.loading_newer);
+        assert_eq!(local_rows(&sending_view), [(1, SendState::Sending)]);
+        assert_eq!(
+            sending_view.messages[0].body,
+            Body::Text("back to live".to_owned())
+        );
+
+        let after_history =
+            conversation(&run.answer(history_kind_tag(1, HistoryKind::Initial, 4), page(200..203)))
+                .unwrap();
+        assert!(!after_history.has_newer);
+        assert_eq!(local_rows(&after_history), [(1, SendState::Sending)]);
+        assert_eq!(after_history.messages.len(), 4);
+    }
+
+    fn ready_with_messages_after() -> Run {
+        let mut status = ready();
+        status["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("messages.after"));
+        let mut run = Run::new();
+        run.connect(status);
+        run.answer(Tag::ChatsList, chats());
+        run
+    }
+
+    fn set_wall(run: &mut Run, wall: Timestamp) {
+        run.wall_base = wall;
+    }
+
+    fn ms_after(base: Timestamp, ms: i64) -> Timestamp {
+        if ms >= 0 {
+            base.checked_add(Duration::from_millis(u64::try_from(ms).unwrap()))
+                .unwrap()
+        } else {
+            base.checked_sub(Duration::from_millis(u64::try_from(-ms).unwrap()))
+                .unwrap()
+        }
+    }
+
+    fn row_ts(id: i64, ts: Timestamp, text: &str) -> Value {
+        let mut msg = row(id, text);
+        msg["created_at"] = json!(format!("{ts:.3}"));
+        msg
+    }
+
+    struct FakeHistoryStore {
+        rows: Vec<Value>,
+        inclusive: bool,
+    }
+
+    impl FakeHistoryStore {
+        fn query(&self, params: Option<&Value>) -> Value {
+            let params = params.expect("messages.history params");
+            let limit = usize::try_from(params["limit"].as_u64().unwrap()).unwrap();
+            let start = params.get("start").and_then(Value::as_str).map(at_time);
+            let end = params.get("end").and_then(Value::as_str).map(at_time);
+            let mut matched: Vec<(Timestamp, i64, Value)> = self
+                .rows
+                .iter()
+                .filter_map(|msg| {
+                    let ts = at_time(msg["created_at"].as_str().unwrap());
+                    let id = msg["id"].as_i64().unwrap();
+                    let ok_start = match start {
+                        None => true,
+                        Some(s) if self.inclusive => ts >= s,
+                        Some(s) => ts > s,
+                    };
+                    let ok_end = match end {
+                        None => true,
+                        Some(e) if self.inclusive => ts <= e,
+                        Some(e) => ts < e,
+                    };
+                    (ok_start && ok_end).then(|| (ts, id, msg.clone()))
+                })
+                .collect();
+            // imsg returns rows newest-first (date DESC, ROWID DESC).
+            matched.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+            matched.truncate(limit);
+            json!({
+                "messages": matched.into_iter().map(|(_, _, msg)| msg).collect::<Vec<_>>()
+            })
+        }
+    }
+
+    #[test]
+    fn anchored_open_auto_starts_load_newer_and_near_tail_clears_has_newer() {
+        // Path 2 near live tail: Anchor arrival immediately starts forward probe with end: None.
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        set_wall(&mut run, at_time("2026-06-01T12:10:00.000Z"));
+        run.handle(open_at(1, 42, anchor_at));
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "start": "2026-06-01T11:59:59.999Z",
+                }))
+            )]
+        );
+        let view = conversation(&effects).expect("anchor view with loading_newer");
+        assert!(view.has_newer);
+        assert!(view.loading_newer);
+        let [forward_tag] = tags(&effects)[..] else {
+            panic!("expected single forward tag: {effects:?}");
+        };
+
+        let tail_effects = run.answer(
+            forward_tag,
+            json!({"messages": [
+                row_ts(43, ms_after(anchor_at, 60_000), "tail"),
+                row_ts(42, anchor_at, "anchor"),
+            ]}),
+        );
+        let settled = conversation(&tail_effects).expect("reattached view");
+        assert!(!settled.has_newer);
+        assert!(!settled.loading_newer);
+        assert_eq!(ids(&settled), [42, 43]);
+
+        // Path 1 near live tail: messages.after with has_more: false clears has_newer.
+        let mut after_run = ready_with_messages_after();
+        after_run.handle(open_at(1, 42, anchor_at));
+        let effects = after_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.after",
+                Some(json!({"chat_id": 1, "since_rowid": 42, "limit": 50, "attachments": true}))
+            )]
+        );
+        let view = conversation(&effects).expect("after loading view");
+        assert!(view.has_newer);
+        assert!(view.loading_newer);
+        let [after_tag] = tags(&effects)[..] else {
+            panic!("expected Tag::After: {effects:?}");
+        };
+        let done = after_run.answer(
+            after_tag,
+            json!({
+                "messages": [row_ts(43, ms_after(anchor_at, 60_000), "tail")],
+                "next_rowid": 43,
+                "has_more": false,
+            }),
+        );
+        let final_view = conversation(&done).expect("after settled");
+        assert!(!final_view.has_newer);
+        assert!(!final_view.loading_newer);
+        assert_eq!(ids(&final_view), [42, 43]);
+    }
+
+    #[test]
+    fn load_newer_uses_messages_after_when_advertised_and_tracks_next_rowid() {
+        let mut run = ready_with_messages_after();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        run.handle(open_at(1, 42, anchor_at));
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [
+                row_ts(42, anchor_at, "anchor"),
+                row_ts(41, ms_after(anchor_at, -1_000), "before"),
+            ]}),
+        );
+        let [after_tag] = tags(&effects)[..] else {
+            panic!("expected Tag::After: {effects:?}");
+        };
+
+        // next_rowid (48) exceeds max message id (44) and has_more: true keeps has_newer active.
+        let page1 = run.answer(
+            after_tag,
+            json!({
+                "messages": [
+                    row_ts(43, ms_after(anchor_at, 1_000), "m43"),
+                    row_ts(44, ms_after(anchor_at, 2_000), "m44"),
+                ],
+                "next_rowid": 48,
+                "has_more": true,
+            }),
+        );
+        let view1 = conversation(&page1).expect("page 1 view");
+        assert!(view1.has_newer);
+        assert!(!view1.loading_newer);
+        assert_eq!(ids(&view1), [41, 42, 43, 44]);
+
+        let next_req = run.handle(Input::Action(Action::LoadNewer));
+        assert_eq!(
+            requests(&next_req),
+            [(
+                "messages.after",
+                Some(json!({"chat_id": 1, "since_rowid": 48, "limit": 50, "attachments": true}))
+            )]
+        );
+        assert!(conversation(&next_req).unwrap().loading_newer);
+        let [after_tag_2] = tags(&next_req)[..] else {
+            panic!("expected Tag::After");
+        };
+
+        // Standalone reaction row applies to M42; omitting next_rowid falls back to max_id (50).
+        let reaction_row = json!({
+            "id": 49,
+            "chat_id": 1,
+            "guid": "R49",
+            "is_from_me": false,
+            "sender": "+15555550101",
+            "created_at": "2026-06-01T12:00:05.000Z",
+            "is_reaction": true,
+            "reaction_type": "like",
+            "is_reaction_add": true,
+            "reacted_to_guid": "p:0/M42",
+        });
+        let page2 = run.answer(
+            after_tag_2,
+            json!({
+                "messages": [reaction_row, row_ts(50, ms_after(anchor_at, 6_000), "m50")],
+                "has_more": true,
+            }),
+        );
+        let view2 = conversation(&page2).expect("page 2 view");
+        assert!(view2.has_newer);
+        assert!(!view2.loading_newer);
+        assert_eq!(ids(&view2), [41, 42, 43, 44, 50]);
+        assert_eq!(liked_count(&view2, 1), 1);
+
+        let next_req_2 = run.handle(Input::Action(Action::LoadNewer));
+        assert_eq!(
+            requests(&next_req_2),
+            [(
+                "messages.after",
+                Some(json!({"chat_id": 1, "since_rowid": 50, "limit": 50, "attachments": true}))
+            )]
+        );
+        let [after_tag_3] = tags(&next_req_2)[..] else {
+            panic!("expected Tag::After");
+        };
+
+        // has_more: false clears has_newer and calls reload_open once.
+        let page3 = run.answer(
+            after_tag_3,
+            json!({
+                "messages": [row_ts(51, ms_after(anchor_at, 7_000), "m51")],
+                "next_rowid": 51,
+                "has_more": false,
+            }),
+        );
+        let view3 = conversation(&page3).expect("final view");
+        assert!(!view3.has_newer);
+        assert!(!view3.loading_newer);
+        assert_eq!(ids(&view3), [41, 42, 43, 44, 50, 51]);
+        assert_eq!(
+            requests(&page3),
+            [(
+                "messages.history",
+                Some(json!({"chat_id": 1, "limit": 50, "attachments": true}))
+            )]
+        );
+        assert_eq!(tags(&page3), [history_kind_tag(1, HistoryKind::Initial, 1)]);
+    }
+
+    fn assert_after_rejection_falls_back(code: i64) {
+        let mut run = ready_with_messages_after();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        set_wall(&mut run, at_time("2026-06-11T12:00:00.000Z"));
+        run.handle(open_at(1, 42, anchor_at));
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        let [after_tag] = tags(&effects)[..] else {
+            panic!("expected Tag::After: {effects:?}");
+        };
+        let fallback = run.answer_error(after_tag, rpc_error(code));
+        assert_eq!(
+            requests(&fallback),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "start": "2026-06-01T11:59:59.999Z",
+                    "end": "2026-06-01T13:00:00.001Z",
+                }))
+            )]
+        );
+        let [path2_tag] = tags(&fallback)[..] else {
+            panic!("expected fallback Path 2 tag: {fallback:?}");
+        };
+        let merged = run.answer(
+            path2_tag,
+            json!({"messages": [row_ts(43, ms_after(anchor_at, 600_000), "m43")]}),
+        );
+        let view = conversation(&merged).expect("merged path2 view");
+        assert!(view.has_newer);
+        assert!(!view.loading_newer);
+        assert_eq!(ids(&view), [42, 43]);
+
+        // Prime an after_cursor, then reject a subsequent messages.after call and verify
+        // after_cursor is cleared alongside falling back to Path 2.
+        let mut prime_run = ready_with_messages_after();
+        prime_run.handle(open_at(1, 42, anchor_at));
+        let effects = prime_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        let [prime_tag] = tags(&effects)[..] else {
+            panic!("expected Tag::After");
+        };
+        let page1 = prime_run.answer(
+            prime_tag,
+            json!({
+                "messages": [row_ts(43, ms_after(anchor_at, 1_000), "m43")],
+                "next_rowid": 43,
+                "has_more": true,
+            }),
+        );
+        assert_eq!(
+            prime_run.state.open.as_ref().unwrap().after_cursor,
+            Some(43)
+        );
+        assert!(conversation(&page1).is_some());
+        let next_after = prime_run.handle(Input::Action(Action::LoadNewer));
+        let [reject_tag] = tags(&next_after)[..] else {
+            panic!("expected second Tag::After");
+        };
+        let fallback_from_cursor = prime_run.answer_error(reject_tag, rpc_error(code));
+        assert_eq!(prime_run.state.open.as_ref().unwrap().after_cursor, None);
+        assert_eq!(requests(&fallback_from_cursor).len(), 1);
+        assert_eq!(requests(&fallback_from_cursor)[0].0, "messages.history");
+
+        // Malformed messages.after payload clears loading_newer and newer_probe.
+        let mut bad_run = ready_with_messages_after();
+        bad_run.handle(open_at(1, 42, anchor_at));
+        let effects = bad_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        let [bad_tag] = tags(&effects)[..] else {
+            panic!("expected Tag::After");
+        };
+        let bad = bad_run.answer(bad_tag, json!({"messages": "not-an-array"}));
+        let bad_view = conversation(&bad).expect("cleared loading_newer view");
+        assert!(!bad_view.loading_newer);
+        assert!(bad_run.state.open.as_ref().unwrap().newer_probe.is_none());
+
+        // Subsequent LoadNewer uses Path 2 directly without calling messages.after again.
+        let next = run.handle(Input::Action(Action::LoadNewer));
+        assert_eq!(requests(&next).len(), 1);
+        assert_eq!(requests(&next)[0].0, "messages.history");
+    }
+
+    #[test]
+    fn load_newer_falls_back_to_history_probe_when_messages_after_rejected() {
+        assert_after_rejection_falls_back(-32601);
+        assert_after_rejection_falls_back(-32602);
+    }
+
+    #[test]
+    fn path2_expands_across_quiet_gap_and_reattaches_at_live_tail() {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        set_wall(&mut run, at_time("2026-07-16T12:00:00.000Z"));
+        run.handle(open_at(1, 42, anchor_at));
+        let mut effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+
+        // Escalates +1h, +1d, +7d, +30d across empty windows.
+        let expected_windows = [
+            ("2026-06-01T11:59:59.999Z", "2026-06-01T13:00:00.001Z"),
+            ("2026-06-01T12:59:59.999Z", "2026-06-02T13:00:00.001Z"),
+            ("2026-06-02T12:59:59.999Z", "2026-06-09T13:00:00.001Z"),
+            ("2026-06-09T12:59:59.999Z", "2026-07-09T13:00:00.001Z"),
+        ];
+        for (idx, (start, end)) in expected_windows.iter().enumerate() {
+            assert_eq!(
+                requests(&effects),
+                [(
+                    "messages.history",
+                    Some(json!({
+                        "chat_id": 1,
+                        "limit": 50,
+                        "attachments": true,
+                        "start": start,
+                        "end": end,
+                    }))
+                )],
+                "step {idx}"
+            );
+            let [tag] = tags(&effects)[..] else {
+                panic!("expected single tag");
+            };
+            if idx + 1 < expected_windows.len() {
+                effects = run.answer(tag, json!({"messages": []}));
+            } else {
+                effects = run.answer(
+                    tag,
+                    json!({"messages": [
+                        row_ts(44, at_time("2026-06-21T12:01:00.000Z"), "m44"),
+                        row_ts(43, at_time("2026-06-21T12:00:00.000Z"), "m43"),
+                    ]}),
+                );
+            }
+        }
+        let view = conversation(&effects).expect("gap-crossed view");
+        assert!(view.has_newer);
+        assert!(!view.loading_newer);
+        assert_eq!(ids(&view), [42, 43, 44]);
+
+        // Second LoadNewer skips future steps once candidate_end >= now.wall (2026-07-16T12:00Z).
+        let mut effects = run.handle(Input::Action(Action::LoadNewer));
+        for _ in 0..3 {
+            let [tag] = tags(&effects)[..] else {
+                panic!("expected tag: {effects:?}");
+            };
+            assert!(
+                requests(&effects)[0]
+                    .1
+                    .as_ref()
+                    .unwrap()
+                    .get("end")
+                    .is_some()
+            );
+            effects = run.answer(tag, json!({"messages": []}));
+        }
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "start": "2026-06-29T13:00:59.999Z",
+                }))
+            )]
+        );
+        let [tail_tag] = tags(&effects)[..] else {
+            panic!("expected tail tag");
+        };
+        let settled = conversation(&run.answer(
+            tail_tag,
+            json!({"messages": [row_ts(45, at_time("2026-07-15T12:00:00.000Z"), "m45")]}),
+        ))
+        .expect("live tail view");
+        assert!(!settled.has_newer);
+        assert!(!settled.loading_newer);
+        assert_eq!(ids(&settled), [42, 43, 44, 45]);
+
+        assert_skewed_clock_steps_all_expand_windows(anchor_at);
+    }
+
+    fn assert_skewed_clock_steps_all_expand_windows(anchor_at: Timestamp) {
+        // When now.wall <= known_empty_up_to, Expanding must NOT clamp to end: None early.
+        let mut skewed = ready_run();
+        skewed.handle(open_at(1, 42, anchor_at));
+        let mut effects = skewed.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        for step in 0..5 {
+            assert!(
+                requests(&effects)[0]
+                    .1
+                    .as_ref()
+                    .unwrap()
+                    .get("end")
+                    .is_some(),
+                "step {step} should remain bounded when now.wall <= known_empty_up_to"
+            );
+            let [tag] = tags(&effects)[..] else { panic!() };
+            effects = skewed.answer(tag, json!({"messages": []}));
+        }
+        assert!(
+            requests(&effects)[0]
+                .1
+                .as_ref()
+                .unwrap()
+                .get("end")
+                .is_none()
+        );
+    }
+
+    fn run_burst_probe(inclusive: bool) {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        set_wall(&mut run, at_time("2026-08-01T12:00:00.000Z"));
+        let burst_start = ms_after(anchor_at, 20 * 86_400 * 1_000);
+        let mut rows = vec![row_ts(1, anchor_at, "anchor")];
+        for i in 0..120 {
+            rows.push(row_ts(
+                i + 2,
+                ms_after(burst_start, i * 60_000),
+                "burst message",
+            ));
+        }
+        let store = FakeHistoryStore { rows, inclusive };
+
+        let mut effects = run.handle(open_at(1, 1, anchor_at));
+        let mut saw_zero_row_bisect_preserving_high = false;
+        let mut prev_empty_bisect_end: Option<Timestamp> = None;
+        let mut rpcs = 0;
+
+        while !requests(&effects).is_empty() || run.state.open.as_ref().is_some_and(|o| o.has_newer)
+        {
+            if let Some(view) = conversation(&effects) {
+                let got = ids(&view);
+                let expected: Vec<i64> = (1..=i64::try_from(got.len()).unwrap()).collect();
+                assert_eq!(got, expected, "silent gap detected (inclusive={inclusive})");
+            }
+            if requests(&effects).is_empty() {
+                effects = run.handle(Input::Action(Action::LoadNewer));
+                assert!(
+                    !requests(&effects).is_empty(),
+                    "LoadNewer emitted no request while has_newer=true"
+                );
+                continue;
+            }
+            assert_eq!(requests(&effects).len(), 1);
+            let (method, params) = requests(&effects)[0].clone();
+            assert_eq!(method, "messages.history");
+            let [tag] = tags(&effects)[..] else { panic!() };
+            rpcs += 1;
+            assert!(rpcs < 80, "too many RPCs (inclusive={inclusive})");
+
+            let p = params.as_ref().unwrap();
+            let has_start = p.get("start").is_some();
+            let req_end = p.get("end").and_then(Value::as_str).map(at_time);
+            if let Some(prev_end) = prev_empty_bisect_end.take()
+                && let Some(cur_end) = req_end
+                && cur_end > prev_end
+            {
+                saw_zero_row_bisect_preserving_high = true;
+            }
+
+            let resp = store.query(params.as_ref());
+            let resp_rows = resp["messages"].as_array().unwrap();
+            if has_start && resp_rows.is_empty() && rpcs > 5 {
+                prev_empty_bisect_end = req_end;
+            }
+            effects = run.answer(tag, resp);
+        }
+        assert!(
+            saw_zero_row_bisect_preserving_high,
+            "expected a 0-row bisection step while preserving high (inclusive={inclusive})"
+        );
+        let open = run.state.open.as_ref().unwrap();
+        assert!(!open.has_newer);
+        assert!(!open.loading_newer);
+        let final_ids: Vec<i64> = open.messages.iter().map(|m| m.id).collect();
+        let expected_all: Vec<i64> = (1..=121).collect();
+        assert_eq!(final_ids, expected_all);
+    }
+
+    #[test]
+    fn path2_bisects_dense_burst_after_quiet_gap_without_skipping_messages() {
+        run_burst_probe(true);
+        run_burst_probe(false);
+    }
+
+    fn assert_empty_backward_anchor_and_empty_chat(anchor_at: Timestamp) {
+        let mut run = ready_run();
+        set_wall(&mut run, at_time("2026-06-01T12:10:00.000Z"));
+        run.handle(open_at(1, 42, anchor_at));
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": []}),
+        );
+        assert_eq!(
+            requests(&effects),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "start": "2026-06-01T11:59:59.999Z",
+                }))
+            )]
+        );
+        let view = conversation(&effects).unwrap();
+        assert!(!view.has_older);
+        assert!(view.has_newer);
+        assert!(view.loading_newer);
+        let [tag] = tags(&effects)[..] else { panic!() };
+        let survivor = conversation(&run.answer(
+            tag,
+            json!({"messages": [row_ts(50, ms_after(anchor_at, 5_000), "surviving")]}),
+        ))
+        .unwrap();
+        assert_eq!(ids(&survivor), [50]);
+        assert!(!survivor.has_newer);
+        assert!(!survivor.has_older);
+
+        let mut empty_run = ready_run();
+        set_wall(&mut empty_run, at_time("2026-06-01T12:10:00.000Z"));
+        empty_run.handle(open_at(1, 42, anchor_at));
+        let effects = empty_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": []}),
+        );
+        let [tag] = tags(&effects)[..] else { panic!() };
+        let empty_view = conversation(&empty_run.answer(tag, json!({"messages": []}))).unwrap();
+        assert_eq!(ids(&empty_view), NO_IDS);
+        assert!(!empty_view.has_newer);
+        assert!(!empty_view.has_older);
+        assert!(!empty_view.loading_newer);
+    }
+
+    fn assert_1ms_saturation_terminates(anchor_at: Timestamp) {
+        let mut sat_run = ready_run();
+        set_wall(&mut sat_run, at_time("2026-06-01T13:30:00.000Z"));
+        let burst_ts = ms_after(anchor_at, 10_000);
+        let mut sat_rows = vec![row_ts(1, anchor_at, "anchor")];
+        for i in 10..70 {
+            sat_rows.push(row_ts(i, burst_ts, "same-ms"));
+        }
+        sat_rows.push(row_ts(70, ms_after(anchor_at, 20_000), "after-ms"));
+        let store = FakeHistoryStore {
+            rows: sat_rows,
+            inclusive: true,
+        };
+        let mut effects = sat_run.handle(open_at(1, 1, anchor_at));
+        let mut rpcs = 0;
+        while !requests(&effects).is_empty()
+            || sat_run.state.open.as_ref().is_some_and(|o| o.has_newer)
+        {
+            if requests(&effects).is_empty() {
+                effects = sat_run.handle(Input::Action(Action::LoadNewer));
+                assert!(
+                    !requests(&effects).is_empty(),
+                    "LoadNewer emitted no request while has_newer=true"
+                );
+                continue;
+            }
+            let [tag] = tags(&effects)[..] else { panic!() };
+            let resp = store.query(requests(&effects)[0].1.as_ref());
+            effects = sat_run.answer(tag, resp);
+            rpcs += 1;
+            assert!(rpcs < 35, "1ms saturation looped");
+        }
+        let open = sat_run.state.open.as_ref().unwrap();
+        assert!(!open.has_newer);
+        assert!(open.messages.iter().any(|m| m.id == 70));
+    }
+
+    fn assert_forward_db_unavailable_retries(anchor_at: Timestamp) {
+        // Tag::After retries via db_retries and recovers.
+        let mut after_retry = ready_with_messages_after();
+        after_retry.handle(open_at(1, 42, anchor_at));
+        let effects = after_retry.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        let [after_tag] = tags(&effects)[..] else {
+            panic!()
+        };
+        assert_eq!(
+            after_retry.answer_error(after_tag, database_unavailable()),
+            [database_notice()]
+        );
+        let retry = after_retry.tick_at(secs(1));
+        assert_eq!(tags(&retry), [after_tag]);
+        let recovered = conversation(&after_retry.answer(
+            after_tag,
+            json!({
+                "messages": [row_ts(43, ms_after(anchor_at, 1_000), "recovered")],
+                "next_rowid": 43,
+                "has_more": false,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(ids(&recovered), [42, 43]);
+        assert!(!recovered.has_newer);
+
+        // HistoryKind::Newer retries via db_retries and recovers.
+        let mut p2_retry = ready_run();
+        set_wall(&mut p2_retry, at_time("2026-06-01T12:10:00.000Z"));
+        p2_retry.handle(open_at(1, 42, anchor_at));
+        let effects = p2_retry.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        let [newer_tag] = tags(&effects)[..] else {
+            panic!()
+        };
+        assert_eq!(
+            p2_retry.answer_error(newer_tag, database_unavailable()),
+            [database_notice()]
+        );
+        let retry = p2_retry.tick_at(secs(1));
+        assert_eq!(tags(&retry), [newer_tag]);
+        assert_eq!(
+            requests(&retry),
+            [(
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "start": "2026-06-01T11:59:59.999Z",
+                }))
+            )]
+        );
+        let recovered = conversation(&p2_retry.answer(
+            newer_tag,
+            json!({"messages": [row_ts(43, ms_after(anchor_at, 1_000), "recovered")]}),
+        ))
+        .unwrap();
+        assert_eq!(ids(&recovered), [42, 43]);
+        assert!(!recovered.has_newer);
+    }
+
+    #[test]
+    fn path2_handles_empty_backward_anchor_and_1ms_saturation_and_db_retry() {
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        assert_empty_backward_anchor_and_empty_chat(anchor_at);
+        assert_1ms_saturation_terminates(anchor_at);
+        assert_forward_db_unavailable_retries(anchor_at);
+        assert_bisect_db_retry_and_error_recovery(anchor_at);
+        assert_unloaded_anchor_reissues_on_reconnect(anchor_at);
+    }
+
+    fn assert_bisect_db_retry_and_error_recovery(anchor_at: Timestamp) {
+        // Bisecting phase retries via db_retries and recovers cleanly.
+        let mut run = ready_run();
+        set_wall(&mut run, at_time("2026-06-01T14:00:00.000Z"));
+        run.handle(open_at(1, 1, anchor_at));
+        let effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(1, anchor_at, "anchor")]}),
+        );
+        let [expand_tag] = tags(&effects)[..] else {
+            panic!()
+        };
+        let disconnected: Vec<Value> = (10..60)
+            .rev()
+            .map(|id| row_ts(id, ms_after(anchor_at, 600_000 + id * 1_000), "gap"))
+            .collect();
+        let bisect_effects = run.answer(expand_tag, json!({"messages": disconnected}));
+        let [bisect_tag] = tags(&bisect_effects)[..] else {
+            panic!()
+        };
+        assert_eq!(
+            run.answer_error(bisect_tag, database_unavailable()),
+            [database_notice()]
+        );
+        let retry = run.tick_at(secs(1));
+        assert_eq!(tags(&retry), [bisect_tag]);
+        let recovered = conversation(&run.answer(
+            bisect_tag,
+            json!({"messages": [row_ts(1, anchor_at, "anchor"), row_ts(2, ms_after(anchor_at, 5_000), "bridge")]}),
+        ))
+        .unwrap();
+        assert_eq!(ids(&recovered), [1, 2]);
+        assert!(!recovered.loading_newer);
+        assert!(recovered.has_newer);
+
+        // RequestFailed (not_sent) on Tag::After and HistoryKind::Newer clears loading_newer.
+        let mut after_run = ready_with_messages_after();
+        after_run.handle(open_at(1, 42, anchor_at));
+        let effects = after_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(42, anchor_at, "anchor")]}),
+        );
+        let [after_tag] = tags(&effects)[..] else {
+            panic!()
+        };
+        let failed = after_run.handle(not_sent(after_tag));
+        let view = conversation(&failed).unwrap();
+        assert!(view.has_newer);
+        assert!(!view.loading_newer);
+        let retry = after_run.handle(Input::Action(Action::LoadNewer));
+        let [after_tag_2] = tags(&retry)[..] else {
+            panic!()
+        };
+        let err = after_run.answer_error(after_tag_2, rpc_error(-32603));
+        assert!(!conversation(&err).unwrap().loading_newer);
+    }
+
+    fn assert_unloaded_anchor_reissues_on_reconnect(anchor_at: Timestamp) {
+        let mut run = ready_run();
+        run.handle(open_at(1, 42, anchor_at));
+        run.handle(ended());
+        run.ticks_until(secs(1));
+        let effects = link_up(&mut run);
+        assert!(
+            tags(&effects).contains(&history_kind_tag(1, HistoryKind::Anchor, 1)),
+            "unloaded anchor should re-issue on reconnect: {effects:?}"
+        );
+    }
+
+    fn run_adjacent_ms_burst(inclusive: bool, solo_offset_ms: i64, burst_offset_ms: i64) {
+        let mut run = ready_run();
+        let anchor_at = at_time("2026-06-01T12:00:00.000Z");
+        set_wall(&mut run, at_time("2026-06-01T14:00:00.000Z"));
+
+        let mut rows = vec![
+            row_ts(1, anchor_at, "anchor"),
+            row_ts(2, ms_after(anchor_at, solo_offset_ms), "solo"),
+        ];
+        for id in 3..=57 {
+            rows.push(row_ts(id, ms_after(anchor_at, burst_offset_ms), "burst"));
+        }
+        let store = FakeHistoryStore { rows, inclusive };
+
+        run.handle(open_at(1, 1, anchor_at));
+        let mut effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": [row_ts(1, anchor_at, "anchor")]}),
+        );
+        let mut rpcs = 0;
+        while !requests(&effects).is_empty() || run.state.open.as_ref().is_some_and(|o| o.has_newer)
+        {
+            if let Some(view) = conversation(&effects) {
+                let got = ids(&view);
+                if got.iter().any(|&id| id >= 3) {
+                    assert!(
+                        got.contains(&2),
+                        "adjacent-ms message 2 was skipped before burst (inclusive={inclusive}): {got:?}"
+                    );
+                }
+            }
+            if requests(&effects).is_empty() {
+                effects = run.handle(Input::Action(Action::LoadNewer));
+                assert!(
+                    !requests(&effects).is_empty(),
+                    "LoadNewer emitted no request while has_newer=true"
+                );
+                continue;
+            }
+            let [tag] = tags(&effects)[..] else { panic!() };
+            let resp = store.query(requests(&effects)[0].1.as_ref());
+            effects = run.answer(tag, resp);
+            rpcs += 1;
+            assert!(
+                rpcs < 35,
+                "adjacent-ms burst looped (inclusive={inclusive})"
+            );
+        }
+
+        let open = run.state.open.as_ref().unwrap();
+        assert!(!open.has_newer);
+        assert!(!open.loading_newer);
+        let final_ids: Vec<i64> = open.messages.iter().map(|m| m.id).collect();
+        let expected: Vec<i64> = [1, 2].into_iter().chain(8..=57).collect();
+        assert_eq!(final_ids, expected, "inclusive={inclusive}");
+    }
+
+    #[test]
+    fn anchor_retry_reissues_on_reconnect_and_recovers_from_failure() {
+        let anchor_at = at_time("2026-06-01T12:00:00.250Z");
+
+        // Link drop while AnchorRetry is in flight re-issues AnchorRetry (at + 1 ms) on reconnect.
+        let mut run = ready_run();
+        run.handle(open_at(1, 42, anchor_at));
+        let retry_effects = run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": burst_after(anchor_at)}),
+        );
+        assert_eq!(
+            tags(&retry_effects),
+            [history_kind_tag(1, HistoryKind::AnchorRetry, 1)]
+        );
+        run.handle(ended());
+        run.ticks_until(secs(1));
+        let reconnect_effects = link_up(&mut run);
+        assert!(
+            tags(&reconnect_effects).contains(&history_kind_tag(1, HistoryKind::AnchorRetry, 1)),
+            "in-flight AnchorRetry should re-issue on reconnect: {reconnect_effects:?}"
+        );
+        assert_eq!(
+            requests(&reconnect_effects)
+                .into_iter()
+                .find(|(method, _)| *method == "messages.history"),
+            Some((
+                "messages.history",
+                Some(json!({
+                    "chat_id": 1,
+                    "limit": 50,
+                    "attachments": true,
+                    "end": "2026-06-01T12:00:00.251Z",
+                }))
+            ))
+        );
+        let mut anchor_msg = row(42, "anchor target");
+        anchor_msg["created_at"] = json!("2026-06-01T12:00:00.250Z");
+        let settled = run.answer(
+            history_kind_tag(1, HistoryKind::AnchorRetry, 1),
+            json!({"messages": [anchor_msg]}),
+        );
+        assert_eq!(tags(&settled), [history_kind_tag(1, HistoryKind::Newer, 1)]);
+        let open_state = run.state.open.as_ref().unwrap();
+        assert!(open_state.loaded);
+        assert!(!open_state.anchor_retrying);
+
+        // Non-retryable RPC error on AnchorRetry settles loaded=true and starts load_newer.
+        let mut err_run = ready_run();
+        err_run.handle(open_at(1, 42, anchor_at));
+        err_run.answer(
+            history_kind_tag(1, HistoryKind::Anchor, 1),
+            json!({"messages": burst_after(anchor_at)}),
+        );
+        let failed = err_run.answer_error(
+            history_kind_tag(1, HistoryKind::AnchorRetry, 1),
+            rpc_error(-32603),
+        );
+        assert_eq!(tags(&failed), [history_kind_tag(1, HistoryKind::Newer, 1)]);
+        let err_open = err_run.state.open.as_ref().unwrap();
+        assert!(err_open.loaded);
+        assert!(!err_open.anchor_retrying);
+        assert!(err_open.loading_newer);
+
+        // not_sent on AnchorRetry also settles loaded=true and starts load_newer (messages.after).
+        let mut not_sent_run = ready_with_messages_after();
+        not_sent_run.handle(open_at(2, 70, anchor_at));
+        not_sent_run.answer(
+            history_kind_tag(2, HistoryKind::Anchor, 1),
+            json!({"messages": burst_after(anchor_at)}),
+        );
+        let failed =
+            not_sent_run.handle(not_sent(history_kind_tag(2, HistoryKind::AnchorRetry, 1)));
+        assert_eq!(
+            tags(&failed),
+            [Tag::After {
+                chat_id: 2,
+                open: 1
+            }]
+        );
+        let ns_open = not_sent_run.state.open.as_ref().unwrap();
+        assert!(ns_open.loaded);
+        assert!(!ns_open.anchor_retrying);
+        assert!(ns_open.loading_newer);
+    }
+
+    #[test]
+    fn path2_isolates_adjacent_millisecond_message_before_burst() {
+        // 1 message at T + 1 ms and >=50 burst messages at T + 2 ms under inclusive filtering.
+        run_adjacent_ms_burst(true, 1, 2);
+        // 1 message at T and >=50 burst messages at T + 1 ms under exclusive filtering.
+        run_adjacent_ms_burst(false, 0, 1);
     }
 }

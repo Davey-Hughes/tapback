@@ -274,6 +274,7 @@ fn frame_chrome(style: MessageStyle, width: u16) -> u16 {
 
 fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     let reveal = std::mem::take(&mut app.reveal_cursor);
+    let center = std::mem::take(&mut app.center_cursor);
     let focused = app.focus == Focus::Messages && !modal_open(app);
     let Some(conversation) = &app.conversation else {
         app.scroll_anchor = None;
@@ -293,9 +294,8 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     let current_match_msg = app
         .message_search_match
         .and_then(|pos| matches.get(pos).copied());
-    let title = if search_query.is_empty() {
-        format!(" {} ", one_line(&conversation.title))
-    } else {
+    let mut title = format!(" {}", one_line(&conversation.title));
+    if !search_query.is_empty() {
         let summary = if matches.is_empty() {
             "no matches".to_owned()
         } else {
@@ -305,8 +305,13 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
                 None => format!("{} matches", matches.len()),
             }
         };
-        format!(" {} · {summary} ", one_line(&conversation.title))
-    };
+        title.push_str(" · ");
+        title.push_str(&summary);
+    }
+    if conversation.has_newer {
+        title.push_str(" · older history (End: latest)");
+    }
+    title.push(' ');
     let block = pane(Some(title), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -333,7 +338,7 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     );
     let height = usize::from(inner.height);
     let total = rows.len();
-    let scroll = compute_scroll(app, conversation, &spans, total, height, reveal);
+    let scroll = compute_scroll(app, conversation, &spans, total, height, reveal, center);
     app.scroll_from_bottom = to_u16(scroll);
     let bottom = total - scroll;
     let top = bottom.saturating_sub(height);
@@ -421,11 +426,12 @@ fn compute_scroll(
     total: usize,
     height: usize,
     reveal: bool,
+    center: bool,
 ) -> usize {
-    // When scrolled up, preserve the anchored top message's screen row across photo loads and
-    // arrivals above or below; at the bottom (`scroll_from_bottom == 0`), follow new messages.
-    let mut scroll = if app.scroll_from_bottom > 0
-        && let Some((key, delta)) = app.scroll_anchor
+    // Preserve the anchored top message's screen row whenever an anchor is active (scrolled up
+    // or viewing detached history); when no anchor is set (`scroll == 0` at the live tail), follow
+    // new messages at the bottom.
+    let mut scroll = if let Some((key, delta)) = app.scroll_anchor
         && let Some(index) = conversation.messages.iter().position(|m| m.key == key)
         && let Some(span) = spans.get(index)
     {
@@ -436,8 +442,16 @@ fn compute_scroll(
         usize::from(app.scroll_from_bottom)
     }
     .min(total.saturating_sub(height));
-    if reveal && let Some(span) = app.message_cursor.and_then(|index| spans.get(index)) {
-        scroll = revealing(span, total, height, scroll);
+    if let Some(span) = app.message_cursor.and_then(|index| spans.get(index)) {
+        if center {
+            let target_top = span
+                .start
+                .saturating_sub(height.saturating_sub(span.len()) / 2)
+                .min(total.saturating_sub(height));
+            scroll = total.saturating_sub(target_top.saturating_add(height));
+        } else if reveal {
+            scroll = revealing(span, total, height, scroll);
+        }
     }
     scroll
 }
@@ -448,7 +462,9 @@ fn top_scroll_anchor(
     top: usize,
     scroll: usize,
 ) -> Option<(MessageKey, isize)> {
-    if scroll == 0 {
+    // Detached history keeps an anchor even at scroll == 0 so LoadNewer appends below without
+    // jumping away from the slice's bottom.
+    if scroll == 0 && !conversation.has_newer {
         return None;
     }
     let (index, span) = spans.iter().enumerate().find(|(_, span)| span.end > top)?;
@@ -712,6 +728,10 @@ fn conversation_rows(
             _ => push_unframed_group(prepared, width, &mut rows, &mut spans, &mut photos),
         }
         start = end;
+    }
+    if conversation.loading_newer {
+        let loading = cut("loading newer messages…", usize::from(width));
+        rows.push(Row::across(Line::styled(loading, HINT).centered(), width));
     }
     (rows, spans, photos)
 }
@@ -1650,7 +1670,7 @@ mod tests {
     use tapback_core::config::MessageStyle;
     use tapback_core::session::{
         Action, AttachmentKind, AttachmentState, AttachmentView, Event, FailReason, LinkState,
-        Notice, PreviewState, ReactionCount, ReplyView, SendState,
+        MessageKey, Notice, PreviewState, ReactionCount, ReplyView, SendState,
     };
 
     use super::{lay_out_draft, list_time, search_overlay_area, status_line};
@@ -3425,6 +3445,174 @@ mod tests {
         app.search.open = true;
         app.search.query.insert("dinner");
         for (w, h) in [(0, 0), (1, 1), (4, 3), (10, 5), (20, 8)] {
+            draw(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn center_cursor_positions_selected_message_near_vertical_middle() {
+        let mut app = app();
+        app.focus = Focus::Messages;
+        let messages: Vec<_> = (1..=30)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+
+        // Detached slice (has_newer: true): centering places message 15 near vertical middle
+        // and overrides any prior scroll_anchor/scroll_from_bottom.
+        let mut detached = conversation(1, messages.clone());
+        detached.has_newer = true;
+        app.on_session(Event::Conversation(Some(detached)));
+        app.scroll_from_bottom = 20;
+        app.scroll_anchor = Some((MessageKey::Row(3), 0));
+        app.message_cursor = Some(15);
+        app.center_cursor = true;
+        app.reveal_cursor = true;
+
+        let term_detached = draw(&mut app, 100, 16);
+        assert_eq!(app.areas.messages.height, 12);
+        assert!(!app.center_cursor);
+        assert!(!app.reveal_cursor);
+        let inner = content_area(app.areas.messages);
+        let (rect_detached, _) = app
+            .areas
+            .message_rows
+            .iter()
+            .find(|(_, i)| *i == 15)
+            .copied()
+            .expect("message 15 visible");
+        let rel_detached = rect_detached.y - inner.y;
+        assert!(
+            rel_detached > 1 && rel_detached + 1 < inner.height,
+            "expected message 15 near middle of {inner:?}, got y={}",
+            rect_detached.y
+        );
+        let pane_detached = inside(&term_detached, app.areas.messages);
+
+        // Transitioning has_newer true -> false recenters identically.
+        let mut attached = conversation(1, messages);
+        attached.has_newer = false;
+        app.on_session(Event::Conversation(Some(attached)));
+        app.message_cursor = Some(15);
+        app.center_cursor = true;
+        app.reveal_cursor = true;
+        let term_attached = draw(&mut app, 100, 16);
+        assert!(!app.center_cursor);
+        assert!(!app.reveal_cursor);
+        let (rect_attached, _) = app
+            .areas
+            .message_rows
+            .iter()
+            .find(|(_, i)| *i == 15)
+            .copied()
+            .expect("message 15 visible after has_newer -> false");
+        assert_eq!(rect_attached.y, rect_detached.y);
+        assert_eq!(
+            inside(&term_attached, app.areas.messages),
+            pane_detached,
+            "title and viewport should center identically"
+        );
+    }
+
+    #[test]
+    fn scroll_anchor_stays_stationary_when_load_newer_appends_messages() {
+        let mut app = app();
+        let initial: Vec<_> = (1..=30)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+        let mut view = conversation(1, initial);
+        view.has_newer = true;
+        app.on_session(Event::Conversation(Some(view)));
+        assert_eq!(app.scroll_from_bottom, 0);
+
+        let term_before = draw(&mut app, 100, 18);
+        assert!(app.scroll_anchor.is_some());
+        assert!(app.areas.newest_on_screen);
+        let before = inside(&term_before, app.areas.messages);
+
+        // Appending 20 newer messages keeps previously visible messages on the exact same rows.
+        let extended: Vec<_> = (1..=50)
+            .map(|id| message(id, &format!("message {id}")))
+            .collect();
+        let mut next = conversation(1, extended);
+        next.has_newer = true;
+        app.on_session(Event::Conversation(Some(next)));
+
+        let term_after = draw(&mut app, 100, 18);
+        let after = inside(&term_after, app.areas.messages);
+        assert_eq!(after, before);
+        assert!(app.scroll_from_bottom > 0);
+        assert!(!app.areas.newest_on_screen);
+
+        // Also when LoadNewer reaches the live tail (has_newer flips true -> false) while at the
+        // bottom of the detached slice, the previously visible rows remain stationary.
+        let mut tail_app = self::app();
+        let mut tail_view = conversation(
+            1,
+            (1..=30)
+                .map(|id| message(id, &format!("message {id}")))
+                .collect(),
+        );
+        tail_view.has_newer = true;
+        tail_app.on_session(Event::Conversation(Some(tail_view)));
+        let tail_before = inside(&draw(&mut tail_app, 100, 18), tail_app.areas.messages);
+        let mut final_view = conversation(
+            1,
+            (1..=50)
+                .map(|id| message(id, &format!("message {id}")))
+                .collect(),
+        );
+        final_view.has_newer = false;
+        tail_app.on_session(Event::Conversation(Some(final_view)));
+        let tail_after = inside(&draw(&mut tail_app, 100, 18), tail_app.areas.messages);
+        assert_eq!(tail_after, tail_before);
+        assert!(tail_app.scroll_from_bottom > 0);
+    }
+
+    #[test]
+    fn detached_history_renders_title_cue_and_loading_newer_footer_safely() {
+        let mut app = app();
+        let mut view = conversation(
+            1,
+            vec![
+                message(1, "first needle"),
+                message(2, "second needle"),
+                message(3, "plain message"),
+            ],
+        );
+        view.has_newer = true;
+        app.on_session(Event::Conversation(Some(view.clone())));
+
+        let term = draw(&mut app, 100, 20);
+        let title = text_in(&term, app.areas.messages)[0].clone();
+        assert!(
+            title.contains("older history (End: latest)"),
+            "expected detached title cue in {title:?}"
+        );
+
+        // Composed with an active search summary.
+        app.active_message_search = Some("needle".to_owned());
+        app.message_search_match = Some(0);
+        let term = draw(&mut app, 100, 20);
+        let title = text_in(&term, app.areas.messages)[0].clone();
+        assert!(title.contains("1/2"), "expected match count in {title:?}");
+        assert!(
+            title.contains("older history (End: latest)"),
+            "expected detached title cue alongside search summary in {title:?}"
+        );
+
+        // Bottom row shows loading newer messages… when loading_newer is true.
+        view.loading_newer = true;
+        app.on_session(Event::Conversation(Some(view)));
+        let term = draw(&mut app, 100, 20);
+        let pane = inside(&term, app.areas.messages);
+        assert_eq!(
+            pane.last().map(|row| row.trim()),
+            Some("loading newer messages…"),
+            "{pane:#?}"
+        );
+
+        // Tiny terminals never panic when has_newer and loading_newer are true.
+        for (w, h) in [(1, 1), (10, 5)] {
             draw(&mut app, w, h);
         }
     }
