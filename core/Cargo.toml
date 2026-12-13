@@ -6,7 +6,10 @@ rust-version.workspace = true
 description = "tapback's library: everything except drawing"
 license.workspace = true
 repository.workspace = true
+readme = "../README.md"
 authors.workspace = true
+keywords = ["imessage", "imsg", "ssh"]
+categories = ["api-bindings"]
 
 [features]
 # What tests share, for tests that see only what the library exports: its integration tests, and

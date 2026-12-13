@@ -12,12 +12,21 @@ tapback reads and sends iMessages through [imsg](https://github.com/openclaw/ims
 
 ## Install
 
-Clone the repository and install from it. `rust-toolchain.toml` pins the Rust version, and rustup
-fetches it on the first build.
+1. **crates.io:**
 
-```sh
-cargo install --locked --path tui
-```
+   ```sh
+   cargo install tapback
+   ```
+
+2. **Prebuilt binaries:** Download the archive for Linux (`x86_64`, `aarch64`) or macOS (`aarch64`, `x86_64`) from [GitHub Releases](https://github.com/Davey-Hughes/tapback/releases), verify it against `SHA256SUMS`, and place `tapback` on your `PATH`.
+
+3. **From source:** Clone the repository and run:
+
+   ```sh
+   cargo install --locked --path tui
+   ```
+
+   (`rust-toolchain.toml` pins the Rust version, and rustup fetches it on the first build.)
 
 ## Set up the Mac
 

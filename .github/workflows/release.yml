@@ -1,0 +1,235 @@
+name: Release
+
+# crates.io OIDC trusted publishing, GitHub Releases, and macOS/ARM runners live on GitHub, which
+# receives release tags from the forge via the push mirror.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+# Never cancel an in-flight tag release so a concurrent push cannot interrupt a live crates.io
+# publish or leave a GitHub Release half-uploaded.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: rustc --version
+      - name: Check tag matches crate versions
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if not ref_name.startswith("v"):
+              sys.exit(f"Tag {ref_name!r} does not start with 'v'")
+          tag_version = ref_name[1:]
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          packages = {pkg["name"]: pkg for pkg in metadata["packages"]}
+
+          errors = []
+          for name in ("tapback-core", "tapback"):
+              pkg = packages.get(name)
+              if pkg is None:
+                  errors.append(f"Missing package {name!r} in cargo metadata")
+              elif pkg["version"] != tag_version:
+                  errors.append(
+                      f"{name} version {pkg['version']!r} != tag version {tag_version!r}"
+                  )
+
+          tui_pkg = packages.get("tapback")
+          if tui_pkg is not None:
+              core_deps = [
+                  dep
+                  for dep in tui_pkg["dependencies"]
+                  if dep["name"] == "tapback-core" and dep.get("kind") is None
+              ]
+              if len(core_deps) != 1:
+                  errors.append(
+                      f"Expected 1 normal tapback-core dependency in tapback, found {len(core_deps)}"
+                  )
+              else:
+                  req = core_deps[0]["req"]
+                  allowed = (f"^{tag_version}", f"={tag_version}")
+                  if req not in allowed:
+                      errors.append(
+                          f"tapback dependency on tapback-core has req {req!r}, expected one of {allowed}"
+                      )
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified workspace versions and tapback-core dep match {tag_version}")
+          PY
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      # Explicit -p flags keep future workspace crates (such as ffi/) out of crate packaging until
+      # they are meant to be published. tapback skips verification and Cargo.lock generation here
+      # because tapback-core at the new tag version is not yet on crates.io to resolve against.
+      - run: cargo package --locked -p tapback-core
+      - run: cargo package --locked --no-verify --exclude-lockfile -p tapback
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: verify
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux binaries target musl so they run statically without coupling to a host glibc.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      GITHUB_REF_NAME: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: rustup target add "$TARGET"
+      - run: cargo build --locked --release -p tapback --target "$TARGET"
+      - name: Stage release archive
+        run: |
+          stage="tapback-${GITHUB_REF_NAME}-${TARGET}"
+          mkdir -p "dist/${stage}"
+          cp "target/${TARGET}/release/tapback" LICENSE README.md "dist/${stage}/"
+          # COPYFILE_DISABLE=1 keeps macOS bsdtar from embedding AppleDouble (._*) sidecars.
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tapback-${{ matrix.target }}
+          path: dist/tapback-*.tar.gz
+          if-no-files-found: error
+
+  publish-crates:
+    name: publish-crates
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      # Skipping HTTP 200 makes workflow re-runs idempotent and allows bootstrapping v0.1.0 before
+      # trusted publishing is enabled on crates.io. Explicit -p flags keep future crates such as
+      # ffi/ unpublished.
+      - name: Check crates.io for existing versions
+        id: check
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          crates_to_publish=()
+          for crate in tapback-core tapback; do
+            status=$(curl -sS --connect-timeout 10 --max-time 30 --retry 3 \
+              -o /dev/null -w "%{http_code}" \
+              -A "tapback-release-workflow (+https://github.com/Davey-Hughes/tapback)" \
+              "https://crates.io/api/v1/crates/${crate}/${version}")
+            case "$status" in
+              200)
+                echo "${crate} ${version} already published on crates.io; skipping."
+                ;;
+              404)
+                echo "${crate} ${version} not yet on crates.io; queuing publish."
+                crates_to_publish+=("${crate}")
+                ;;
+              *)
+                echo "Unexpected HTTP status ${status} querying crates.io for ${crate} ${version}" >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [ "${#crates_to_publish[@]}" -gt 0 ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "packages=${crates_to_publish[*]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "packages=" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Exchange OIDC token for crates.io
+        id: auth
+        if: steps.check.outputs.needed == 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish crates
+        if: steps.check.outputs.needed == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          PACKAGES: ${{ steps.check.outputs.packages }}
+        run: |
+          set -euo pipefail
+          args=()
+          for crate in $PACKAGES; do
+            args+=(-p "$crate")
+          done
+          [ "${#args[@]}" -gt 0 ] || { echo "No packages queued" >&2; exit 1; }
+          cargo publish --locked "${args[@]}"
+
+  github-release:
+    name: github-release
+    needs: [verify, build, publish-crates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist && sha256sum tapback-*.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          prerelease_flag=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/tapback-*.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/tapback-*.tar.gz dist/SHA256SUMS \
+              --title "$GITHUB_REF_NAME" --generate-notes "${prerelease_flag[@]}"
+          fi
