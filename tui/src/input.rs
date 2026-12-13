@@ -10,8 +10,8 @@ use tapback_core::session::{
 };
 
 use crate::app::{
-    App, AttachPromptState, Focus, NewChatState, NewChatTarget, PendingKey, SEARCH_DEBOUNCE,
-    SearchState, SearchTarget, VimMode,
+    App, AttachPromptState, ComposeTarget, Focus, NewChatState, NewChatTarget, PendingKey,
+    SEARCH_DEBOUNCE, SearchState, SearchTarget, VimMode,
 };
 use crate::attach_prompt::{complete_path, inspect_attachment, normalize_path_input};
 use crate::compose::Draft;
@@ -19,13 +19,6 @@ use crate::state::UiState;
 
 /// How many rows a turn of the wheel scrolls.
 const WHEEL_ROWS: u16 = 3;
-
-/// Which conversation the compose box currently targets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ComposeTarget {
-    Chat(i64),
-    Direct(String),
-}
 
 /// Which way a pane scrolls or a cursor steps, as the screen shows it: up is older messages and
 /// chats higher in the list.
@@ -443,7 +436,7 @@ impl App {
             self.set_notice_activity("read-only mode");
             return;
         }
-        if self.compose_chat().is_none() {
+        if self.compose_target().is_none() {
             return;
         }
         self.attach_prompt = AttachPromptState {
@@ -457,11 +450,11 @@ impl App {
             self.set_notice_activity("read-only mode");
             return;
         }
-        let Some(chat_id) = self.compose_chat() else {
+        let Some(target) = self.compose_target() else {
             return;
         };
         self.attach_prompt.open = false;
-        self.pending_clipboard_chat = Some(chat_id);
+        self.pending_clipboard_target = Some(target);
         self.set_notice_activity("reading clipboard…");
     }
 
@@ -489,8 +482,8 @@ impl App {
                 let path = normalize_path_input(raw, self.home_dir.as_deref());
                 match inspect_attachment(&path) {
                     Ok(staged) => {
-                        if let Some(chat_id) = self.compose_chat() {
-                            self.staged_attachments.insert(chat_id, staged);
+                        if let Some(target) = self.compose_target() {
+                            self.staged_attachments.insert(target, staged);
                         }
                         self.attach_prompt.open = false;
                         self.enter_compose_insert();
@@ -680,8 +673,8 @@ impl App {
                     return Vec::new();
                 }
                 KeyCode::Char('x') => {
-                    if let Some(chat_id) = self.compose_chat() {
-                        self.staged_attachments.remove(&chat_id);
+                    if let Some(target) = self.compose_target() {
+                        self.staged_attachments.remove(&target);
                     }
                     return Vec::new();
                 }
@@ -922,7 +915,7 @@ impl App {
     /// `None` while the line is disabled (nothing open, read-only, or the session cannot send):
     /// render shows a hint in place of the draft then, and an edit would change text the user
     /// cannot see.
-    fn compose_target(&self) -> Option<ComposeTarget> {
+    pub(crate) fn compose_target(&self) -> Option<ComposeTarget> {
         if self.read_only {
             return None;
         }
@@ -941,14 +934,6 @@ impl App {
             .as_ref()
             .filter(|direct| direct.can_send)
             .map(|direct| ComposeTarget::Direct(direct.to.clone()))
-    }
-
-    /// The open real chat's id when the compose line can send attachments to it.
-    fn compose_chat(&self) -> Option<i64> {
-        match self.compose_target() {
-            Some(ComposeTarget::Chat(chat_id)) => Some(chat_id),
-            _ => None,
-        }
     }
 
     /// The compose line's draft, made when first wanted.
@@ -978,13 +963,14 @@ impl App {
                 if Some(chat_id) != shown {
                     return Vec::new();
                 }
-                let action = if let Some(staged) = self.staged_attachments.remove(&chat_id) {
+                let target = ComposeTarget::Chat(chat_id);
+                let action = if let Some(staged) = self.staged_attachments.remove(&target) {
                     let text = self
                         .drafts
                         .get_mut(&chat_id)
                         .map(Draft::take)
                         .filter(|t| !t.trim().is_empty());
-                    self.record_pending_sent_attachment(chat_id, staged.name, staged.path.clone());
+                    self.record_pending_sent_attachment(target, staged.name, staged.path.clone());
                     Action::SendAttachment {
                         path: staged.path,
                         text,
@@ -1012,20 +998,34 @@ impl App {
                 vec![action]
             }
             Some(ComposeTarget::Direct(to)) => {
-                let Some(draft) = self
-                    .direct
-                    .as_ref()
-                    .is_some_and(|direct| direct.to == to)
-                    .then(|| self.direct_drafts.get_mut(&to))
-                    .flatten()
-                    .filter(|draft| !draft.text().trim().is_empty())
-                else {
+                if self.direct.as_ref().is_none_or(|direct| direct.to != to) {
                     return Vec::new();
+                }
+                let target = ComposeTarget::Direct(to.clone());
+                let action = if let Some(staged) = self.staged_attachments.remove(&target) {
+                    let text = self
+                        .direct_drafts
+                        .get_mut(&to)
+                        .map(Draft::take)
+                        .filter(|t| !t.trim().is_empty());
+                    self.record_pending_sent_attachment(target, staged.name, staged.path.clone());
+                    Action::SendAttachment {
+                        path: staged.path,
+                        text,
+                    }
+                } else {
+                    let Some(draft) = self
+                        .direct_drafts
+                        .get_mut(&to)
+                        .filter(|draft| !draft.text().trim().is_empty())
+                    else {
+                        return Vec::new();
+                    };
+                    Action::SendText { text: draft.take() }
                 };
-                let text = draft.take();
                 self.scroll_from_bottom = 0;
                 self.scroll_anchor = None;
-                vec![Action::SendText { text }]
+                vec![action]
             }
             None => Vec::new(),
         }
@@ -1335,15 +1335,11 @@ impl App {
         let key = *key;
         let text = text.clone();
         let has_attachments = !attachments.is_empty();
-        let chat_id = match &target {
-            ComposeTarget::Chat(id) => Some(*id),
-            ComposeTarget::Direct(_) => None,
-        };
         if !text.trim().is_empty() {
             let save_undo = self.vim;
-            let draft = match target {
-                ComposeTarget::Chat(chat_id) => self.drafts.entry(chat_id).or_default(),
-                ComposeTarget::Direct(to) => self.direct_drafts.entry(to).or_default(),
+            let draft = match &target {
+                ComposeTarget::Chat(chat_id) => self.drafts.entry(*chat_id).or_default(),
+                ComposeTarget::Direct(to) => self.direct_drafts.entry(to.clone()).or_default(),
             };
             if save_undo {
                 draft.save_undo();
@@ -1356,13 +1352,12 @@ impl App {
             draft.replace(&copy);
         }
         if has_attachments
-            && let Some(chat_id) = chat_id
             && let MessageKey::Local(local) = key
             && let Some(path) = self.sent_attachment_paths.get(&local).cloned()
         {
             match inspect_attachment(&path) {
                 Ok(staged) => {
-                    self.staged_attachments.insert(chat_id, staged);
+                    self.staged_attachments.insert(target, staged);
                 }
                 Err(err) => {
                     self.set_notice_activity(format!("cannot re-attach: {err}"));
@@ -1642,7 +1637,7 @@ mod tests {
     };
 
     use super::acts_on;
-    use crate::app::{App, Focus, PendingKey, VimMode};
+    use crate::app::{App, ComposeTarget, Focus, PendingKey, VimMode};
     use crate::compose::Draft;
     use crate::test_support::{
         app, app_with_images, chat, conversation, draw, finish_decodes, finish_jobs, message, mine,
@@ -4737,7 +4732,10 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(!app.attach_prompt.open);
         assert_eq!(app.focus, Focus::Compose);
-        let staged = app.staged_attachments.get(&1).expect("staged attachment");
+        let staged = app
+            .staged_attachments
+            .get(&ComposeTarget::Chat(1))
+            .expect("staged attachment");
         assert_eq!(staged.name, "photo one.png");
         assert_eq!(staged.kind, AttachmentKind::Photo);
         assert_eq!(staged.bytes, 13);
@@ -4760,7 +4758,7 @@ mod tests {
         let pasted = file.display().to_string();
         assert_eq!(paste(&mut app, &pasted), []);
         assert_eq!(draft(&app, 1), pasted);
-        assert!(!app.staged_attachments.contains_key(&1));
+        assert!(!app.staged_attachments.contains_key(&ComposeTarget::Chat(1)));
     }
 
     #[test]
@@ -4778,7 +4776,7 @@ mod tests {
         app.focus = Focus::Compose;
 
         app.on_input(&with(KeyCode::Char('v'), KeyModifiers::CONTROL));
-        assert_eq!(app.take_clipboard_request(), Some(1));
+        assert_eq!(app.take_clipboard_request(), Some(ComposeTarget::Chat(1)));
         assert_eq!(app.take_clipboard_request(), None);
 
         let staged = StagedAttachment {
@@ -4787,17 +4785,23 @@ mod tests {
             bytes: 42,
             kind: AttachmentKind::Photo,
         };
-        app.on_clipboard_read(1, Ok(staged.clone()));
-        assert_eq!(app.staged_attachments.get(&1), Some(&staged));
+        app.on_clipboard_read(ComposeTarget::Chat(1), Ok(staged.clone()));
+        assert_eq!(
+            app.staged_attachments.get(&ComposeTarget::Chat(1)),
+            Some(&staged)
+        );
         assert_eq!(app.focus, Focus::Compose);
 
-        app.on_clipboard_read(1, Err(ClipboardError::Empty));
+        app.on_clipboard_read(ComposeTarget::Chat(1), Err(ClipboardError::Empty));
         assert!(matches!(
             app.activity.as_ref().map(|a| &a.state),
             Some(ActivityState::Notice(msg)) if msg.contains("no image")
         ));
 
-        app.on_clipboard_read(1, Err(ClipboardError::MissingTool("wl-paste")));
+        app.on_clipboard_read(
+            ComposeTarget::Chat(1),
+            Err(ClipboardError::MissingTool("wl-paste")),
+        );
         assert!(matches!(
             app.activity.as_ref().map(|a| &a.state),
             Some(ActivityState::Notice(msg)) if msg.contains("wl-paste")
@@ -4822,16 +4826,18 @@ mod tests {
             bytes: 100,
             kind: AttachmentKind::Photo,
         };
-        app.staged_attachments.insert(1, staged.clone());
+        app.staged_attachments
+            .insert(ComposeTarget::Chat(1), staged.clone());
         typed(&mut app, "keep this draft");
 
         // Ctrl-X removes the chip without clearing draft text.
         app.on_input(&with(KeyCode::Char('x'), KeyModifiers::CONTROL));
-        assert!(!app.staged_attachments.contains_key(&1));
+        assert!(!app.staged_attachments.contains_key(&ComposeTarget::Chat(1)));
         assert_eq!(draft(&app, 1), "keep this draft");
 
         // Enter with attachment + caption sends both and clears both.
-        app.staged_attachments.insert(1, staged.clone());
+        app.staged_attachments
+            .insert(ComposeTarget::Chat(1), staged.clone());
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             [Action::SendAttachment {
@@ -4839,11 +4845,12 @@ mod tests {
                 text: Some("keep this draft".to_owned()),
             }]
         );
-        assert!(!app.staged_attachments.contains_key(&1));
+        assert!(!app.staged_attachments.contains_key(&ComposeTarget::Chat(1)));
         assert_eq!(draft(&app, 1), "");
 
         // Enter with attachment alone (empty draft) sends with text: None.
-        app.staged_attachments.insert(1, staged.clone());
+        app.staged_attachments
+            .insert(ComposeTarget::Chat(1), staged.clone());
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             [Action::SendAttachment {
@@ -4851,7 +4858,7 @@ mod tests {
                 text: None,
             }]
         );
-        assert!(!app.staged_attachments.contains_key(&1));
+        assert!(!app.staged_attachments.contains_key(&ComposeTarget::Chat(1)));
     }
 
     #[test]
@@ -4874,7 +4881,8 @@ mod tests {
             lines(1..=1),
         ))));
         app.focus = Focus::Compose;
-        app.staged_attachments.insert(1, staged.clone());
+        app.staged_attachments
+            .insert(ComposeTarget::Chat(1), staged.clone());
         typed(&mut app, "screenshot caption");
 
         let actions = press(&mut app, KeyCode::Enter);
@@ -4909,9 +4917,280 @@ mod tests {
         assert_eq!(draft(&app, 1), "screenshot caption");
         let restaged = app
             .staged_attachments
-            .get(&1)
+            .get(&ComposeTarget::Chat(1))
             .expect("re-staged clipboard file");
         assert_eq!(restaged.path, staged.path);
         assert_eq!(restaged.name, staged.name);
+    }
+
+    #[test]
+    fn direct_attach_prompt_ctrl_a_and_a_stage_ctrl_x_and_send_attachment() {
+        use tapback_core::session::DirectConversationView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let photo_path = dir.path().join("shot.png");
+        std::fs::write(&photo_path, b"synthetic png").unwrap();
+
+        let mut app = connected();
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            },
+        )));
+
+        // `A` outside compose opens Attach file modal in virtual direct mode.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('A'));
+        assert!(app.attach_prompt.open);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.attach_prompt.open);
+
+        // `Ctrl-A` in compose opens Attach file modal, Enter stages file and focuses Compose.
+        app.focus = Focus::Compose;
+        app.on_input(&with(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.attach_prompt.open);
+        paste(&mut app, &photo_path.display().to_string());
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.attach_prompt.open);
+        assert_eq!(app.focus, Focus::Compose);
+        let staged = app
+            .active_staged_attachment()
+            .expect("staged attachment on direct chat");
+        assert_eq!(staged.name, "shot.png");
+        assert_eq!(staged.kind, AttachmentKind::Photo);
+
+        // `Ctrl-X` removes the staged attachment without clearing direct draft text.
+        typed(&mut app, "first hello");
+        app.on_input(&with(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.active_staged_attachment().is_none());
+        assert_eq!(
+            app.direct_drafts.get("+15555550199").map(Draft::text),
+            Some("first hello")
+        );
+
+        // Re-attach and press Enter -> sends attachment + caption and clears both.
+        app.on_input(&with(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        paste(&mut app, &photo_path.display().to_string());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendAttachment {
+                path: photo_path.clone(),
+                text: Some("first hello".to_owned()),
+            }]
+        );
+        assert!(app.active_staged_attachment().is_none());
+        assert_eq!(
+            app.direct_drafts.get("+15555550199").map(Draft::text),
+            Some("")
+        );
+
+        // Re-attach with empty draft -> sends attachment alone (`text: None`).
+        app.on_input(&with(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        paste(&mut app, &photo_path.display().to_string());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendAttachment {
+                path: photo_path,
+                text: None,
+            }]
+        );
+        assert!(app.active_staged_attachment().is_none());
+    }
+
+    #[test]
+    fn direct_e_on_failed_attachment_restores_caption_and_restages_file() {
+        use tapback_core::session::DirectConversationView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clip.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+
+        let mut app = connected();
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            },
+        )));
+
+        app.on_input(&with(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        paste(&mut app, &file.display().to_string());
+        press(&mut app, KeyCode::Enter);
+        typed(&mut app, "retry me");
+        let actions = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            actions,
+            [Action::SendAttachment {
+                path: file.clone(),
+                text: Some("retry me".to_owned()),
+            }]
+        );
+
+        let mut failed = mine(0, "retry me");
+        failed.key = MessageKey::Local(5);
+        failed.send_state = Some(SendState::NotSent);
+        failed.attachments = vec![AttachmentView {
+            kind: AttachmentKind::Photo,
+            name: "clip.png".to_owned(),
+            bytes: Some(17),
+            preview: PreviewState::None,
+        }];
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: vec![failed],
+                can_send: true,
+            },
+        )));
+
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(0);
+        press(&mut app, KeyCode::Char('e'));
+
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(
+            app.direct_drafts.get("+15555550199").map(Draft::text),
+            Some("retry me")
+        );
+        let restaged = app
+            .active_staged_attachment()
+            .expect("re-staged direct attachment");
+        assert_eq!(restaged.path, file);
+        assert_eq!(restaged.name, "clip.png");
+    }
+
+    #[test]
+    fn direct_staged_attachment_carries_over_on_transition_to_real_chat() {
+        use tapback_core::session::DirectConversationView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("followup.pdf");
+        std::fs::write(&file, b"synthetic pdf").unwrap();
+
+        let mut app = connected();
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            },
+        )));
+
+        app.on_input(&with(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        paste(&mut app, &file.display().to_string());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.active_staged_attachment().is_some());
+
+        // Session exits direct mode and opens the newly created real chat 99.
+        app.on_session(SessionEvent::DirectConversation(None));
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            99,
+            lines(1..=1),
+        ))));
+
+        let carried = app
+            .active_staged_attachment()
+            .expect("staged attachment carried into real chat");
+        assert_eq!(carried.path, file);
+        assert_eq!(carried.name, "followup.pdf");
+    }
+
+    #[test]
+    fn direct_ctrl_v_in_compose_and_attach_modal_queues_and_stages_clipboard_image() {
+        use tapback_core::session::DirectConversationView;
+
+        use crate::attach_prompt::StagedAttachment;
+
+        let mut app = connected();
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            },
+        )));
+
+        // Ctrl-V in compose queues clipboard read for ComposeTarget::Direct.
+        app.focus = Focus::Compose;
+        app.on_input(&with(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.take_clipboard_request(),
+            Some(ComposeTarget::Direct("+15555550199".to_owned()))
+        );
+
+        // Ctrl-V inside Attach file modal closes modal and queues clipboard read for Direct.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('A'));
+        assert!(app.attach_prompt.open);
+        app.on_input(&with(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert!(!app.attach_prompt.open);
+        assert_eq!(
+            app.take_clipboard_request(),
+            Some(ComposeTarget::Direct("+15555550199".to_owned()))
+        );
+
+        // Background clipboard result stages the chip and focuses Compose (Insert).
+        let staged = StagedAttachment {
+            path: PathBuf::from("/synthetic/cache/clipboard/direct-clip.png"),
+            name: "direct-clip.png".to_owned(),
+            bytes: 64,
+            kind: AttachmentKind::Photo,
+        };
+        app.on_clipboard_read(
+            ComposeTarget::Direct("+15555550199".to_owned()),
+            Ok(staged.clone()),
+        );
+        assert_eq!(app.active_staged_attachment(), Some(&staged));
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(app.vim_mode, VimMode::Insert);
+
+        // Pending clipboard target and pending sent attachment rewrite on transition to real chat.
+        app.on_input(&with(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("later.png");
+        std::fs::write(&file, b"synthetic png").unwrap();
+        app.staged_attachments.insert(
+            ComposeTarget::Direct("+15555550199".to_owned()),
+            StagedAttachment {
+                path: file.clone(),
+                name: "later.png".to_owned(),
+                bytes: 13,
+                kind: AttachmentKind::Photo,
+            },
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendAttachment {
+                path: file.clone(),
+                text: None,
+            }]
+        );
+        app.on_session(SessionEvent::DirectConversation(None));
+        let mut failed = mine(0, "");
+        failed.key = MessageKey::Local(9);
+        failed.send_state = Some(SendState::NotSent);
+        failed.attachments = vec![AttachmentView {
+            kind: AttachmentKind::Photo,
+            name: "later.png".to_owned(),
+            bytes: Some(13),
+            preview: PreviewState::None,
+        }];
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            99,
+            vec![failed],
+        ))));
+        assert_eq!(app.take_clipboard_request(), Some(ComposeTarget::Chat(99)));
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(0);
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(
+            app.active_staged_attachment().map(|s| s.path.as_path()),
+            Some(file.as_path())
+        );
     }
 }

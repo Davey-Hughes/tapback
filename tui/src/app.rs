@@ -67,6 +67,13 @@ pub(crate) const PREFETCH_CHAT_LIMIT: usize = 8;
 /// Maximum number of local sent attachment paths remembered for `e` retry after failure.
 const MAX_SENT_ATTACHMENT_HISTORY: usize = 64;
 
+/// Which conversation the compose box currently targets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ComposeTarget {
+    Chat(i64),
+    Direct(String),
+}
+
 /// What selecting a row in the unified Search overlay opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchTarget {
@@ -296,13 +303,13 @@ pub struct App {
     pub(crate) last_prefetch_targets: Vec<i64>,
     /// Attach file path prompt modal.
     pub(crate) attach_prompt: AttachPromptState,
-    /// Per-chat staged attachment shown as a chip above the compose input.
-    pub(crate) staged_attachments: HashMap<i64, StagedAttachment>,
-    /// Chat id awaiting an off-UI-thread clipboard image read, taken by the main event loop.
-    pub(crate) pending_clipboard_chat: Option<i64>,
+    /// Per-conversation staged attachment shown as a chip above the compose input.
+    pub(crate) staged_attachments: HashMap<ComposeTarget, StagedAttachment>,
+    /// Compose target awaiting an off-UI-thread clipboard image read, taken by the main event loop.
+    pub(crate) pending_clipboard_target: Option<ComposeTarget>,
     /// Outgoing attachments sent by the window, matched to `MessageKey::Local` ids once the
     /// session echoes the pending row so `e` can re-stage a failed send.
-    pub(crate) pending_sent_attachments: VecDeque<(i64, String, PathBuf)>,
+    pub(crate) pending_sent_attachments: VecDeque<(ComposeTarget, String, PathBuf)>,
     /// Local send id -> original local file path for `e` retry after `NotSent`/`MaybeSent`.
     pub(crate) sent_attachment_paths: HashMap<u64, PathBuf>,
     /// Home directory used for `~` expansion in the Attach file modal.
@@ -374,7 +381,7 @@ impl App {
             last_prefetch_targets: Vec::new(),
             attach_prompt: AttachPromptState::default(),
             staged_attachments: HashMap::new(),
-            pending_clipboard_chat: None,
+            pending_clipboard_target: None,
             pending_sent_attachments: VecDeque::new(),
             sent_attachment_paths: HashMap::new(),
             home_dir: std::env::var_os("HOME").map(PathBuf::from),
@@ -383,32 +390,27 @@ impl App {
     }
 
     /// Takes a pending clipboard read request for the main loop to run off the UI thread.
-    pub fn take_clipboard_request(&mut self) -> Option<i64> {
-        self.pending_clipboard_chat.take()
+    pub fn take_clipboard_request(&mut self) -> Option<ComposeTarget> {
+        self.pending_clipboard_target.take()
     }
 
     /// Applies the result of a background clipboard image capture.
     pub fn on_clipboard_read(
         &mut self,
-        chat_id: i64,
+        target: ComposeTarget,
         result: Result<StagedAttachment, ClipboardError>,
     ) {
         match result {
             Ok(staged) => {
-                self.staged_attachments.insert(chat_id, staged);
+                let matches_active = self.compose_target().as_ref() == Some(&target);
+                self.staged_attachments.insert(target, staged);
                 if matches!(
                     self.activity.as_ref().map(|a| &a.state),
                     Some(ActivityState::Notice(_))
                 ) {
                     self.activity = None;
                 }
-                if self.opened == Some(chat_id)
-                    && !self.read_only
-                    && self
-                        .conversation
-                        .as_ref()
-                        .map_or(self.link == LinkState::Connected, |c| c.can_send)
-                {
+                if matches_active {
                     self.focus = Focus::Compose;
                     self.vim_mode = VimMode::Insert;
                     self.clear_vim_pending();
@@ -431,18 +433,27 @@ impl App {
         });
     }
 
-    /// The staged attachment for the open sendable chat, if any.
+    /// The staged attachment for the open sendable chat or virtual direct conversation, if any.
     #[must_use]
     pub(crate) fn active_staged_attachment(&self) -> Option<&StagedAttachment> {
-        let conv = self.conversation.as_ref().filter(|c| c.can_send)?;
-        self.staged_attachments.get(&conv.chat_id)
+        if self.read_only {
+            return None;
+        }
+        if let Some(conv) = self.conversation.as_ref().filter(|c| c.can_send) {
+            return self
+                .staged_attachments
+                .get(&ComposeTarget::Chat(conv.chat_id));
+        }
+        let direct = self.direct.as_ref().filter(|d| d.can_send)?;
+        self.staged_attachments
+            .get(&ComposeTarget::Direct(direct.to.clone()))
     }
 
     /// Remembers a newly dispatched attachment send so it can be paired with its `MessageKey::Local`
     /// row when the session echoes it back.
     pub(crate) fn record_pending_sent_attachment(
         &mut self,
-        chat_id: i64,
+        target: ComposeTarget,
         name: String,
         path: PathBuf,
     ) {
@@ -450,15 +461,21 @@ impl App {
             self.pending_sent_attachments.pop_front();
         }
         self.pending_sent_attachments
-            .push_back((chat_id, name, path));
+            .push_back((target, name, path));
     }
 
     fn match_local_sent_attachments(&mut self) {
-        let Some(conv) = &self.conversation else {
+        let (target, messages) = if let Some(conv) = &self.conversation {
+            (ComposeTarget::Chat(conv.chat_id), conv.messages.as_slice())
+        } else if let Some(direct) = &self.direct {
+            (
+                ComposeTarget::Direct(direct.to.clone()),
+                direct.messages.as_slice(),
+            )
+        } else {
             return;
         };
-        let chat_id = conv.chat_id;
-        for msg in &conv.messages {
+        for msg in messages {
             let MessageKey::Local(local) = msg.key else {
                 continue;
             };
@@ -471,7 +488,7 @@ impl App {
             if let Some(pos) = self
                 .pending_sent_attachments
                 .iter()
-                .position(|(cid, name, _)| *cid == chat_id && name == &first.name)
+                .position(|(t, name, _)| *t == target && name == &first.name)
                 && let Some((_, _, path)) = self.pending_sent_attachments.remove(pos)
             {
                 if self.sent_attachment_paths.len() >= MAX_SENT_ATTACHMENT_HISTORY
@@ -981,6 +998,7 @@ impl App {
         }
         let can_send = next.as_ref().is_some_and(|d| d.can_send);
         self.direct = next;
+        self.match_local_sent_attachments();
         if !was_same && self.direct.is_some() {
             self.initial_open_attempted = true;
             if can_send && !self.read_only {
@@ -1096,11 +1114,31 @@ impl App {
                 self.chat_cursor = pos;
             }
         }
-        if let Some(to) = transitioned_from
-            && let Some(draft) = self.direct_drafts.remove(&to)
-            && !draft.text().is_empty()
-        {
-            self.drafts.entry(chat_id).or_insert(draft);
+        if let Some(to) = transitioned_from {
+            if let Some(draft) = self.direct_drafts.remove(&to)
+                && !draft.text().is_empty()
+            {
+                self.drafts.entry(chat_id).or_insert(draft);
+            }
+            if let Some(staged) = self
+                .staged_attachments
+                .remove(&ComposeTarget::Direct(to.clone()))
+            {
+                self.staged_attachments
+                    .entry(ComposeTarget::Chat(chat_id))
+                    .or_insert(staged);
+            }
+            for (target, _, _) in &mut self.pending_sent_attachments {
+                if matches!(target, ComposeTarget::Direct(t) if handles_match(t, &to)) {
+                    *target = ComposeTarget::Chat(chat_id);
+                }
+            }
+            if matches!(
+                &self.pending_clipboard_target,
+                Some(ComposeTarget::Direct(t)) if handles_match(t, &to)
+            ) {
+                self.pending_clipboard_target = Some(ComposeTarget::Chat(chat_id));
+            }
         }
     }
 

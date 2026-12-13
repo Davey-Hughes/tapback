@@ -4848,7 +4848,7 @@ mod tests {
 
         // Stage a photo attachment: compose grows by 1 row and shows the chip on row 0.
         app.staged_attachments.insert(
-            1,
+            crate::app::ComposeTarget::Chat(1),
             StagedAttachment {
                 path: PathBuf::from("/synthetic/screenshot.png"),
                 name: "screenshot.png".to_owned(),
@@ -4909,6 +4909,49 @@ mod tests {
 
         // Tiny terminals render safely without panicking.
         for (w, h) in [(12, 6), (4, 4)] {
+            draw(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn renders_compose_chip_in_virtual_direct_chat() {
+        use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
+        use tapback_core::session::DirectConversationView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("direct-shot.png");
+        std::fs::write(&file, b"synthetic png bytes").unwrap();
+
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        app.on_session(Event::DirectConversation(Some(DirectConversationView {
+            to: "+15555550199".to_owned(),
+            messages: Vec::new(),
+            can_send: true,
+        })));
+
+        draw(&mut app, 80, 24);
+        let base_height = app.areas.compose.height;
+
+        app.on_input(&TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        )));
+        app.on_input(&TermEvent::Paste(file.display().to_string()));
+        app.on_input(&TermEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        let term = draw(&mut app, 80, 24);
+        assert_eq!(app.areas.compose.height, base_height + 1);
+        let compose_lines = inside(&term, app.areas.compose);
+        assert!(
+            compose_lines[0].contains("[photo direct-shot.png · 19 B] · Ctrl-X remove"),
+            "{compose_lines:#?}"
+        );
+
+        for (w, h) in [(12, 6), (4, 4), (20, 4)] {
             draw(&mut app, w, h);
         }
     }

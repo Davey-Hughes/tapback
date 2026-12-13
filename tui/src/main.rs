@@ -46,7 +46,7 @@ use tapback_core::dirs;
 use tapback_core::log::ProtocolLog;
 use tapback_core::session::{Event, Session, SessionOptions};
 
-use crate::app::App;
+use crate::app::{App, ComposeTarget};
 use crate::attach_prompt::{StagedAttachment, inspect_attachment};
 use crate::clipboard::{
     ClipboardError, ClipboardReader, SystemClipboardReader, save_clipboard_image,
@@ -110,7 +110,7 @@ enum Input {
     TerminalEnded(String),
     ImageDecoded(DecodeResult),
     ClipboardRead {
-        chat_id: i64,
+        target: ComposeTarget,
         result: Result<StagedAttachment, ClipboardError>,
     },
 }
@@ -589,7 +589,7 @@ fn image_worker(
 /// Background worker that reads clipboard images off the UI thread, saves them privately under
 /// `<cache_dir>/clipboard/`, and posts `Input::ClipboardRead` back to the window loop.
 struct ClipboardWorker {
-    tx: Sender<i64>,
+    tx: Sender<ComposeTarget>,
     in_flight: Arc<AtomicBool>,
 }
 
@@ -599,12 +599,12 @@ impl ClipboardWorker {
         cache_dir: PathBuf,
         to_window: &Sender<Input>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<i64>();
+        let (tx, rx) = mpsc::channel::<ComposeTarget>();
         let in_flight = Arc::new(AtomicBool::new(false));
         let worker_flag = Arc::clone(&in_flight);
         let to_loop = to_window.clone();
         thread::spawn(move || {
-            while let Ok(chat_id) = rx.recv() {
+            while let Ok(target) = rx.recv() {
                 let result = panic::catch_unwind(AssertUnwindSafe(|| {
                     let image = reader.read_image()?;
                     let saved = save_clipboard_image(&cache_dir, &image)
@@ -616,7 +616,7 @@ impl ClipboardWorker {
                 });
                 worker_flag.store(false, Ordering::Release);
                 if to_loop
-                    .send(Input::ClipboardRead { chat_id, result })
+                    .send(Input::ClipboardRead { target, result })
                     .is_err()
                 {
                     return;
@@ -626,12 +626,12 @@ impl ClipboardWorker {
         Self { tx, in_flight }
     }
 
-    fn request(&self, chat_id: i64) {
+    fn request(&self, target: ComposeTarget) {
         if self
             .in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-            && self.tx.send(chat_id).is_err()
+            && self.tx.send(target).is_err()
         {
             self.in_flight.store(false, Ordering::Release);
         }
@@ -721,10 +721,10 @@ fn window<B: Backend>(
                     Feed::Redraw => redraw = true,
                     Feed::NoRedraw => {}
                 }
-                if let Some(chat_id) = app.take_clipboard_request()
+                if let Some(target) = app.take_clipboard_request()
                     && let Some(worker) = clipboard_jobs
                 {
-                    worker.request(chat_id);
+                    worker.request(target);
                 }
             }
             let tick_actions = app.on_tick();
@@ -791,8 +791,8 @@ fn feed(app: &mut App, input: Input, session: &Session) -> Feed {
         }
         Input::TerminalEnded(why) => return Feed::Stop(Stop::Ended(Some(why))),
         Input::ImageDecoded(result) => app.on_image_decoded(result),
-        Input::ClipboardRead { chat_id, result } => {
-            app.on_clipboard_read(chat_id, result);
+        Input::ClipboardRead { target, result } => {
+            app.on_clipboard_read(target, result);
             true
         }
     };
@@ -2791,10 +2791,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker = ClipboardWorker::spawn(reader, dir.path().to_path_buf(), &tx);
 
-        worker.request(1);
+        worker.request(ComposeTarget::Chat(1));
         match rx.recv_timeout(WAIT).unwrap() {
             Input::ClipboardRead {
-                chat_id: 1,
+                target: ComposeTarget::Chat(1),
                 result: Ok(staged),
             } => {
                 assert!(staged.path.starts_with(dir.path().join("clipboard")));
@@ -2803,13 +2803,14 @@ mod tests {
             _ => panic!("expected Ok clipboard read for chat 1"),
         }
 
-        worker.request(2);
+        let direct_target = ComposeTarget::Direct("+15555550199".to_owned());
+        worker.request(direct_target.clone());
         match rx.recv_timeout(WAIT).unwrap() {
             Input::ClipboardRead {
-                chat_id: 2,
+                target,
                 result: Err(ClipboardError::Empty),
-            } => {}
-            _ => panic!("expected Empty clipboard read for chat 2"),
+            } if target == direct_target => {}
+            _ => panic!("expected Empty clipboard read for direct chat"),
         }
     }
 }

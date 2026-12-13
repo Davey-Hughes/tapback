@@ -604,8 +604,11 @@ struct Outgoing {
     local: u64,
     target: SendTarget,
     /// Target chat's GUID captured at send time so switching chats mid-upload still targets the
-    /// original conversation (empty for direct sends).
+    /// original conversation (empty for direct sends until the real chat's GUID is known).
     chat_guid: String,
+    /// Original direct recipient handle, kept across direct-to-chat transition so an uploading
+    /// attachment can still dispatch via `to` if the new chat's GUID has not arrived yet.
+    direct_to: Option<String>,
     /// As typed, which is what imsg was asked to send.
     text: String,
     state: SendState,
@@ -1274,10 +1277,11 @@ impl State {
             return;
         }
         let sending = self.can_send();
-        let (target, chat_guid, params, reset_to_live) = if let Some(open) = &self.open {
+        let (target, chat_guid, direct_to, params, reset_to_live) = if let Some(open) = &self.open {
             (
                 SendTarget::Chat(open.chat_id),
                 open.guid.clone(),
+                None,
                 json!({"chat_guid": open.guid, "text": text}),
                 open.has_newer,
             )
@@ -1285,6 +1289,7 @@ impl State {
             (
                 SendTarget::Direct(direct.to.clone()),
                 String::new(),
+                Some(direct.to.clone()),
                 json!({"to": direct.to, "text": text}),
                 false,
             )
@@ -1297,6 +1302,7 @@ impl State {
             local,
             target,
             chat_guid,
+            direct_to,
             text: text.to_owned(),
             state: if sending {
                 SendState::Sending
@@ -1316,8 +1322,8 @@ impl State {
         }
     }
 
-    /// Stages a local file (and optional caption) for `send` to the open chat. When the session
-    /// cannot send now, shows the row as `NotSent` without staging.
+    /// Stages a local file (and optional caption) for `send` to the open or virtual direct chat.
+    /// When the session cannot send now, shows the row as `NotSent` without staging.
     fn send_attachment(
         &mut self,
         path: &Path,
@@ -1329,12 +1335,23 @@ impl State {
             return;
         }
         let sending = self.can_send();
-        let Some(open) = &self.open else {
+        let (target, chat_guid, direct_to, reset_to_live) = if let Some(open) = &self.open {
+            (
+                SendTarget::Chat(open.chat_id),
+                open.guid.clone(),
+                None,
+                open.has_newer,
+            )
+        } else if let Some(direct) = &self.direct {
+            (
+                SendTarget::Direct(direct.to.clone()),
+                String::new(),
+                Some(direct.to.clone()),
+                false,
+            )
+        } else {
             return;
         };
-        let reset_to_live = open.has_newer;
-        let chat_id = open.chat_id;
-        let chat_guid = open.guid.clone();
         let caption = text.filter(|t| !t.trim().is_empty()).unwrap_or("");
         let name = path
             .file_name()
@@ -1347,8 +1364,9 @@ impl State {
         let local = self.sent;
         self.sends.push(Outgoing {
             local,
-            target: SendTarget::Chat(chat_id),
+            target,
             chat_guid,
+            direct_to,
             text: caption.to_owned(),
             state: if sending {
                 SendState::Uploading
@@ -1384,17 +1402,54 @@ impl State {
             Ok(staged) => {
                 let can_dispatch = self.can_send();
                 let mut dispatched = false;
+                let chats = &self.chats;
+                let open = self.open.as_ref();
                 if let Some(send) = self
                     .sends
                     .iter_mut()
                     .find(|send| send.local == local && send.state == SendState::Uploading)
                 {
-                    if can_dispatch {
+                    let target_params = if can_dispatch {
+                        match &send.target {
+                            SendTarget::Chat(chat_id) => {
+                                if send.chat_guid.is_empty()
+                                    && let Some(guid) = chats
+                                        .iter()
+                                        .find(|c| c.id == *chat_id && !c.guid.is_empty())
+                                        .map(|c| c.guid.as_str())
+                                        .or_else(|| {
+                                            open.filter(|o| {
+                                                o.chat_id == *chat_id && !o.guid.is_empty()
+                                            })
+                                            .map(|o| o.guid.as_str())
+                                        })
+                                {
+                                    guid.clone_into(&mut send.chat_guid);
+                                }
+                                if send.chat_guid.is_empty() {
+                                    send.direct_to.as_ref().map(|to| {
+                                        json!({
+                                            "to": to,
+                                            "file": staged.remote_path,
+                                        })
+                                    })
+                                } else {
+                                    Some(json!({
+                                        "chat_guid": send.chat_guid,
+                                        "file": staged.remote_path,
+                                    }))
+                                }
+                            }
+                            SendTarget::Direct(to) => Some(json!({
+                                "to": to,
+                                "file": staged.remote_path,
+                            })),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(mut params) = target_params {
                         send.state = SendState::Sending;
-                        let mut params = json!({
-                            "chat_guid": send.chat_guid,
-                            "file": staged.remote_path,
-                        });
                         if !send.text.trim().is_empty() {
                             params["text"] = send.text.clone().into();
                         }
@@ -1875,14 +1930,25 @@ impl State {
         let Some(direct) = self.direct.take() else {
             return;
         };
+        let chat = self.chats.iter().find(|chat| chat.id == chat_id).cloned();
+        let guid = chat
+            .as_ref()
+            .map(|c| c.guid.as_str())
+            .filter(|g| !g.is_empty())
+            .or_else(|| direct.created_guid.as_deref().filter(|g| !g.is_empty()));
         for send in &mut self.sends {
             if send.is_direct_for(&direct.to) {
                 send.target = SendTarget::Chat(chat_id);
+                if send.chat_guid.is_empty()
+                    && let Some(guid) = guid
+                {
+                    guid.clone_into(&mut send.chat_guid);
+                }
             }
         }
         self.shown_direct = None;
         out.push(Effect::Emit(Event::DirectConversation(None)));
-        if let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id).cloned() {
+        if let Some(chat) = chat {
             self.pending_open = None;
             self.open_loaded(&chat, None, out);
         } else if self.chats_get && self.phase == Phase::Connected {
@@ -1930,6 +1996,9 @@ impl State {
         for send in &mut self.sends {
             if send.is_direct_for(&direct.to) {
                 send.target = SendTarget::Chat(chat.id);
+                if send.chat_guid.is_empty() && !chat.guid.is_empty() {
+                    send.chat_guid.clone_from(&chat.guid);
+                }
             }
         }
         self.shown_direct = None;
@@ -13808,5 +13877,410 @@ mod tests {
         );
         let view = conversation(&effects).expect("not sent row");
         assert_eq!(local_rows(&view), [(1, SendState::NotSent)]);
+    }
+
+    #[test]
+    fn direct_send_attachment_stages_dispatches_to_and_transitions() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+        let photo = PathBuf::from("/synthetic/local/screenshot.png");
+
+        let effects = run.handle(Input::Action(Action::SendAttachment {
+            path: photo.clone(),
+            text: None,
+        }));
+        assert!(effects.contains(&Effect::StageUpload(StageJob {
+            local: 1,
+            path: photo,
+        })));
+        assert_eq!(requests(&effects), []);
+        let view = direct_conversation(&effects).expect("direct uploading view");
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].key, MessageKey::Local(1));
+        assert_eq!(view.messages[0].send_state, Some(SendState::Uploading));
+        assert_eq!(view.messages[0].body, Body::Text(String::new()));
+        assert_eq!(view.messages[0].attachments[0].kind, AttachmentKind::Photo);
+        assert_eq!(view.messages[0].attachments[0].name, "screenshot.png");
+
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.dir1/screenshot.png".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.dir1".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 1,
+            result: Ok(staged.clone()),
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "send",
+                Some(json!({
+                    "to": "+15555550199",
+                    "file": "/tmp/tapback-send.dir1/screenshot.png",
+                }))
+            )]
+        );
+        let view = direct_conversation(&effects).expect("direct sending view");
+        assert_eq!(view.messages[0].send_state, Some(SendState::Sending));
+
+        let effects = run.answer(
+            send_tag(1),
+            json!({"ok": true, "chat_guid": "iMessage;-;+15555550199"}),
+        );
+        assert!(effects.contains(&Effect::CleanupStaged(staged)));
+        assert!(requests(&effects).contains(&("chats.list", Some(list_params()))));
+
+        let effects = run.handle(watch_msg(&json!({
+            "id": 501,
+            "chat_id": 99,
+            "guid": "M-501",
+            "is_from_me": true,
+            "text": "\u{FFFC}",
+            "created_at": "2026-12-12T10:00:00.000Z",
+            "attachments": [{
+                "transfer_name": "screenshot.png",
+                "mime_type": "image/png",
+                "total_bytes": 123,
+                "missing": false
+            }]
+        })));
+        assert!(direct_closed(&effects));
+        assert!(requests(&effects).contains(&("chats.get", Some(json!({"chat_id": 99})))));
+    }
+
+    #[test]
+    fn direct_send_attachment_with_caption_includes_text_and_cleans_up() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+        let doc = PathBuf::from("/synthetic/local/notes.pdf");
+
+        let effects = run.handle(Input::Action(Action::SendAttachment {
+            path: doc.clone(),
+            text: Some("See attached".to_owned()),
+        }));
+        assert!(effects.contains(&Effect::StageUpload(StageJob {
+            local: 1,
+            path: doc,
+        })));
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.dir2/notes.pdf".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.dir2".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 1,
+            result: Ok(staged.clone()),
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "send",
+                Some(json!({
+                    "to": "+15555550199",
+                    "file": "/tmp/tapback-send.dir2/notes.pdf",
+                    "text": "See attached",
+                }))
+            )]
+        );
+
+        let effects = run.answer(
+            send_tag(1),
+            json!({"ok": true, "id": 502, "chat_guid": "iMessage;-;+15555550199"}),
+        );
+        assert!(effects.contains(&Effect::CleanupStaged(staged)));
+    }
+
+    #[test]
+    fn direct_send_attachment_failure_and_disconnect_during_upload_mark_not_sent() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+
+        // Upload failure marks NotSent and emits UploadFailed without dispatching `send`.
+        run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/a.png"),
+            text: None,
+        }));
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 1,
+            result: Err("upload failed".to_owned()),
+        }));
+        assert_eq!(requests(&effects), []);
+        assert!(effects.contains(&Effect::Emit(Event::Notice(Notice::UploadFailed))));
+        let view = direct_conversation(&effects).expect("direct not sent view");
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].send_state, Some(SendState::NotSent));
+
+        // Link drop mid-upload marks NotSent; late Staged(Ok) defers cleanup and never sends.
+        run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/b.png"),
+            text: Some("caption".to_owned()),
+        }));
+        let effects = run.handle(ended());
+        let view = direct_conversation(&effects).expect("direct disconnect view");
+        assert_eq!(view.messages.len(), 2);
+        assert_eq!(view.messages[1].send_state, Some(SendState::NotSent));
+
+        let late_staged = StagedFile {
+            remote_path: "/tmp/tapback-send.dlate/b.png".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.dlate".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 2,
+            result: Ok(late_staged.clone()),
+        }));
+        assert_eq!(requests(&effects), []);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::CleanupStaged(_))),
+            "defer cleanup while link is down: {effects:?}"
+        );
+
+        // Sending while disconnected marks NotSent without staging.
+        let effects = run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/c.png"),
+            text: None,
+        }));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::StageUpload(_))));
+        let view = direct_conversation(&effects).expect("offline not sent row");
+        assert_eq!(view.messages.len(), 3);
+        assert_eq!(view.messages[2].send_state, Some(SendState::NotSent));
+
+        // Reconnect flushes deferred cleanup.
+        run.ticks_until(secs(1));
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        let effects = run.answer(Tag::Subscribe, json!({"subscription": 2}));
+        assert!(
+            effects.contains(&Effect::CleanupStaged(late_staged)),
+            "deferred cleanup runs on reconnect: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn direct_send_attachment_link_drop_in_flight_marks_maybe_sent_and_defers_cleanup() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+        run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/photo.jpg"),
+            text: Some("hi".to_owned()),
+        }));
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.drpc/photo.jpg".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.drpc".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 1,
+            result: Ok(staged.clone()),
+        }));
+        assert_eq!(requests(&effects).len(), 1);
+
+        let effects = run.handle(ended());
+        let view = direct_conversation(&effects).expect("direct maybe sent view");
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].send_state, Some(SendState::MaybeSent));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::CleanupStaged(_))),
+            "do not run cleanup against downed link: {effects:?}"
+        );
+
+        run.ticks_until(secs(1));
+        run.handle(Input::LinkStarted);
+        run.answer(STARTUP, ready());
+        let effects = run.answer(Tag::Subscribe, json!({"subscription": 2}));
+        assert!(
+            effects.contains(&Effect::CleanupStaged(staged)),
+            "deferred cleanup must run on reconnect: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn direct_attachment_uploading_across_transition_uses_chat_guid_when_known() {
+        // 1. Transition via watch echo with `created_guid` from `send` response.
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+        run.handle(send_action("First"));
+        run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/second.png"),
+            text: Some("Second".to_owned()),
+        }));
+        run.answer(
+            send_tag(1),
+            json!({"ok": true, "id": 500, "chat_guid": "iMessage;-;+15555550199"}),
+        );
+        let effects = run.handle(watch_msg(&json!({
+            "id": 500,
+            "chat_id": 99,
+            "guid": "M-500",
+            "is_from_me": true,
+            "text": "First",
+            "created_at": "2026-12-12T10:00:00.000Z"
+        })));
+        assert!(direct_closed(&effects));
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.tr1/second.png".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.tr1".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 2,
+            result: Ok(staged),
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "send",
+                Some(json!({
+                    "chat_guid": "iMessage;-;+15555550199",
+                    "file": "/tmp/tapback-send.tr1/second.png",
+                    "text": "Second",
+                }))
+            )]
+        );
+
+        // 2. Transition via `chats.list` (`try_transition_direct_from_chats`).
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550197"));
+        run.handle(send_action("First"));
+        run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/third.png"),
+            text: None,
+        }));
+        let effects = run.answer(send_tag(1), json!({"ok": true, "id": 700}));
+        let Some(Tag::ChatsList { seq }) = tags(&effects)
+            .into_iter()
+            .find(|tag| matches!(tag, Tag::ChatsList { .. }))
+        else {
+            panic!("expected chats.list tag: {effects:?}");
+        };
+        let effects = run.answer(
+            Tag::ChatsList { seq },
+            json!({
+                "chats": [{
+                    "id": 101,
+                    "guid": "iMessage;-;+15555550197",
+                    "name": "",
+                    "identifier": "+15555550197",
+                    "service": "iMessage",
+                    "participants": ["+15555550197"],
+                    "last_message_at": "2026-12-12T10:02:00.000Z"
+                }]
+            }),
+        );
+        assert!(direct_closed(&effects));
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.tr3/third.png".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.tr3".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 2,
+            result: Ok(staged),
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "send",
+                Some(json!({
+                    "chat_guid": "iMessage;-;+15555550197",
+                    "file": "/tmp/tapback-send.tr3/third.png",
+                }))
+            )]
+        );
+    }
+
+    #[test]
+    fn direct_attachment_uploading_across_transition_handles_missing_guid_and_chats_get() {
+        // 1. Watch echo transitions before `chats.get` returns and `send` omitted `chat_guid` ->
+        // falls back to `to` instead of ever sending `"chat_guid": ""`.
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550198"));
+        run.handle(send_action("First"));
+        run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/follow.png"),
+            text: None,
+        }));
+        run.answer(send_tag(1), json!({"ok": true, "id": 600}));
+        let effects = run.handle(watch_msg(&json!({
+            "id": 600,
+            "chat_id": 100,
+            "guid": "M-600",
+            "is_from_me": true,
+            "text": "First",
+            "created_at": "2026-12-12T10:01:00.000Z"
+        })));
+        assert!(direct_closed(&effects));
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.tr2/follow.png".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.tr2".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 2,
+            result: Ok(staged),
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "send",
+                Some(json!({
+                    "to": "+15555550198",
+                    "file": "/tmp/tapback-send.tr2/follow.png",
+                }))
+            )]
+        );
+
+        // 2. When `chats.get` arrives before `staged()`, `staged()` resolves `chat_guid` from open.
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550196"));
+        run.handle(send_action("First"));
+        run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/fourth.png"),
+            text: None,
+        }));
+        run.answer(send_tag(1), json!({"ok": true, "id": 800}));
+        let effects = run.handle(watch_msg(&json!({
+            "id": 800,
+            "chat_id": 102,
+            "guid": "M-800",
+            "is_from_me": true,
+            "text": "First",
+            "created_at": "2026-12-12T10:03:00.000Z"
+        })));
+        assert!(direct_closed(&effects));
+        let Some(Tag::ChatsGet { chat_id: 102, seq }) = tags(&effects)
+            .into_iter()
+            .find(|tag| matches!(tag, Tag::ChatsGet { chat_id: 102, .. }))
+        else {
+            panic!("expected chats.get tag: {effects:?}");
+        };
+        let _ = run.answer(
+            Tag::ChatsGet { chat_id: 102, seq },
+            json!({
+                "id": 102,
+                "guid": "iMessage;-;+15555550196",
+                "name": "",
+                "identifier": "+15555550196",
+                "service": "iMessage",
+                "participants": ["+15555550196"],
+                "last_message_at": "2026-12-12T10:03:00.000Z"
+            }),
+        );
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.tr4/fourth.png".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.tr4".to_owned()),
+        };
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 2,
+            result: Ok(staged),
+        }));
+        assert_eq!(
+            requests(&effects),
+            [(
+                "send",
+                Some(json!({
+                    "chat_guid": "iMessage;-;+15555550196",
+                    "file": "/tmp/tapback-send.tr4/fourth.png",
+                }))
+            )]
+        );
     }
 }
