@@ -164,7 +164,7 @@ impl Default for ContactsStatus {
     }
 }
 
-/// The `send` result; `id` and `guid` are absent when imsg could not observe the outgoing row.
+/// The `send` result; `id`, `guid`, and `chat_guid` are absent when imsg could not observe them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SendResult {
     pub ok: bool,
@@ -172,6 +172,8 @@ pub struct SendResult {
     pub id: Option<i64>,
     #[serde(default)]
     pub guid: Option<String>,
+    #[serde(default)]
+    pub chat_guid: Option<String>,
 }
 
 /// The `message.send_status` result; `status_fields` is absent when the row is not yet indexed.
@@ -495,6 +497,21 @@ mod tests {
         assert_eq!(r.id, None);
         let r: SendResult = serde_json::from_str(r#"{"ok":true,"id":7,"guid":"G"}"#).unwrap();
         assert_eq!(r.id, Some(7));
+    }
+
+    #[test]
+    fn send_result_parses_optional_chat_guid() {
+        let r: SendResult = serde_json::from_str(
+            r#"{"ok":true,"id":7,"guid":"G","chat_guid":"iMessage;-;+15555550199"}"#,
+        )
+        .unwrap();
+        assert!(r.ok);
+        assert_eq!(r.id, Some(7));
+        assert_eq!(r.guid.as_deref(), Some("G"));
+        assert_eq!(r.chat_guid.as_deref(), Some("iMessage;-;+15555550199"));
+
+        let r: SendResult = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+        assert_eq!(r.chat_guid, None);
     }
 
     #[test]

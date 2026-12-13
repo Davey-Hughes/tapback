@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome};
 use super::{
     Action, AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
-    DeliveryStatus, Event, FailReason, LinkState, MessageKey, MessageView, Notice, PreviewSettings,
-    PreviewState, ReactionCount, ReplyView, SearchHitView, SeenMap, SendState, Timing,
+    DeliveryStatus, DirectConversationView, Event, FailReason, LinkState, MessageKey, MessageView,
+    Notice, PreviewSettings, PreviewState, ReactionCount, ReplyView, SearchHitView, SeenMap,
+    SendState, Timing,
 };
 use crate::attach::{AttachError, cache_path, messages_dir, validate};
 use crate::imsg::link::{LinkError, LinkEvent, LinkExit};
@@ -402,6 +403,16 @@ enum ProbePhase {
     },
 }
 
+/// A virtual 1:1 conversation open for a handle that has no real chat yet.
+struct Direct {
+    to: String,
+    /// Chat GUID returned by `send`, when imsg provided one, for exact matching on refresh.
+    created_guid: Option<String>,
+    /// Chat id confirmed by a watch echo during a link drop so the next connected link transitions
+    /// cleanly instead of stranding the user in an empty direct pane.
+    resolved_chat_id: Option<i64>,
+}
+
 /// The chat the window has open.
 // Each flag is a separate fact about the chat's paging, so none folds into another.
 #[allow(clippy::struct_excessive_bools)]
@@ -561,11 +572,18 @@ struct PendingOpen {
     anchor: Option<(i64, Timestamp)>,
 }
 
+/// Which conversation an outgoing send belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SendTarget {
+    Chat(i64),
+    Direct(String),
+}
+
 /// A message the user sent, from the Enter until a row imsg stored takes its place.
 struct Outgoing {
     /// Numbers the send across the session; its row's `MessageKey::Local`.
     local: u64,
-    chat_id: i64,
+    target: SendTarget,
     /// As typed, which is what imsg was asked to send.
     text: String,
     state: SendState,
@@ -636,6 +654,8 @@ pub(crate) struct State {
     /// new sends so already-seen historical rows cannot match as their echoes.
     seeded_rowid: Option<i64>,
     open: Option<Open>,
+    /// Virtual direct-compose state when starting a new 1:1 chat.
+    direct: Option<Direct>,
     /// Recently closed live-tail chats kept in memory for instant reopening.
     chat_cache: ChatCache,
     /// Closed chat ids to warm in `ChatCache` when idle, in priority order.
@@ -679,6 +699,8 @@ pub(crate) struct State {
     opened: u64,
     /// The conversation last emitted, so an unchanged one is not sent again.
     shown_conversation: Option<ConversationView>,
+    /// The direct conversation last emitted, so an unchanged one is not sent again.
+    shown_direct: Option<DirectConversationView>,
     /// Monotonic counter for `chats.list` requests so out-of-order stale lists cannot overwrite
     /// newer ones.
     chats_list_seq: u64,
@@ -1005,6 +1027,7 @@ impl State {
             watch_rowid: None,
             seeded_rowid: None,
             open: None,
+            direct: None,
             chat_cache: ChatCache::default(),
             prefetch_targets: Vec::new(),
             prefetch_epoch: 0,
@@ -1026,6 +1049,7 @@ impl State {
             chats_getting: HashMap::new(),
             opened: 0,
             shown_conversation: None,
+            shown_direct: None,
             chats_list_seq: 0,
             applied_chats_list_seq: 0,
             lists_waiting: 0,
@@ -1127,6 +1151,7 @@ impl State {
         // for each would cost more than the check saves.
         if !quiet {
             self.emit_conversation(&mut out);
+            self.emit_direct(&mut out);
         }
         out
     }
@@ -1141,12 +1166,15 @@ impl State {
             } => self.open_chat_at(*chat_id, *message_id, *at, out),
             Action::CloseChat => {
                 self.pending_open = None;
+                self.close_direct(out);
                 if self.open.is_some() {
                     self.stash_open();
                     self.shown_conversation = None;
                     out.push(Effect::Emit(Event::Conversation(None)));
                 }
             }
+            Action::StartDirect { to } => self.start_direct(to, out),
+            Action::CloseDirect => self.close_direct(out),
             Action::LoadOlder => self.load_older(out),
             Action::LoadNewer => self.load_newer(now, out),
             Action::JumpToLatest => self.jump_to_latest(out),
@@ -1189,9 +1217,10 @@ impl State {
         self.phase == Phase::Connected && !self.read_only && !self.blocked
     }
 
-    /// Sends to the open chat, and shows the message at once as sending. When the session cannot
-    /// send now, the message shows as not sent instead: the window let go of the text on Enter, so
-    /// the row is where the user finds it to copy back, and nothing sends it later on its own.
+    /// Sends to the open chat (or virtual direct conversation), showing the message at once as
+    /// sending. When the session cannot send now, the message shows as not sent instead: the
+    /// window let go of the text on Enter, so the row is where the user finds it to copy back, and
+    /// nothing sends it later on its own.
     fn send_text(&mut self, text: &str, now: Now, out: &mut Vec<Effect>) {
         // Only this check trims: imsg gets the text as typed. A read-only window offers no send,
         // so it has no typed text to keep.
@@ -1199,15 +1228,26 @@ impl State {
             return;
         }
         let sending = self.can_send();
-        let Some(open) = &self.open else {
+        let (target, params, reset_to_live) = if let Some(open) = &self.open {
+            (
+                SendTarget::Chat(open.chat_id),
+                json!({"chat_guid": open.guid, "text": text}),
+                open.has_newer,
+            )
+        } else if let Some(direct) = &self.direct {
+            (
+                SendTarget::Direct(direct.to.clone()),
+                json!({"to": direct.to, "text": text}),
+                false,
+            )
+        } else {
             return;
         };
-        let reset_to_live = open.has_newer;
         self.sent += 1;
         let local = self.sent;
         self.sends.push(Outgoing {
             local,
-            chat_id: open.chat_id,
+            target,
             text: text.to_owned(),
             state: if sending {
                 SendState::Sending
@@ -1219,11 +1259,7 @@ impl State {
             after: self.watch_rowid.max(self.seeded_rowid),
         });
         if sending {
-            out.push(request(
-                "send",
-                Some(json!({"chat_guid": open.guid, "text": text})),
-                Tag::Send { local },
-            ));
+            out.push(request("send", Some(params), Tag::Send { local }));
         }
         if reset_to_live {
             self.jump_to_latest(out);
@@ -1245,10 +1281,19 @@ impl State {
         if send.state != SendState::Sending {
             return;
         }
+        let mut direct_succeeded: Option<(String, Option<String>)> = None;
         match result.map(serde_json::from_value::<SendResult>) {
-            Ok(Ok(SendResult { ok: true, id, .. })) => {
+            Ok(Ok(SendResult {
+                ok: true,
+                id,
+                chat_guid,
+                ..
+            })) => {
                 send.state = SendState::Sent;
                 send.id = id;
+                if let SendTarget::Direct(to) = &send.target {
+                    direct_succeeded = Some((to.clone(), chat_guid));
+                }
             }
             Err(error) if error.code == LANE_BLOCKED => {
                 send.state = SendState::NotSent;
@@ -1264,7 +1309,21 @@ impl State {
             // still hide a message that went out.
             _ => send.state = SendState::MaybeSent,
         }
+        if let Some((to, chat_guid)) = &direct_succeeded
+            && let Some(guid) = named(chat_guid.as_deref())
+            && let Some(direct) = self.direct.as_mut().filter(|d| handles_match(&d.to, to))
+        {
+            direct.created_guid = Some(guid.to_owned());
+        }
         self.settle_sends(now, out);
+        if direct_succeeded.is_some() {
+            self.try_transition_direct_from_chats(out);
+            // Always request a fresh `chats.list` even if an earlier periodic list is in flight:
+            // `chats_list_seq` guarantees out-of-order older lists cannot overwrite this one.
+            if self.direct.is_some() && self.phase == Phase::Connected {
+                self.list_chats(now, out);
+            }
+        }
     }
 
     /// A send the runner could not hand to a link: none was running, or it had ended before the
@@ -1283,6 +1342,8 @@ impl State {
     /// After a send's outcome changed: a send whose stored row is already here gives way to it,
     /// the rest claim echoes, and a blocked link restarts once nothing waits on it.
     fn settle_sends(&mut self, now: Now, out: &mut Vec<Effect>) {
+        let mut transition_chat = None;
+        let direct_to = self.direct.as_ref().map(|d| d.to.clone());
         let open = self.open.as_ref();
         let chat_cache = &self.chat_cache;
         let echoes = &mut self.echoes;
@@ -1291,29 +1352,56 @@ impl State {
                 return true;
             };
             if let Some(at) = echoes.iter().position(|echo| echo.id == id) {
-                echoes.remove(at);
+                let echo = echoes.remove(at);
+                if direct_to
+                    .as_deref()
+                    .is_some_and(|to| send.is_direct_for(to))
+                {
+                    transition_chat.get_or_insert(echo.chat_id);
+                }
                 return false;
             }
-            !open.is_some_and(|open| {
-                open.chat_id == send.chat_id && open.messages.iter().any(|m| m.id == id)
-            }) && !chat_cache.contains_message(send.chat_id, id)
+            match send.target {
+                SendTarget::Chat(chat_id) => {
+                    !open.is_some_and(|open| {
+                        open.chat_id == chat_id && open.messages.iter().any(|m| m.id == id)
+                    }) && !chat_cache.contains_message(chat_id, id)
+                }
+                SendTarget::Direct(_) => true,
+            }
         });
-        self.claim_echoes();
+        let echo_chat = self.claim_echoes();
+        if let Some(chat_id) = transition_chat.or(echo_chat) {
+            self.transition_direct_to_chat(chat_id, now, out);
+        }
         self.unblock(now, out);
     }
 
     /// Lets each send waiting on its echo take the first own row that can be it, oldest send
     /// first, so one row settles one send. Then drops the rows that no send still waiting on an
-    /// answer could claim.
-    fn claim_echoes(&mut self) {
+    /// answer could claim. Returns a chat id to transition into when an echo settles a direct send.
+    fn claim_echoes(&mut self) -> Option<i64> {
+        let mut direct_chat_id = None;
+        let direct_to = self.direct.as_ref().map(|d| d.to.clone());
+        let chats = &self.chats;
+        let direct = self.direct.as_ref();
         let echoes = &mut self.echoes;
         self.sends.retain(|send| {
             if !send.waits_for_echo() {
                 return true;
             }
-            match echoes.iter().position(|echo| send.could_be(echo)) {
+            match echoes
+                .iter()
+                .position(|echo| send.could_be(echo, chats, direct))
+            {
                 Some(at) => {
-                    echoes.remove(at);
+                    let echo = echoes.remove(at);
+                    if direct_to
+                        .as_deref()
+                        .is_some_and(|to| send.is_direct_for(to))
+                    {
+                        direct_chat_id.get_or_insert(echo.chat_id);
+                    }
                     false
                 }
                 None => true,
@@ -1323,25 +1411,35 @@ impl State {
         self.echoes.retain(|echo| {
             sends
                 .iter()
-                .any(|send| send.state == SendState::Sending && send.could_be(echo))
+                .any(|send| send.state == SendState::Sending && send.could_be(echo, chats, direct))
         });
+        direct_chat_id
     }
 
     /// A new row may be what a send was waiting for: its stored row, by the id its answer named,
-    /// or else its echo, by text.
-    fn row_for_sends(&mut self, row: &Message, fresh: bool) {
+    /// or else its echo, by text. Returns the row's `chat_id` when it settles an active direct
+    /// send so the session can transition into the real chat.
+    fn row_for_sends(&mut self, row: &Message, fresh: bool) -> Option<i64> {
+        let matched_direct = self.direct.as_ref().is_some_and(|direct| {
+            self.sends
+                .iter()
+                .any(|send| send.is_direct_for(&direct.to) && send.id == Some(row.id))
+        });
         let before = self.sends.len();
         self.sends.retain(|send| send.id != Some(row.id));
+        if matched_direct {
+            return Some(row.chat_id);
+        }
         // A row seen before, as after a resubscribe, already had its chance to settle a send.
         if self.sends.len() < before || !fresh || !row.is_from_me {
-            return;
+            return None;
         }
         self.echoes.push(Echo {
             id: row.id,
             chat_id: row.chat_id,
             text: row.text.as_deref().unwrap_or_default().trim().to_owned(),
         });
-        self.claim_echoes();
+        self.claim_echoes()
     }
 
     /// Restarts a link whose send lane is blocked once no send waits on its answer: stopping the
@@ -1536,7 +1634,114 @@ impl State {
         );
     }
 
+    fn start_direct(&mut self, to: &str, out: &mut Vec<Effect>) {
+        if to.chars().any(char::is_control) {
+            return;
+        }
+        let to = to.trim();
+        if to.is_empty() {
+            return;
+        }
+        if let Some(chat_id) = self
+            .chats
+            .iter()
+            .find(|chat| !chat.is_group && handles_match(&chat.identifier, to))
+            .map(|chat| chat.id)
+        {
+            self.open_chat(chat_id, out);
+            return;
+        }
+        self.pending_open = None;
+        if self.open.is_some() {
+            self.stash_open();
+            self.shown_conversation = None;
+            out.push(Effect::Emit(Event::Conversation(None)));
+        }
+        self.direct = Some(Direct {
+            to: to.to_owned(),
+            created_guid: None,
+            resolved_chat_id: None,
+        });
+    }
+
+    fn close_direct(&mut self, out: &mut Vec<Effect>) {
+        if self.direct.take().is_some() {
+            self.shown_direct = None;
+            out.push(Effect::Emit(Event::DirectConversation(None)));
+        }
+    }
+
+    /// Exits virtual direct mode into the real `chat_id`, transferring any remaining local sends
+    /// onto that chat and fetching its metadata if it is not in `self.chats` yet.
+    fn transition_direct_to_chat(&mut self, chat_id: i64, now: Now, out: &mut Vec<Effect>) {
+        let Some(direct) = self.direct.take() else {
+            return;
+        };
+        for send in &mut self.sends {
+            if send.is_direct_for(&direct.to) {
+                send.target = SendTarget::Chat(chat_id);
+            }
+        }
+        self.shown_direct = None;
+        out.push(Effect::Emit(Event::DirectConversation(None)));
+        if let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id).cloned() {
+            self.pending_open = None;
+            self.open_loaded(&chat, None, out);
+        } else if self.chats_get && self.phase == Phase::Connected {
+            self.pending_open = Some(PendingOpen {
+                chat_id,
+                anchor: None,
+            });
+            self.request_chat_get(chat_id, out);
+        } else if self.phase == Phase::Connected {
+            self.pending_open = Some(PendingOpen {
+                chat_id,
+                anchor: None,
+            });
+            if self.lists_waiting == 0 {
+                self.list_chats(now, out);
+            }
+        }
+    }
+
+    /// Transitions out of direct mode when a direct send has succeeded and `self.chats` now holds
+    /// the matching 1:1 chat.
+    fn try_transition_direct_from_chats(&mut self, out: &mut Vec<Effect>) {
+        let Some(direct) = &self.direct else {
+            return;
+        };
+        let has_sent = self
+            .sends
+            .iter()
+            .any(|s| s.is_direct_for(&direct.to) && s.state == SendState::Sent);
+        if !has_sent {
+            return;
+        }
+        let created_guid = direct.created_guid.as_deref();
+        let Some(chat) = self
+            .chats
+            .iter()
+            .find(|chat| direct_matches_chat(&direct.to, created_guid, chat))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(direct) = self.direct.take() else {
+            return;
+        };
+        for send in &mut self.sends {
+            if send.is_direct_for(&direct.to) {
+                send.target = SendTarget::Chat(chat.id);
+            }
+        }
+        self.shown_direct = None;
+        out.push(Effect::Emit(Event::DirectConversation(None)));
+        self.pending_open = None;
+        self.open_loaded(&chat, None, out);
+    }
+
     fn open_chat(&mut self, chat_id: i64, out: &mut Vec<Effect>) {
+        self.close_direct(out);
         self.open_target(chat_id, None, out);
     }
 
@@ -1547,6 +1752,7 @@ impl State {
         at: Timestamp,
         out: &mut Vec<Effect>,
     ) {
+        self.close_direct(out);
         if self.open.as_ref().is_some_and(|open| {
             open.chat_id == chat_id && open.messages.iter().any(|m| m.id == message_id)
         }) {
@@ -2417,10 +2623,12 @@ impl State {
                         if send.state != SendState::Sending {
                             return true;
                         }
-                        let echo = unmatched.iter().position(|echo| send.could_be(echo));
+                        let echo = unmatched.iter().position(|echo| {
+                            send.could_be(echo, &self.chats, self.direct.as_ref())
+                        });
                         echo.map(|at| unmatched.remove(at)).is_none()
                     })
-                    .filter(|send| send.chat_id == open.chat_id)
+                    .filter(|send| send.target == SendTarget::Chat(open.chat_id))
                     .map(Outgoing::view),
             );
             // Stable, so loaded rows keep their order and a send goes after a loaded row of the
@@ -2442,6 +2650,29 @@ impl State {
         if self.shown_conversation.as_ref() != Some(&view) {
             self.shown_conversation = Some(view.clone());
             out.push(Effect::Emit(Event::Conversation(Some(view))));
+        }
+    }
+
+    /// Emits the virtual direct conversation when it differs from the one last emitted.
+    fn emit_direct(&mut self, out: &mut Vec<Effect>) {
+        let can_send = self.can_send();
+        let Some(direct) = &self.direct else {
+            return;
+        };
+        let messages: Vec<MessageView> = self
+            .sends
+            .iter()
+            .filter(|send| send.is_direct_for(&direct.to))
+            .map(Outgoing::view)
+            .collect();
+        let view = DirectConversationView {
+            to: direct.to.clone(),
+            messages,
+            can_send,
+        };
+        if self.shown_direct.as_ref() != Some(&view) {
+            self.shown_direct = Some(view.clone());
+            out.push(Effect::Emit(Event::DirectConversation(Some(view))));
         }
     }
 
@@ -2827,6 +3058,9 @@ impl State {
             // so that the next refusal tells the window again.
             self.db_tries = 0;
             out.push(Effect::Emit(Event::Link(LinkState::Connected)));
+            if let Some(chat_id) = self.direct.as_ref().and_then(|d| d.resolved_chat_id) {
+                self.transition_direct_to_chat(chat_id, now, out);
+            }
             if self.relinked {
                 self.reload_open(out);
                 if let Some(open) = self.open.as_ref().filter(|o| o.has_newer && !o.loaded)
@@ -2885,6 +3119,17 @@ impl State {
         self.chats = chats;
         self.sort_chats();
         self.emit_chats(out);
+        if let Some(pending) = self.pending_open
+            && let Some(chat) = self
+                .chats
+                .iter()
+                .find(|chat| chat.id == pending.chat_id)
+                .cloned()
+        {
+            self.pending_open = None;
+            self.open_loaded(&chat, pending.anchor, out);
+        }
+        self.try_transition_direct_from_chats(out);
         self.finish_contacts_refresh(out);
     }
 
@@ -3015,9 +3260,11 @@ impl State {
         // The feed delivers rows in id order, so one at or below the newest seen is a repeat.
         let fresh = self.watch_rowid < Some(row.id);
         self.watch_rowid = self.watch_rowid.max(Some(row.id));
-        if !row.is_reaction {
-            self.row_for_sends(&row, fresh);
-        }
+        let direct_chat = if row.is_reaction {
+            None
+        } else {
+            self.row_for_sends(&row, fresh)
+        };
         let chat_id = row.chat_id;
         if let Some(in_flight) = self.prefetch_in_flight.as_mut()
             && in_flight.chat_id == chat_id
@@ -3073,6 +3320,9 @@ impl State {
         let count_unread = fresh && unread && !is_live_open;
         let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) else {
             self.hold(chat_id, created_at, count_unread, now, out);
+            if let Some(target_chat) = direct_chat {
+                self.transition_direct_to_chat(target_chat, now, out);
+            }
             return false;
         };
         // Forward only: a row delivered late must not move its chat down. Updating even when
@@ -3086,6 +3336,9 @@ impl State {
         }
         if changed {
             self.sort_chats();
+        }
+        if let Some(target_chat) = direct_chat {
+            self.transition_direct_to_chat(target_chat, now, out);
         }
         changed
     }
@@ -3333,7 +3586,11 @@ impl State {
                 send.state = SendState::MaybeSent;
             }
         }
-        self.claim_echoes();
+        if let Some(chat_id) = self.claim_echoes()
+            && let Some(direct) = &mut self.direct
+        {
+            direct.resolved_chat_id = Some(chat_id);
+        }
         // The lane belonged to the child that is gone.
         self.blocked = false;
         if matches!(self.contacts, Contacts::Polling { .. }) {
@@ -3642,7 +3899,7 @@ fn latest_trackable_outgoing<'a>(
     // after `latest`, while allowing earlier retained NotSent/MaybeSent rows not to mask newer
     // stored outgoing messages.
     if sends.iter().any(|s| {
-        s.chat_id == open.chat_id
+        s.target == SendTarget::Chat(open.chat_id)
             && (s.at >= latest.created_at
                 || matches!(s.state, SendState::Sending | SendState::Sent))
     }) {
@@ -3745,6 +4002,10 @@ impl Loaded {
 }
 
 impl Outgoing {
+    fn is_direct_for(&self, to: &str) -> bool {
+        matches!(&self.target, SendTarget::Direct(target) if handles_match(target, to))
+    }
+
     /// "Sent" without the row's id, or "may have sent": only a row that echoes it tells more.
     fn waits_for_echo(&self) -> bool {
         match self.state {
@@ -3754,10 +4015,25 @@ impl Outgoing {
         }
     }
 
-    /// Whether `echo` can be this send's own row: the same chat and text, and new since the send
-    /// was asked for.
-    fn could_be(&self, echo: &Echo) -> bool {
-        echo.chat_id == self.chat_id && Some(echo.id) > self.after && echo.text == self.text.trim()
+    /// Whether `echo` can be this send's own row: the same chat (or a matching/new 1:1 chat for
+    /// direct sends) and text, and new since the send was asked for.
+    fn could_be(&self, echo: &Echo, chats: &[Chat], direct: Option<&Direct>) -> bool {
+        if Some(echo.id) <= self.after || echo.text != self.text.trim() {
+            return false;
+        }
+        match &self.target {
+            SendTarget::Chat(chat_id) => echo.chat_id == *chat_id,
+            SendTarget::Direct(to) => match chats.iter().find(|chat| chat.id == echo.chat_id) {
+                Some(chat) => {
+                    let created_guid = direct
+                        .filter(|d| handles_match(&d.to, to))
+                        .and_then(|d| d.created_guid.as_deref());
+                    direct_matches_chat(to, created_guid, chat)
+                }
+                // A brand-new chat is not in `chats` yet when its first watch echo arrives.
+                None => true,
+            },
+        }
     }
 
     fn view(&self) -> MessageView {
@@ -4307,6 +4583,54 @@ pub(crate) fn chat_title(chat: &Chat, names: &HashMap<String, String>) -> String
         return name.clone();
     }
     chat.identifier.clone()
+}
+
+/// Whether `chat` is the 1:1 chat corresponding to a direct send to `to` (matching by exact
+/// `created_guid` when known, else by normalized handle).
+fn direct_matches_chat(to: &str, created_guid: Option<&str>, chat: &Chat) -> bool {
+    if chat.is_group {
+        return false;
+    }
+    created_guid.is_some_and(|guid| chat.guid == guid) || handles_match(&chat.identifier, to)
+}
+
+/// Whether two 1:1 handles refer to the same recipient: ASCII case-insensitive equality for
+/// emails, or matching ASCII digits (with US 10-digit vs `1` + 10-digit equivalence when the
+/// 10-digit side does not carry an explicit leading `+`) for phone-only inputs.
+#[must_use]
+pub fn handles_match(a: &str, b: &str) -> bool {
+    if a.chars().any(char::is_control) || b.chars().any(char::is_control) {
+        return false;
+    }
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.contains('@') || b.contains('@') {
+        return !a.chars().any(char::is_whitespace)
+            && !b.chars().any(char::is_whitespace)
+            && a.eq_ignore_ascii_case(b);
+    }
+    let phone_chars = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ' '))
+    };
+    if !phone_chars(a) || !phone_chars(b) {
+        return false;
+    }
+    let digits_a: Vec<u8> = a.bytes().filter(u8::is_ascii_digit).collect();
+    let digits_b: Vec<u8> = b.bytes().filter(u8::is_ascii_digit).collect();
+    if digits_a.is_empty() || digits_b.is_empty() {
+        return false;
+    }
+    if digits_a == digits_b {
+        return true;
+    }
+    let plus_a = a.starts_with('+');
+    let plus_b = b.starts_with('+');
+    (digits_a.len() == 11 && digits_a[0] == b'1' && !plus_b && digits_a[1..] == digits_b[..])
+        || (digits_b.len() == 11 && digits_b[0] == b'1' && !plus_a && digits_b[1..] == digits_a[..])
 }
 
 /// imsg sends an empty name for a chat that has none, so a blank name counts as absent.
@@ -12424,5 +12748,519 @@ mod tests {
         let sent_no_id_fx = run.answer(Tag::Send { local: 3 }, json!({"ok": true}));
         let sent_view = conversation(&sent_no_id_fx).expect("conversation while active Sent");
         assert!(sent_view.messages.iter().all(|m| m.delivery.is_none()));
+    }
+
+    fn start_direct(to: &str) -> Input {
+        Input::Action(Action::StartDirect { to: to.to_owned() })
+    }
+
+    fn direct_conversation(effects: &[Effect]) -> Option<DirectConversationView> {
+        events(effects)
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::DirectConversation(view) => view.clone(),
+                _ => None,
+            })
+    }
+
+    fn direct_closed(effects: &[Effect]) -> bool {
+        events(effects)
+            .into_iter()
+            .any(|event| matches!(event, Event::DirectConversation(None)))
+    }
+
+    #[test]
+    fn start_direct_opens_existing_one_on_one_chat_on_normalized_phone_or_email() {
+        let mut run = ready_run();
+
+        // Formatted US 10-digit phone number matches existing 1:1 chat 1 (+15555550101).
+        let effects = run.handle(start_direct("(555) 555-0101"));
+        assert!(direct_conversation(&effects).is_none());
+        let conv = conversation(&effects).expect("should open existing chat 1");
+        assert_eq!(conv.chat_id, 1);
+
+        // Dash-formatted 10-digit phone number also matches chat 1.
+        let effects = run.handle(start_direct("555-555-0101"));
+        assert!(direct_conversation(&effects).is_none());
+        let conv = conversation(&effects).expect("should keep chat 1 open");
+        assert_eq!(conv.chat_id, 1);
+
+        // Trimmed, case-insensitive email matches existing 1:1 chat 4 (sam@example.com).
+        let effects = run.handle(start_direct("  Sam@Example.COM "));
+        assert!(direct_conversation(&effects).is_none());
+        let conv = conversation(&effects).expect("should open existing chat 4");
+        assert_eq!(conv.chat_id, 4);
+
+        // A handle that appears only inside group chats (chats 2 & 3) is NOT matched as a 1:1 chat.
+        let effects = run.handle(start_direct("+15555550102"));
+        assert!(events(&effects).contains(&&Event::Conversation(None)));
+        assert_eq!(
+            direct_conversation(&effects),
+            Some(DirectConversationView {
+                to: "+15555550102".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            })
+        );
+    }
+
+    #[test]
+    fn start_direct_opens_virtual_conversation_for_new_handle_and_closes_on_open_chat() {
+        let mut run = ready_run();
+        opened(&mut run, 1, fixture("history-direct.json"));
+
+        // Blank or control-character/newline handles are ignored.
+        assert_eq!(run.handle(start_direct("   ")), []);
+        assert_eq!(run.handle(start_direct("+15555550199\n")), []);
+        assert_eq!(run.handle(start_direct("alex\x00@example.com")), []);
+
+        // Unknown handle closes any open real chat and enters direct mode.
+        let effects = run.handle(start_direct("  +15555550199 "));
+        assert!(events(&effects).contains(&&Event::Conversation(None)));
+        assert_eq!(
+            direct_conversation(&effects),
+            Some(DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            })
+        );
+
+        // Opening a real chat exits direct mode and emits DirectConversation(None).
+        let effects = run.handle(open(1));
+        assert!(direct_closed(&effects));
+        assert_eq!(conversation(&effects).map(|c| c.chat_id), Some(1));
+
+        // CloseDirect exits direct mode.
+        let effects = run.handle(start_direct("new@example.com"));
+        assert_eq!(
+            direct_conversation(&effects),
+            Some(DirectConversationView {
+                to: "new@example.com".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            })
+        );
+        let effects = run.handle(Input::Action(Action::CloseDirect));
+        assert!(direct_closed(&effects));
+        // Closing again when already closed emits nothing.
+        assert_eq!(run.handle(Input::Action(Action::CloseDirect)), []);
+
+        // CloseChat also exits direct mode.
+        let _ = run.handle(start_direct("another@example.com"));
+        let effects = run.handle(Input::Action(Action::CloseChat));
+        assert!(direct_closed(&effects));
+    }
+
+    fn send_action(text: &str) -> Input {
+        Input::Action(Action::SendText {
+            text: text.to_owned(),
+        })
+    }
+
+    fn watch_msg(row: &Value) -> Input {
+        Input::Link(LinkEvent::Notification(parse_notification(
+            "message",
+            &json!({"message": row}),
+        )))
+    }
+
+    #[test]
+    fn direct_send_uses_to_key_only_and_shows_sending_state() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+
+        let effects = run.handle(send_action("Hello"));
+        assert_eq!(
+            requests(&effects),
+            [("send", Some(json!({"to": "+15555550199", "text": "Hello"})))]
+        );
+        let view = direct_conversation(&effects).expect("expected updated direct conversation");
+        assert_eq!(view.to, "+15555550199");
+        assert!(view.can_send);
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].body, Body::Text("Hello".to_owned()));
+        assert_eq!(view.messages[0].send_state, Some(SendState::Sending));
+    }
+
+    #[test]
+    fn direct_send_transitions_to_real_chat_when_watch_echo_arrives_first() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+
+        let effects = run.handle(send_action("Hello"));
+        let [Tag::Send { local }] = tags(&effects)[..] else {
+            panic!("expected send tag: {effects:?}");
+        };
+
+        // `send` succeeds and triggers an immediate `chats.list` refresh.
+        let effects = run.answer(
+            Tag::Send { local },
+            json!({
+                "ok": true,
+                "id": 500,
+                "guid": "M-500",
+                "chat_guid": "iMessage;-;+15555550199"
+            }),
+        );
+        assert_eq!(requests(&effects), [("chats.list", Some(list_params()))]);
+        let direct = direct_conversation(&effects)
+            .expect("still in direct mode while waiting for real chat");
+        assert_eq!(direct.messages[0].send_state, Some(SendState::Sent));
+
+        // Watch echo arrives before `chats.list` finishes.
+        let effects = run.handle(watch_msg(&json!({
+            "id": 500,
+            "chat_id": 99,
+            "guid": "M-500",
+            "is_from_me": true,
+            "text": "Hello",
+            "created_at": "2026-12-12T10:00:00.000Z"
+        })));
+        assert!(direct_closed(&effects));
+        assert!(
+            requests(&effects).contains(&("chats.get", Some(json!({"chat_id": 99})))),
+            "expected chats.get for new chat 99: {effects:?}"
+        );
+
+        // Answering `chats.get` adds the chat and opens it.
+        let effects = run.answer(
+            run.get_tag(99),
+            json!({
+                "id": 99,
+                "guid": "iMessage;-;+15555550199",
+                "identifier": "+15555550199",
+                "is_group": false,
+                "participants": ["+15555550199"]
+            }),
+        );
+        let conv = conversation(&effects).expect("should open real chat 99");
+        assert_eq!(conv.chat_id, 99);
+        assert!(
+            requests(&effects)
+                .iter()
+                .any(|(m, p)| *m == "messages.history" && p.as_ref().unwrap()["chat_id"] == 99)
+        );
+    }
+
+    #[test]
+    fn direct_send_transitions_to_real_chat_when_chats_list_arrives_first() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+
+        let effects = run.handle(send_action("Hello"));
+        let [Tag::Send { local }] = tags(&effects)[..] else {
+            panic!("expected send tag: {effects:?}");
+        };
+
+        let effects = run.answer(
+            Tag::Send { local },
+            json!({
+                "ok": true,
+                "id": 500,
+                "guid": "M-500",
+                "chat_guid": "iMessage;-;+15555550199"
+            }),
+        );
+        assert_eq!(requests(&effects), [("chats.list", Some(list_params()))]);
+
+        // `chats.list` answers with the newly created chat 99 before the watch echo arrives.
+        let mut list = chats();
+        list["chats"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "id": 99,
+                "guid": "iMessage;-;+15555550199",
+                "identifier": "+15555550199",
+                "last_message_at": "2026-12-12T10:00:00.000Z",
+                "is_group": false,
+                "participants": ["+15555550199"],
+                "unread_count": 0
+            }),
+        );
+        let effects = run.answer(run.list_tag(), list);
+        assert!(direct_closed(&effects));
+        let conv = conversation(&effects).expect("should transition to chat 99");
+        assert_eq!(conv.chat_id, 99);
+        // The promoted outgoing row stays visible until history/echo settles it.
+        assert_eq!(conv.messages.len(), 1);
+        assert_eq!(conv.messages[0].send_state, Some(SendState::Sent));
+
+        // History answers with row 500; local send settles without duplication.
+        let effects = run.answer(
+            run.tag(99, false),
+            json!({
+                "messages": [{
+                    "id": 500,
+                    "chat_id": 99,
+                    "guid": "M-500",
+                    "is_from_me": true,
+                    "text": "Hello",
+                    "created_at": "2026-12-12T10:00:00.000Z"
+                }]
+            }),
+        );
+        let conv = conversation(&effects).expect("updated chat 99");
+        assert_eq!(ids(&conv), [500]);
+    }
+
+    #[test]
+    fn direct_send_failure_and_link_drop_stay_in_direct_mode() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+
+        // 1. retry_safe: true error -> NotSent, stays in direct mode.
+        let effects = run.handle(send_action("First"));
+        let [Tag::Send { local: first }] = tags(&effects)[..] else {
+            panic!("expected send tag");
+        };
+        let effects = run.answer_error(
+            Tag::Send { local: first },
+            RpcError {
+                code: -32000,
+                message: "failed".to_owned(),
+                data: Some(json!({"retry_safe": true})),
+            },
+        );
+        let view = direct_conversation(&effects).expect("stays in direct mode");
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].send_state, Some(SendState::NotSent));
+
+        // 2. -32001 error -> MaybeSent, stays in direct mode.
+        let effects = run.handle(send_action("Second"));
+        let [Tag::Send { local: second }] = tags(&effects)[..] else {
+            panic!("expected send tag");
+        };
+        let effects = run.answer_error(
+            Tag::Send { local: second },
+            serde_json::from_value(fixture("error-maybe-sent.json")).unwrap(),
+        );
+        let view = direct_conversation(&effects).expect("stays in direct mode");
+        assert_eq!(view.messages.len(), 2);
+        assert_eq!(view.messages[1].send_state, Some(SendState::MaybeSent));
+
+        // 3. Link drop while Sending -> MaybeSent, can_send becomes false, never auto-retried on reconnect.
+        let effects = run.handle(send_action("Third"));
+        assert_eq!(requests(&effects).len(), 1);
+        let effects = run.handle(ended());
+        let view = direct_conversation(&effects).expect("stays in direct mode on link drop");
+        assert!(!view.can_send);
+        assert_eq!(view.messages.len(), 3);
+        assert_eq!(view.messages[2].send_state, Some(SendState::MaybeSent));
+
+        // Reconnect: can_send returns to true and no send is re-issued.
+        run.handle(reconnect());
+        let effects = link_up(&mut run);
+        assert!(requests(&effects).iter().all(|(m, _)| *m != "send"));
+        let view = direct_conversation(&effects).expect("can_send restored on reconnect");
+        assert!(view.can_send);
+        assert_eq!(view.messages[2].send_state, Some(SendState::MaybeSent));
+
+        // 4. -32004 (LANE_BLOCKED) -> NotSent, emits Notice::SendBlocked, restarts link once idle.
+        let effects = run.handle(send_action("Fourth"));
+        let [Tag::Send { local: fourth }] = tags(&effects)[..] else {
+            panic!("expected send tag");
+        };
+        let effects = run.answer_error(Tag::Send { local: fourth }, rpc_error(LANE_BLOCKED));
+        assert!(events(&effects).contains(&&Event::Notice(Notice::SendBlocked)));
+        assert!(effects.contains(&Effect::StopLink));
+        assert!(effects.contains(&Effect::StartLink));
+        let view = direct_conversation(&effects).expect("stays in direct mode after LANE_BLOCKED");
+        assert_eq!(view.messages.len(), 4);
+        assert_eq!(view.messages[3].send_state, Some(SendState::NotSent));
+
+        // 5. read_only: true -> can_send is false and SendText is dropped.
+        let mut ro = Run {
+            state: State::new(StateConfig {
+                timing: Timing::default(),
+                read_only: true,
+                remote: false,
+                cache_dir: PathBuf::from("/synthetic/cache"),
+                seen: SeenMap::default(),
+                previews: None,
+            }),
+            t0: Instant::now(),
+            at: Duration::ZERO,
+            wall_base: Timestamp::UNIX_EPOCH,
+        };
+        ro.connect(ready());
+        ro.answer(ro.list_tag(), chats());
+        let effects = ro.handle(start_direct("+15555550199"));
+        let view = direct_conversation(&effects).expect("direct view in read-only");
+        assert!(!view.can_send);
+        let effects = ro.handle(send_action("Blocked by read-only"));
+        assert_eq!(effects, []);
+    }
+
+    #[test]
+    fn direct_send_without_id_or_chats_get_transitions_via_echo_and_chats_list() {
+        // 1. Disconnected direct send immediately shows NotSent and sends nothing.
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+        run.handle(ended());
+        let effects = run.handle(send_action("Offline"));
+        assert_eq!(requests(&effects), []);
+        let view = direct_conversation(&effects).unwrap();
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].send_state, Some(SendState::NotSent));
+
+        // 2. Older imsg without `chats.get`, and `send` returns `ok: true` without `id` or `chat_guid`.
+        let mut status = ready();
+        status["methods"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m != "chats.get");
+        let mut run = Run::new();
+        run.connect(status);
+        run.answer(run.list_tag(), chats());
+        run.handle(start_direct("+15555550199"));
+
+        let effects = run.handle(send_action("No id hello"));
+        let [Tag::Send { local }] = tags(&effects)[..] else {
+            panic!("expected send tag");
+        };
+        // Watch echo arrives BEFORE `send` answers.
+        let _ = run.handle(watch_msg(&json!({
+            "id": 601,
+            "chat_id": 88,
+            "guid": "M-601",
+            "is_from_me": true,
+            "text": "No id hello",
+            "created_at": "2026-12-12T10:05:00.000Z"
+        })));
+        // `send` answers `ok: true` with no `id`: echo settles it and transitions to pending_open(88).
+        let effects = run.answer(Tag::Send { local }, json!({"ok": true}));
+        assert!(direct_closed(&effects));
+
+        // `chats.list` delivers chat 88, fulfilling `pending_open`.
+        let mut list = chats();
+        list["chats"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "id": 88,
+                "guid": "iMessage;-;+15555550199",
+                "identifier": "+15555550199",
+                "last_message_at": "2026-12-12T10:05:00.000Z",
+                "is_group": false,
+                "participants": ["+15555550199"],
+                "unread_count": 0
+            }),
+        );
+        let effects = run.answer(run.list_tag(), list);
+        let conv = conversation(&effects).expect("chats.list should fulfill pending_open(88)");
+        assert_eq!(conv.chat_id, 88);
+    }
+
+    #[test]
+    fn handles_match_rejects_non_phone_letters_and_international_plus_ten_digits() {
+        assert!(handles_match("+15555550101", "(555) 555-0101"));
+        assert!(handles_match("+15555550101", "555-555-0101"));
+        assert!(handles_match("Sam@Example.com", " sam@example.com "));
+        assert!(!handles_match("Unit 404", "404"));
+        assert!(!handles_match("abc5555550101", "+15555550101"));
+        assert!(!handles_match("+5555550101", "+15555550101"));
+        assert!(!handles_match("+15555550101", "+5555550101"));
+    }
+
+    #[test]
+    fn direct_send_echo_settled_on_link_drop_transitions_on_reconnect() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+
+        let effects = run.handle(send_action("Hello before drop"));
+        assert_eq!(requests(&effects).len(), 1);
+
+        // Watch echo arrives while `send` is still in flight.
+        let _ = run.handle(watch_msg(&json!({
+            "id": 700,
+            "chat_id": 77,
+            "guid": "M-700",
+            "is_from_me": true,
+            "text": "Hello before drop",
+            "created_at": "2026-12-12T10:10:00.000Z"
+        })));
+
+        // Link drops before `send` answers: echo settles the send during link_gone.
+        let _ = run.handle(ended());
+
+        // Reconnect: session must transition out of direct mode into real chat 77 instead of
+        // stranding the user in an empty direct pane.
+        run.handle(reconnect());
+        let effects = link_up(&mut run);
+        assert!(
+            direct_closed(&effects),
+            "reconnect should exit direct mode for settled echo chat 77: {effects:?}"
+        );
+        assert!(
+            requests(&effects).contains(&("chats.get", Some(json!({"chat_id": 77})))),
+            "reconnect should fetch chat 77: {effects:?}"
+        );
+
+        let effects = run.answer(
+            run.get_tag(77),
+            json!({
+                "id": 77,
+                "guid": "iMessage;-;+15555550199",
+                "identifier": "+15555550199",
+                "is_group": false,
+                "participants": ["+15555550199"]
+            }),
+        );
+        let conv = conversation(&effects).expect("should open real chat 77 after reconnect");
+        assert_eq!(conv.chat_id, 77);
+    }
+
+    #[test]
+    fn direct_send_refreshes_chats_list_even_while_older_list_is_in_flight() {
+        let mut run = ready_run();
+        run.handle(start_direct("+15555550199"));
+
+        // Trigger a periodic chats.list refresh before sending so lists_waiting > 0.
+        let pre_effects = run.tick_at(Timing::default().chats_refresh);
+        assert_eq!(
+            requests(&pre_effects),
+            [("chats.list", Some(list_params()))]
+        );
+        let stale_list_tag = run.list_tag();
+
+        let effects = run.handle(send_action("Hello"));
+        let [Tag::Send { local }] = tags(&effects)[..] else {
+            panic!("expected send tag");
+        };
+
+        // Direct send succeeds while the pre-send chats.list is still unanswered: must still
+        // issue a fresh chats.list so the newly created chat is discovered immediately.
+        let effects = run.answer(
+            Tag::Send { local },
+            json!({
+                "ok": true,
+                "id": 500,
+                "guid": "M-500",
+                "chat_guid": "iMessage;-;+15555550199"
+            }),
+        );
+        assert_eq!(requests(&effects), [("chats.list", Some(list_params()))]);
+        let fresh_list_tag = run.list_tag();
+        assert_ne!(stale_list_tag, fresh_list_tag);
+
+        // Stale pre-send list answers without chat 99; fresh list answers with chat 99 and transitions.
+        let _ = run.answer(stale_list_tag, chats());
+        let mut list = chats();
+        list["chats"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "id": 99,
+                "guid": "iMessage;-;+15555550199",
+                "identifier": "+15555550199",
+                "last_message_at": "2026-12-12T10:00:00.000Z",
+                "is_group": false,
+                "participants": ["+15555550199"],
+                "unread_count": 0
+            }),
+        );
+        let effects = run.answer(fresh_list_tag, list);
+        assert!(direct_closed(&effects));
+        assert_eq!(conversation(&effects).map(|c| c.chat_id), Some(99));
     }
 }

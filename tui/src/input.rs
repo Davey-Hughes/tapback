@@ -9,12 +9,22 @@ use tapback_core::session::{
     Action, AttachmentKind, Body, LinkState, MessageKey, MessageView, PreviewState, SendState,
 };
 
-use crate::app::{App, Focus, PendingKey, SEARCH_DEBOUNCE, SearchState, SearchTarget, VimMode};
+use crate::app::{
+    App, Focus, NewChatState, NewChatTarget, PendingKey, SEARCH_DEBOUNCE, SearchState,
+    SearchTarget, VimMode,
+};
 use crate::compose::Draft;
 use crate::state::UiState;
 
 /// How many rows a turn of the wheel scrolls.
 const WHEEL_ROWS: u16 = 3;
+
+/// Which conversation the compose box currently targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposeTarget {
+    Chat(i64),
+    Direct(String),
+}
 
 /// Which way a pane scrolls or a cursor steps, as the screen shows it: up is older messages and
 /// chats higher in the list.
@@ -112,6 +122,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        self.status_hint = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl {
             match key.code {
@@ -124,15 +135,23 @@ impl App {
                     self.clear_screen = true;
                     return Vec::new();
                 }
-                KeyCode::Char('k') => {
+                KeyCode::Char('k') if !self.new_chat.open => {
                     if self.search.open {
                         return self.close_search();
                     }
                     self.open_search();
                     return Vec::new();
                 }
-                KeyCode::Char('f') => {
+                KeyCode::Char('f') if !self.new_chat.open => {
                     self.open_search();
+                    return Vec::new();
+                }
+                KeyCode::Char('t') if !self.search.open => {
+                    if self.new_chat.open {
+                        self.close_new_chat();
+                    } else {
+                        self.open_new_chat();
+                    }
                     return Vec::new();
                 }
                 _ => {}
@@ -140,6 +159,9 @@ impl App {
         }
         if self.search.open {
             return self.search_key(key);
+        }
+        if self.new_chat.open {
+            return self.new_chat_key(key);
         }
         if ctrl {
             match key.code {
@@ -178,6 +200,7 @@ impl App {
             (KeyCode::Char('q'), _) => self.quit = true,
             (KeyCode::Char('r'), _) => return vec![Action::Reconnect],
             (KeyCode::Char('f'), _) => self.toggle_known_only(),
+            (KeyCode::Char('c'), Focus::List | Focus::Messages) => self.open_new_chat(),
             (KeyCode::Char('/'), Focus::List | Focus::Messages) => self.open_search(),
             (KeyCode::Right | KeyCode::Char('l'), Focus::List) => {
                 self.set_focus(Focus::Messages);
@@ -225,7 +248,7 @@ impl App {
                 return self.jump_to_latest_or_bottom();
             }
             (KeyCode::Char('i' | 'a'), Focus::List | Focus::Messages)
-                if self.vim && self.compose_chat().is_some() =>
+                if self.vim && self.compose_target().is_some() =>
             {
                 self.enter_compose_insert();
             }
@@ -283,6 +306,7 @@ impl App {
             return Vec::new();
         }
         self.initial_open_attempted = true;
+        self.pending_direct_to = None;
         self.opened = Some(chat_id);
         vec![Action::OpenChat { chat_id }]
     }
@@ -304,6 +328,89 @@ impl App {
         self.active_message_search = None;
         self.message_search_match = None;
         self.pending_search_jump = None;
+    }
+
+    fn open_new_chat(&mut self) {
+        self.clear_vim_pending();
+        if self.read_only {
+            self.status_hint = Some("read-only mode".to_owned());
+            return;
+        }
+        self.new_chat = NewChatState {
+            open: true,
+            ..NewChatState::default()
+        };
+    }
+
+    fn close_new_chat(&mut self) {
+        self.new_chat.open = false;
+        self.new_chat.error = None;
+    }
+
+    fn new_chat_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.close_new_chat(),
+            KeyCode::Up => {
+                self.new_chat.cursor = self.new_chat.cursor.saturating_sub(1);
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.new_chat.cursor = self.new_chat.cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let last = self.new_chat_items().len().saturating_sub(1);
+                self.new_chat.cursor = (self.new_chat.cursor + 1).min(last);
+            }
+            KeyCode::Char('n') if ctrl => {
+                let last = self.new_chat_items().len().saturating_sub(1);
+                self.new_chat.cursor = (self.new_chat.cursor + 1).min(last);
+            }
+            KeyCode::Enter => {
+                if let Some(target) = self.new_chat_items().get(self.new_chat.cursor).cloned() {
+                    return self.confirm_new_chat_target(target);
+                }
+                if !self.new_chat.input.text().trim().is_empty() {
+                    self.new_chat.error = Some("Enter a phone number or email address".to_owned());
+                }
+            }
+            _ => {
+                if edit_single_line(&mut self.new_chat.input, key) {
+                    self.new_chat.cursor = 0;
+                    self.new_chat.offset = 0;
+                    self.new_chat.error = None;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn confirm_new_chat_target(&mut self, target: NewChatTarget) -> Vec<Action> {
+        self.close_new_chat();
+        self.clear_message_search();
+        self.pending_direct_to = None;
+        match target {
+            NewChatTarget::Existing(chat_id) => {
+                let focus = if !self.read_only && self.link == LinkState::Connected {
+                    Focus::Compose
+                } else {
+                    Focus::Messages
+                };
+                self.open_chat_id(chat_id, focus)
+            }
+            NewChatTarget::Direct(to) => {
+                self.initial_open_attempted = true;
+                self.opened = None;
+                self.pending_direct_to = Some(to.clone());
+                if !self.read_only && self.link == LinkState::Connected {
+                    self.enter_compose_insert();
+                } else {
+                    self.focus = Focus::Messages;
+                    self.clear_vim_pending();
+                    self.insert_undo_saved = false;
+                }
+                vec![Action::StartDirect { to }]
+            }
+        }
     }
 
     fn open_search(&mut self) {
@@ -451,6 +558,7 @@ impl App {
                                 .any(|m| m.key == MessageKey::Row(hit.message_id))
                     });
                 self.initial_open_attempted = true;
+                self.pending_direct_to = None;
                 self.opened = Some(hit.chat_id);
                 self.focus = Focus::Messages;
                 self.clear_vim_pending();
@@ -499,7 +607,7 @@ impl App {
             self.clear_vim_pending();
             self.insert_undo_saved = false;
             return self.send();
-        } else if self.compose_chat().is_some() {
+        } else if self.compose_target().is_some() {
             let track_undo = self.vim && !self.insert_undo_saved;
             let mut saved = false;
             if let Some(draft) = self.compose_draft() {
@@ -565,7 +673,7 @@ impl App {
             }
             return Vec::new();
         }
-        if !plain(key) || self.compose_chat().is_none() {
+        if !plain(key) || self.compose_target().is_none() {
             return Vec::new();
         }
         match key.code {
@@ -707,66 +815,97 @@ impl App {
         self.insert_undo_saved = false;
     }
 
-    /// The chat whose draft the compose line edits and sends: the chat last opened, even while
-    /// its messages are on their way, so that nothing typed in that wait lands in the chat still
-    /// shown. `None` while the line is disabled (no chat opened, read-only, or the session cannot
-    /// send): render shows a hint in place of the draft then, and an edit would change text the
-    /// user cannot see.
-    fn compose_chat(&self) -> Option<i64> {
-        let chat_id = self.opened?;
-        // `can_send` is the session's, the same for every chat, so the view still shown answers
-        // for the chat on its way; before the first view, the link does.
-        let can_send = self
-            .conversation
+    /// The conversation whose draft the compose line edits and sends: the real chat last opened
+    /// (even while its messages are on their way), or the active virtual direct conversation.
+    /// `None` while the line is disabled (nothing open, read-only, or the session cannot send):
+    /// render shows a hint in place of the draft then, and an edit would change text the user
+    /// cannot see.
+    fn compose_target(&self) -> Option<ComposeTarget> {
+        if self.read_only {
+            return None;
+        }
+        if let Some(chat_id) = self.opened {
+            // `can_send` is the session's, the same for every chat, so the view still shown answers
+            // for the chat on its way; before the first view, the link does.
+            let can_send = self
+                .conversation
+                .as_ref()
+                .map_or(self.link == LinkState::Connected, |conversation| {
+                    conversation.can_send
+                });
+            return can_send.then_some(ComposeTarget::Chat(chat_id));
+        }
+        self.direct
             .as_ref()
-            .map_or(self.link == LinkState::Connected, |conversation| {
-                conversation.can_send
-            });
-        (can_send && !self.read_only).then_some(chat_id)
+            .filter(|direct| direct.can_send)
+            .map(|direct| ComposeTarget::Direct(direct.to.clone()))
     }
 
     /// The compose line's draft, made when first wanted.
     fn compose_draft(&mut self) -> Option<&mut Draft> {
-        let chat_id = self.compose_chat()?;
-        Some(self.drafts.entry(chat_id).or_default())
+        match self.compose_target()? {
+            ComposeTarget::Chat(chat_id) => Some(self.drafts.entry(chat_id).or_default()),
+            ComposeTarget::Direct(to) => Some(self.direct_drafts.entry(to).or_default()),
+        }
     }
 
     /// Sends the compose line's draft as typed, unless it is blank or the line is disabled.
     fn send(&mut self) -> Vec<Action> {
-        // The session sends to the chat it has open. The opened chat's messages showing is the
-        // sign that it has: one that had left the session's list is never opened, and the chat
-        // before it stays open.
-        let shown = self
-            .conversation
-            .as_ref()
-            .map(|conversation| conversation.chat_id);
-        let has_newer = self
-            .conversation
-            .as_ref()
-            .is_some_and(|conversation| conversation.has_newer);
-        let Some(draft) = self
-            .compose_chat()
-            .filter(|&chat_id| Some(chat_id) == shown)
-            .and_then(|chat_id| self.drafts.get_mut(&chat_id))
-            .filter(|draft| !draft.text().trim().is_empty())
-        else {
-            return Vec::new();
-        };
-        let text = draft.take();
-        // The message shows at once at the bottom, as sending.
-        self.scroll_from_bottom = 0;
-        self.scroll_anchor = None;
-        if has_newer {
-            self.pending_search_jump = None;
-            self.pending_recenter = None;
-            self.pending_jump_to_latest = shown;
-            self.center_cursor = false;
-            self.newer_asked = None;
+        match self.compose_target() {
+            Some(ComposeTarget::Chat(chat_id)) => {
+                // The session sends to the chat it has open. The opened chat's messages showing is
+                // the sign that it has: one that had left the session's list is never opened, and
+                // the chat before it stays open.
+                let shown = self
+                    .conversation
+                    .as_ref()
+                    .map(|conversation| conversation.chat_id);
+                let has_newer = self
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|conversation| conversation.has_newer);
+                let Some(draft) = (Some(chat_id) == shown)
+                    .then(|| self.drafts.get_mut(&chat_id))
+                    .flatten()
+                    .filter(|draft| !draft.text().trim().is_empty())
+                else {
+                    return Vec::new();
+                };
+                let text = draft.take();
+                // The message shows at once at the bottom, as sending.
+                self.scroll_from_bottom = 0;
+                self.scroll_anchor = None;
+                if has_newer {
+                    self.pending_search_jump = None;
+                    self.pending_recenter = None;
+                    self.pending_jump_to_latest = shown;
+                    self.center_cursor = false;
+                    self.newer_asked = None;
+                }
+                vec![Action::SendText { text }]
+            }
+            Some(ComposeTarget::Direct(to)) => {
+                let Some(draft) = self
+                    .direct
+                    .as_ref()
+                    .is_some_and(|direct| direct.to == to)
+                    .then(|| self.direct_drafts.get_mut(&to))
+                    .flatten()
+                    .filter(|draft| !draft.text().trim().is_empty())
+                else {
+                    return Vec::new();
+                };
+                let text = draft.take();
+                self.scroll_from_bottom = 0;
+                self.scroll_anchor = None;
+                vec![Action::SendText { text }]
+            }
+            None => Vec::new(),
         }
-        vec![Action::SendText { text }]
     }
 
     fn paste(&mut self, text: &str) -> Vec<Action> {
+        self.status_hint = None;
         if text.is_empty() {
             return Vec::new();
         }
@@ -774,6 +913,13 @@ impl App {
             let prev_trimmed = self.search.query.text().trim().to_owned();
             self.search.query.insert(&single_line_paste(text));
             return self.on_search_query_changed(&prev_trimmed);
+        }
+        if self.new_chat.open {
+            self.new_chat.input.insert(&single_line_paste(text));
+            self.new_chat.cursor = 0;
+            self.new_chat.offset = 0;
+            self.new_chat.error = None;
+            return Vec::new();
         }
         let save_undo = self.vim && !self.insert_undo_saved;
         let Some(draft) = self.compose_draft() else {
@@ -816,6 +962,7 @@ impl App {
         }
         let already_open = self.opened == Some(chat_id);
         self.initial_open_attempted = true;
+        self.pending_direct_to = None;
         self.opened = Some(chat_id);
         if focus == Focus::Compose {
             self.enter_compose_insert();
@@ -865,11 +1012,22 @@ impl App {
         self.open_chat(target)
     }
 
+    fn active_messages(&self) -> Option<&[MessageView]> {
+        self.conversation
+            .as_ref()
+            .map(|conversation| conversation.messages.as_slice())
+            .or_else(|| {
+                self.direct
+                    .as_ref()
+                    .map(|direct| direct.messages.as_slice())
+            })
+    }
+
     fn jump_messages_top(&mut self) {
-        let Some(conversation) = &self.conversation else {
+        let Some(messages) = self.active_messages() else {
             return;
         };
-        if conversation.messages.is_empty() {
+        if messages.is_empty() {
             return;
         }
         self.message_cursor = Some(0);
@@ -912,9 +1070,8 @@ impl App {
 
     fn jump_messages_bottom(&mut self) {
         let Some(last) = self
-            .conversation
-            .as_ref()
-            .and_then(|conversation| conversation.messages.len().checked_sub(1))
+            .active_messages()
+            .and_then(|messages| messages.len().checked_sub(1))
         else {
             return;
         };
@@ -930,9 +1087,8 @@ impl App {
 
     fn step_message_cursor(&mut self, toward: Toward) {
         let Some(last) = self
-            .conversation
-            .as_ref()
-            .and_then(|conversation| conversation.messages.len().checked_sub(1))
+            .active_messages()
+            .and_then(|messages| messages.len().checked_sub(1))
         else {
             return;
         };
@@ -967,10 +1123,7 @@ impl App {
     }
 
     fn selected(&self) -> Option<&MessageView> {
-        self.conversation
-            .as_ref()?
-            .messages
-            .get(self.message_cursor?)
+        self.active_messages()?.get(self.message_cursor?)
     }
 
     /// Chooses whether activating attachment `index` on `message_id` fetches an inline preview or
@@ -1020,28 +1173,35 @@ impl App {
     /// on a new line after any text typed, which it must not wipe. Only a fresh Enter sends it
     /// again: a send that may have gone out must never go twice on its own.
     fn copy_failed_send(&mut self) {
-        let Some(conversation) = &self.conversation else {
-            return;
+        let target = match (&self.conversation, &self.direct) {
+            (Some(conversation), _) => {
+                if self.compose_target() != Some(ComposeTarget::Chat(conversation.chat_id)) {
+                    return;
+                }
+                ComposeTarget::Chat(conversation.chat_id)
+            }
+            (None, Some(direct)) => {
+                if self.compose_target() != Some(ComposeTarget::Direct(direct.to.clone())) {
+                    return;
+                }
+                ComposeTarget::Direct(direct.to.clone())
+            }
+            (None, None) => return,
         };
-        // The message is the shown chat's, so it goes only into that chat's draft, and only while
-        // the line shows it.
-        if self.compose_chat() != Some(conversation.chat_id) {
-            return;
-        }
         let Some(MessageView {
             body: Body::Text(text),
             send_state: Some(SendState::NotSent | SendState::MaybeSent),
             ..
-        }) = self
-            .message_cursor
-            .and_then(|cursor| conversation.messages.get(cursor))
+        }) = self.selected()
         else {
             return;
         };
-        let chat_id = conversation.chat_id;
         let text = text.clone();
         let save_undo = self.vim;
-        let draft = self.drafts.entry(chat_id).or_default();
+        let draft = match target {
+            ComposeTarget::Chat(chat_id) => self.drafts.entry(chat_id).or_default(),
+            ComposeTarget::Direct(to) => self.direct_drafts.entry(to).or_default(),
+        };
         if save_undo {
             draft.save_undo();
         }
@@ -1135,6 +1295,20 @@ impl App {
             }
             return;
         }
+        if self.new_chat.open {
+            if self
+                .areas
+                .new_chat_overlay
+                .is_some_and(|rect| rect.contains(at))
+            {
+                let last = self.new_chat_items().len().saturating_sub(1);
+                self.new_chat.cursor = match toward {
+                    Toward::Top => self.new_chat.cursor.saturating_sub(1),
+                    Toward::Bottom => (self.new_chat.cursor + 1).min(last),
+                };
+            }
+            return;
+        }
         if self.areas.list.contains(at) {
             self.scroll_list(toward, usize::from(WHEEL_ROWS));
         } else if self.areas.messages.contains(at) {
@@ -1143,6 +1317,7 @@ impl App {
     }
 
     fn click(&mut self, at: Position) -> Vec<Action> {
+        self.status_hint = None;
         let hit = |rect: &Rect| rect.contains(at);
         if self.search.open {
             if let Some(&(_, target)) = self.areas.search_rows.iter().find(|(rect, _)| hit(rect)) {
@@ -1154,6 +1329,25 @@ impl App {
                 .is_some_and(|rect| rect.contains(at))
             {
                 return self.close_search();
+            }
+            return Vec::new();
+        }
+        if self.new_chat.open {
+            if let Some((_, target)) = self
+                .areas
+                .new_chat_rows
+                .iter()
+                .find(|(rect, _)| hit(rect))
+                .cloned()
+            {
+                return self.confirm_new_chat_target(target);
+            }
+            if !self
+                .areas
+                .new_chat_overlay
+                .is_some_and(|rect| rect.contains(at))
+            {
+                self.close_new_chat();
             }
             return Vec::new();
         }
@@ -1170,9 +1364,8 @@ impl App {
         }
         if let Some(&(_, index)) = self.areas.message_rows.iter().find(|(rect, _)| hit(rect))
             && self
-                .conversation
-                .as_ref()
-                .is_some_and(|conversation| index < conversation.messages.len())
+                .active_messages()
+                .is_some_and(|messages| index < messages.len())
         {
             // What was clicked is on screen already: revealing it could move the view under the
             // pointer.
@@ -1239,9 +1432,9 @@ fn edit_single_line(draft: &mut Draft, key: KeyEvent) -> bool {
     draft.text() != before
 }
 
-/// Collapses pasted line breaks to spaces for single-line search inputs.
+/// Collapses pasted line breaks and tabs to spaces for single-line modal inputs.
 fn single_line_paste(text: &str) -> String {
-    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+    text.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ")
 }
 
 /// Whether the window acts on `event`, as far as the mouse goes: of its reports only those
@@ -4075,5 +4268,226 @@ mod tests {
         let mut fourth = connected();
         fourth.set_ui_state_path(state_path);
         assert!(!fourth.known_only);
+    }
+
+    #[test]
+    fn ctrl_t_and_c_open_new_chat_modal_and_read_only_blocks_it() {
+        // Ctrl-T opens from List, Messages, and Compose.
+        for focus in [Focus::List, Focus::Messages, Focus::Compose] {
+            let mut app = connected();
+            open(&mut app, 1, Vec::new());
+            app.focus = focus;
+            assert_eq!(
+                app.on_input(&with(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+                []
+            );
+            assert!(app.new_chat.open, "Ctrl-T should open from {focus:?}");
+            // Esc closes without changing state.
+            assert_eq!(press(&mut app, KeyCode::Esc), []);
+            assert!(!app.new_chat.open);
+        }
+
+        // `c` opens from List and Messages, but types into Compose.
+        for focus in [Focus::List, Focus::Messages] {
+            let mut app = connected();
+            open(&mut app, 1, Vec::new());
+            app.focus = focus;
+            assert_eq!(press(&mut app, KeyCode::Char('c')), []);
+            assert!(app.new_chat.open, "c should open from {focus:?}");
+        }
+        let mut app = connected();
+        open(&mut app, 1, Vec::new());
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(press(&mut app, KeyCode::Char('c')), []);
+        assert!(!app.new_chat.open);
+        assert_eq!(draft(&app, 1), "c");
+
+        // Read-only mode blocks both Ctrl-T and c, setting transient status hint.
+        let mut ro = connected();
+        ro.read_only = true;
+        ro.focus = Focus::List;
+        assert_eq!(press(&mut ro, KeyCode::Char('c')), []);
+        assert!(!ro.new_chat.open);
+        assert_eq!(ro.status_hint.as_deref(), Some("read-only mode"));
+        // Next normal key clears transient hint.
+        let _ = press(&mut ro, KeyCode::Down);
+        assert_eq!(ro.status_hint, None);
+        assert_eq!(
+            ro.on_input(&with(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            []
+        );
+        assert!(!ro.new_chat.open);
+        assert_eq!(ro.status_hint.as_deref(), Some("read-only mode"));
+    }
+
+    #[test]
+    fn new_chat_modal_paste_routes_into_modal_not_draft() {
+        let mut app = connected();
+        open(&mut app, 1, Vec::new());
+        typed(&mut app, "existing draft");
+        assert_eq!(
+            app.on_input(&with(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            []
+        );
+        assert!(app.new_chat.open);
+
+        assert_eq!(paste(&mut app, "+15555550199\n"), []);
+        assert_eq!(app.new_chat.input.text(), "+15555550199 ");
+        assert_eq!(draft(&app, 1), "existing draft");
+    }
+
+    #[test]
+    fn new_chat_confirm_existing_opens_chat_and_new_handle_emits_start_direct_with_vim_insert() {
+        let mut app = connected();
+        app.vim = true;
+        app.vim_mode = VimMode::Normal;
+        app.focus = Focus::List;
+
+        // Selecting an existing 1:1 chat opens it and focuses Compose in Vim Insert mode.
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.new_chat.open);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::OpenChat { chat_id: 2 }]
+        );
+        assert!(!app.new_chat.open);
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(app.vim_mode, VimMode::Insert);
+
+        // Entering an invalid handle shows inline validation error without closing.
+        app.vim_mode = VimMode::Normal;
+        app.on_input(&with(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        typed(&mut app, "not-a-handle");
+        assert_eq!(press(&mut app, KeyCode::Enter), []);
+        assert!(app.new_chat.open);
+        assert_eq!(
+            app.new_chat.error.as_deref(),
+            Some("Enter a phone number or email address")
+        );
+
+        // Replacing with a valid new phone emits StartDirect and focuses Compose in Vim Insert mode.
+        app.new_chat.input.replace("(555) 555-0199");
+        app.new_chat.error = None;
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::StartDirect {
+                to: "(555) 555-0199".to_owned()
+            }]
+        );
+        assert!(!app.new_chat.open);
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(app.vim_mode, VimMode::Insert);
+    }
+
+    #[test]
+    fn direct_pane_send_uses_direct_draft_and_e_copies_failed_direct_send_back() {
+        use tapback_core::session::DirectConversationView;
+
+        let mut app = connected();
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            },
+        )));
+        assert_eq!(app.focus, Focus::Compose);
+
+        typed(&mut app, "Hello new person");
+        assert_eq!(
+            app.direct_drafts.get("+15555550199").map(Draft::text),
+            Some("Hello new person")
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendText {
+                text: "Hello new person".to_owned()
+            }]
+        );
+        assert_eq!(
+            app.direct_drafts.get("+15555550199").map(Draft::text),
+            Some("")
+        );
+
+        // Failed send appears in direct pane; pressing `e` in Messages copies it back into direct_drafts.
+        let mut failed = mine(0, "Hello new person");
+        failed.key = MessageKey::Local(1);
+        failed.send_state = Some(SendState::NotSent);
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550199".to_owned(),
+                messages: vec![failed],
+                can_send: true,
+            },
+        )));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Focus::Messages);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.message_cursor, Some(0));
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(
+            app.direct_drafts.get("+15555550199").map(Draft::text),
+            Some("Hello new person")
+        );
+    }
+
+    #[test]
+    fn start_direct_resolving_to_existing_chat_keeps_compose_writable_and_syncs_cursor() {
+        let mut app = connected();
+        app.focus = Focus::List;
+        app.chat_cursor = 0;
+
+        // Open New Chat and confirm a Direct handle that core resolves directly to existing chat 3
+        // (emitting Conversation(Some(3)) without DirectConversation).
+        press(&mut app, KeyCode::Char('c'));
+        typed(&mut app, "+15555550199");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::StartDirect {
+                to: "+15555550199".to_owned()
+            }]
+        );
+        assert_eq!(app.focus, Focus::Compose);
+
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            3,
+            vec![message(10, "earlier")],
+        ))));
+        assert_eq!(app.opened, Some(3));
+        assert_eq!(app.chat_cursor, 2);
+        assert_eq!(app.focus, Focus::Compose);
+
+        // Compose must remain writable and send into chat 3.
+        typed(&mut app, "still works");
+        assert_eq!(draft(&app, 3), "still works");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::SendText {
+                text: "still works".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn new_chat_modal_paste_with_tab_trims_and_confirms_direct_handle() {
+        let mut app = connected();
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.new_chat.open);
+
+        assert_eq!(paste(&mut app, "+1\t555\t5550199\t"), []);
+        assert!(
+            !app.new_chat.input.text().contains('\t'),
+            "tab must be normalized to space: {:?}",
+            app.new_chat.input.text()
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Action::StartDirect {
+                to: "+1 555 5550199".to_owned()
+            }]
+        );
+        assert!(!app.new_chat.open);
     }
 }

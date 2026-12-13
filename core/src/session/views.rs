@@ -62,6 +62,17 @@ pub struct ConversationView {
     pub can_send: bool,
 }
 
+/// A virtual 1:1 conversation for a handle that does not have a real chat yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectConversationView {
+    pub to: String,
+    /// Local outgoing sends in this virtual chat, oldest first.
+    pub messages: Vec<MessageView>,
+    /// The link is connected, imsg has not said its send lane is blocked, and the session is not
+    /// read-only.
+    pub can_send: bool,
+}
+
 /// What a message row is told apart by: a row imsg stored, or a send that has no row yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MessageKey {

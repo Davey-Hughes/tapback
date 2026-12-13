@@ -1591,4 +1591,109 @@ mod tests {
         assert!(log_text.contains(" message.send_status\n"), "{log_text}");
         assert!(!log_text.contains(secret_guid), "{log_text}");
     }
+
+    #[test]
+    fn session_direct_send_transitions_and_redacts_log() {
+        let new_chat = json!({
+            "id": 99,
+            "guid": "iMessage;-;+15555550199",
+            "identifier": "+15555550199",
+            "last_message_at": "2026-12-12T10:00:00.000Z",
+            "is_group": false,
+            "participants": ["+15555550199"],
+            "unread_count": 0
+        });
+        let mut chats_after = fixture("chats.json");
+        chats_after["chats"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, new_chat.clone());
+        let fake = FakeImsg::new()
+            .reply("status", fixture("status-ready.json"))
+            .reply("watch.subscribe", json!({"subscription": 1}))
+            .reply_once("chats.list", fixture("chats.json"))
+            .reply("chats.list", chats_after)
+            .reply(
+                "send",
+                json!({"ok": true, "id": 500, "guid": "M-500", "chat_guid": "iMessage;-;+15555550199"}),
+            )
+            .reply("chats.get", new_chat)
+            .reply(
+                "messages.history",
+                json!({"messages": [{
+                    "id": 500,
+                    "chat_id": 99,
+                    "guid": "M-500",
+                    "is_from_me": true,
+                    "text": "Secret synthetic hello",
+                    "created_at": "2026-12-12T10:00:00.000Z"
+                }]}),
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("protocol.log");
+        let options = SessionOptions {
+            spawner: Arc::new(fake),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: Some(ProtocolLog::open(&log_path).unwrap()),
+            timing: Timing {
+                tick: Duration::from_millis(5),
+                chats_refresh: Duration::from_secs(600),
+                ..Timing::default()
+            },
+            previews: None,
+            cache: CacheConfig::default(),
+        };
+        let session = Arc::new(Session::open(options));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let reader = Arc::clone(&session);
+        thread::spawn(move || {
+            while let Some(event) = reader.next_event() {
+                if ev_tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let next = || ev_rx.recv_timeout(WAIT).expect("event timeout");
+        while !matches!(next(), Event::Chats(_)) {}
+
+        session.send(Action::StartDirect {
+            to: "+15555550199".to_owned(),
+        });
+        let view = loop {
+            if let Event::DirectConversation(Some(v)) = next() {
+                break v;
+            }
+        };
+        assert_eq!((view.to.as_str(), view.can_send), ("+15555550199", true));
+
+        session.send(Action::SendText {
+            text: "Secret synthetic hello".to_owned(),
+        });
+        let mut saw_closed = false;
+        let conv = loop {
+            match next() {
+                Event::DirectConversation(None) => saw_closed = true,
+                Event::Conversation(Some(c)) if c.chat_id == 99 && c.messages.len() == 1 => {
+                    break c;
+                }
+                _ => {}
+            }
+        };
+        assert!(saw_closed);
+        assert_eq!(
+            conv.messages[0].body,
+            crate::session::Body::Text("Secret synthetic hello".to_owned())
+        );
+        session.close();
+
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains("send"), "{log_text}");
+        for forbidden in ["+15555550199", "Secret synthetic hello", "M-500"] {
+            assert!(!log_text.contains(forbidden), "{forbidden} in {log_text}");
+        }
+    }
 }

@@ -16,10 +16,11 @@ use jiff::Timestamp;
 
 pub use runner::{PreviewOptions, Session, SessionOptions};
 pub use seen::SeenMap;
+pub use state::handles_match;
 pub use views::{
     AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
-    DeliveryStatus, MessageKey, MessageView, PreviewState, ReactionCount, ReplyView, SearchHitView,
-    SendState,
+    DeliveryStatus, DirectConversationView, MessageKey, MessageView, PreviewState, ReactionCount,
+    ReplyView, SearchHitView, SendState,
 };
 
 /// What a window asks the session to do.
@@ -36,6 +37,13 @@ pub enum Action {
         at: Timestamp,
     },
     CloseChat,
+    /// Start a 1:1 conversation with `to`: opens an existing 1:1 chat when one matches, else
+    /// enters virtual direct-compose mode until the first message creates a real chat.
+    StartDirect {
+        to: String,
+    },
+    /// Leave virtual direct-compose mode without opening another chat.
+    CloseDirect,
     /// Load the page of history before the oldest message shown.
     LoadOlder,
     /// Load the page of history after the newest message shown.
@@ -93,6 +101,8 @@ pub enum Event {
     Chats(Vec<ChatView>),
     /// The open chat, or `None` once no chat is open.
     Conversation(Option<ConversationView>),
+    /// The virtual new-chat conversation, or `None` once direct mode ends.
+    DirectConversation(Option<DirectConversationView>),
     /// How an `Action::OpenAttachment` is going: `Fetching` while it is copied from the Mac, in ssh
     /// mode only, then `Opened` or `Failed`.
     Attachment {

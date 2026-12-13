@@ -17,7 +17,9 @@ use tapback_core::session::{
     MessageKey, MessageView, Notice, SearchHitView,
 };
 
-use crate::app::{Activity, ActivityState, App, Areas, Focus, SearchTarget, VimMode};
+use crate::app::{
+    Activity, ActivityState, App, Areas, Focus, NewChatTarget, SearchTarget, VimMode,
+};
 use crate::compose::Draft;
 use crate::images::{ImageStore, MAX_IMAGE_COLS, PhotoKey, visible_image_rect};
 use crate::wrap::{
@@ -71,11 +73,13 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     frame.render_widget(status_line(app, usize::from(status.width)), status);
     if app.search.open {
         draw_search(app, frame, frame.area());
+    } else if app.new_chat.open {
+        draw_new_chat(app, frame, frame.area());
     }
 }
 
 fn modal_open(app: &App) -> bool {
-    app.search.open
+    app.search.open || app.new_chat.open
 }
 
 /// The chat list's width: three tenths of the window, at least 24 cells or half a narrow window,
@@ -282,11 +286,16 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         reveal_newer: std::mem::take(&mut app.reveal_loading_newer),
     };
     let focused = app.focus == Focus::Messages && !modal_open(app);
-    let Some(conversation) = &app.conversation else {
+    if app.conversation.is_none() {
+        if app.direct.is_some() {
+            draw_direct_conversation(app, frame, area, focused, flags);
+            return;
+        }
         app.scroll_anchor = None;
         frame.render_widget(pane(None, focused), area);
         return;
-    };
+    }
+    let conversation = app.conversation.as_ref().expect("checked above");
     let search_query = app
         .active_message_search
         .as_deref()
@@ -300,24 +309,12 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     let current_match_msg = app
         .message_search_match
         .and_then(|pos| matches.get(pos).copied());
-    let mut title = format!(" {}", one_line(&conversation.title));
-    if !search_query.is_empty() {
-        let summary = if matches.is_empty() {
-            "no matches".to_owned()
-        } else {
-            match app.message_search_match {
-                Some(pos) => format!("{}/{}", pos + 1, matches.len()),
-                None if matches.len() == 1 => "1 match".to_owned(),
-                None => format!("{} matches", matches.len()),
-            }
-        };
-        title.push_str(" · ");
-        title.push_str(&summary);
-    }
-    if conversation.has_newer {
-        title.push_str(" · older history (End: latest)");
-    }
-    title.push(' ');
+    let title = conversation_title(
+        conversation,
+        &search_query,
+        &matches,
+        app.message_search_match,
+    );
     let block = pane(Some(title), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -375,6 +372,105 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
     app.areas.oldest_on_screen = spans
         .first()
         .is_some_and(|span| span.start >= top && span.start < bottom);
+}
+
+fn conversation_title(
+    conversation: &ConversationView,
+    search_query: &str,
+    matches: &[usize],
+    current_match: Option<usize>,
+) -> String {
+    let mut title = format!(" {}", one_line(&conversation.title));
+    if !search_query.is_empty() {
+        let summary = if matches.is_empty() {
+            "no matches".to_owned()
+        } else {
+            match current_match {
+                Some(pos) => format!("{}/{}", pos + 1, matches.len()),
+                None if matches.len() == 1 => "1 match".to_owned(),
+                None => format!("{} matches", matches.len()),
+            }
+        };
+        title.push_str(" · ");
+        title.push_str(&summary);
+    }
+    if conversation.has_newer {
+        title.push_str(" · older history (End: latest)");
+    }
+    title.push(' ');
+    title
+}
+
+fn draw_direct_conversation(
+    app: &mut App,
+    frame: &mut Frame,
+    area: Rect,
+    focused: bool,
+    flags: ScrollFlags,
+) {
+    let direct = app.direct.as_ref().expect("checked above");
+    let title = format!(" New chat · {} ", one_line(&direct.to));
+    let block = pane(Some(title), focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    clear_visible_photos(app);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let direct = app.direct.as_ref().expect("checked above");
+    if direct.messages.is_empty() {
+        app.scroll_anchor = None;
+        app.scroll_from_bottom = 0;
+        let hint = cut(
+            &format!(
+                "Type a message below to start a conversation with {}",
+                one_line(&direct.to)
+            ),
+            usize::from(inner.width),
+        );
+        frame.render_widget(Line::styled(hint, HINT), row(inner, 0));
+        return;
+    }
+    let now = (app.clock)();
+    let (rows, spans, _) = messages_rows(
+        &direct.messages,
+        false,
+        false,
+        false,
+        inner.width,
+        now,
+        &app.tz,
+        app.message_style,
+        None,
+        None,
+    );
+    let height = usize::from(inner.height);
+    let total = rows.len();
+    let max_scroll = total.saturating_sub(height);
+    let mut scroll = usize::from(app.scroll_from_bottom).min(max_scroll);
+    if let Some(span) = app.message_cursor.and_then(|index| spans.get(index))
+        && (flags.center || flags.reveal)
+    {
+        scroll = revealing(span, total, height, scroll);
+    }
+    app.scroll_from_bottom = to_u16(scroll);
+    app.scroll_anchor = None;
+    let bottom = total - scroll;
+    let top = bottom.saturating_sub(height);
+    let first_y = inner.bottom() - to_u16(bottom - top);
+    let selected = app
+        .message_cursor
+        .filter(|_| focused)
+        .and_then(|index| spans.get(index));
+    draw_visible_rows(app, frame, inner, first_y, &rows, top, height, selected);
+    for (index, span) in spans.iter().enumerate() {
+        let (from, to) = (span.start.max(top), span.end.min(bottom));
+        if from < to {
+            let y = first_y + to_u16(from - top);
+            let rect = Rect::new(inner.x, y, inner.width, to_u16(to - from));
+            app.areas.message_rows.push((rect, index));
+        }
+    }
 }
 
 fn clear_visible_photos(app: &mut App) {
@@ -697,10 +793,37 @@ fn conversation_rows(
     images: Option<&ImageStore>,
     highlight: Option<(&str, Option<usize>)>,
 ) -> (Vec<Row>, Vec<Range<usize>>, Vec<PhotoSlot>) {
+    messages_rows(
+        &conversation.messages,
+        conversation.is_group,
+        conversation.loading_older,
+        conversation.loading_newer,
+        width,
+        now,
+        tz,
+        style,
+        images,
+        highlight,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn messages_rows(
+    messages: &[MessageView],
+    is_group: bool,
+    loading_older: bool,
+    loading_newer: bool,
+    width: u16,
+    now: Timestamp,
+    tz: &TimeZone,
+    style: MessageStyle,
+    images: Option<&ImageStore>,
+    highlight: Option<(&str, Option<usize>)>,
+) -> (Vec<Row>, Vec<Range<usize>>, Vec<PhotoSlot>) {
     let mut rows = Vec::new();
-    let mut spans = Vec::with_capacity(conversation.messages.len());
+    let mut spans = Vec::with_capacity(messages.len());
     let mut photos = Vec::new();
-    if conversation.loading_older {
+    if loading_older {
         let loading = cut("loading older messages…", usize::from(width));
         rows.push(Row::across(Line::styled(loading, HINT).centered(), width));
     }
@@ -712,19 +835,12 @@ fn conversation_rows(
     let today = tz.to_datetime(now).date();
     let mut last_day = None;
     let mut start = 0;
-    while start < conversation.messages.len() {
+    while start < messages.len() {
         let mut end = start + 1;
-        while end < conversation.messages.len()
-            && same_group(
-                &conversation.messages[end - 1],
-                &conversation.messages[end],
-                tz,
-                conversation.is_group,
-            )
-        {
+        while end < messages.len() && same_group(&messages[end - 1], &messages[end], tz, is_group) {
             end += 1;
         }
-        let group = &conversation.messages[start..end];
+        let group = &messages[start..end];
         if start > 0 {
             rows.push(Row::across(Line::default(), width));
         }
@@ -734,7 +850,7 @@ fn conversation_rows(
             last_day = Some(day);
         }
         let time = tz.to_datetime(group[0].at).strftime("%H:%M").to_string();
-        let header_highlight = if conversation.is_group
+        let header_highlight = if is_group
             && !group[0].from_me
             && group[0].sender.is_some()
             && group.iter().any(|msg| matches!(msg.body, Body::Text(_)))
@@ -750,13 +866,7 @@ fn conversation_rows(
         } else {
             None
         };
-        let header = header_line_with(
-            &group[0],
-            max_block,
-            conversation.is_group,
-            &time,
-            header_highlight,
-        );
+        let header = header_line_with(&group[0], max_block, is_group, &time, header_highlight);
         let header_width = line_cells(&header).min(usize::from(width));
         let header_x = if group[0].from_me {
             usize::from(width).saturating_sub(header_width)
@@ -784,7 +894,7 @@ fn conversation_rows(
         }
         start = end;
     }
-    if conversation.loading_newer {
+    if loading_newer {
         let loading = cut("loading newer messages…", usize::from(width));
         rows.push(Row::across(Line::styled(loading, HINT).centered(), width));
     }
@@ -1122,14 +1232,18 @@ impl Compose {
 }
 
 fn compose_text(app: &App, width: u16) -> Compose {
-    let Some(conversation) = &app.conversation else {
+    let (can_send, draft) = if let Some(conversation) = &app.conversation {
+        (conversation.can_send, app.drafts.get(&conversation.chat_id))
+    } else if let Some(direct) = &app.direct {
+        (direct.can_send, app.direct_drafts.get(&direct.to))
+    } else {
         return Compose::hint(if app.mouse {
             "Enter or a click on a chat opens it"
         } else {
             "Enter on a chat opens it"
         });
     };
-    if !conversation.can_send {
+    if !can_send {
         return Compose::hint(if app.read_only {
             "read-only"
         } else {
@@ -1141,7 +1255,6 @@ fn compose_text(app: &App, width: u16) -> Compose {
             }
         });
     }
-    let draft = app.drafts.get(&conversation.chat_id);
     let (text, cursor) = draft.map_or(("", 0), |draft| (draft.text(), draft.cursor()));
     if text.is_empty() {
         return Compose {
@@ -1517,6 +1630,131 @@ fn draw_search(app: &mut App, frame: &mut Frame, area: Rect) {
     app.areas.search_rows = search_rows;
 }
 
+struct NewChatDisplayRow {
+    line: Line<'static>,
+    selectable: Option<(usize, NewChatTarget)>,
+}
+
+fn build_new_chat_rows(
+    app: &App,
+    width: usize,
+    now: Timestamp,
+) -> (Vec<NewChatDisplayRow>, Vec<Range<usize>>) {
+    let mut rows = Vec::new();
+    let mut spans = Vec::new();
+    if let Some(err) = &app.new_chat.error {
+        rows.push(NewChatDisplayRow {
+            line: Line::styled(cut(&format!("  {}", one_line(err)), width), BAD),
+            selectable: None,
+        });
+    }
+    let items = app.new_chat_items();
+    if items.is_empty() {
+        if app.new_chat.error.is_none() {
+            let empty = if app.new_chat.input.text().trim().is_empty() {
+                "  Type a phone number, email, or name"
+            } else {
+                "  No matching chats"
+            };
+            rows.push(NewChatDisplayRow {
+                line: Line::styled(cut(empty, width), HINT),
+                selectable: None,
+            });
+        }
+        return (rows, spans);
+    }
+    for target in items {
+        let sel_idx = spans.len();
+        let start = rows.len();
+        let line = match &target {
+            NewChatTarget::Existing(chat_id) => {
+                let Some(chat) = app.chats.iter().find(|c| c.id == *chat_id) else {
+                    continue;
+                };
+                chat_line(chat, width, now, &app.tz)
+            }
+            NewChatTarget::Direct(to) => {
+                let room = width.saturating_sub(2);
+                let label = cut(&format!("Start new chat with {}", one_line(to)), room);
+                Line::from(vec![Span::styled("+ ", FOCUSED), Span::raw(label)])
+            }
+        };
+        rows.push(NewChatDisplayRow {
+            line,
+            selectable: Some((sel_idx, target)),
+        });
+        spans.push(start..rows.len());
+    }
+    (rows, spans)
+}
+
+fn draw_new_chat(app: &mut App, frame: &mut Frame, area: Rect) {
+    let popup = search_overlay_area(area);
+    app.areas.new_chat_overlay = Some(popup);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, popup);
+    let block = pane(Some(" New Chat ".to_owned()), true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    if let Some(pos) = draw_search_input(
+        frame,
+        row(inner, 0),
+        "To: ",
+        &app.new_chat.input,
+        "phone, email, or name",
+    ) {
+        frame.set_cursor_position(pos);
+    }
+    if inner.height < 2 {
+        return;
+    }
+    let width = usize::from(inner.width);
+    let list_start = if inner.height >= 3 {
+        frame.render_widget(Line::styled("─".repeat(width), HINT), row(inner, 1));
+        2
+    } else {
+        1
+    };
+    let viewport = usize::from(inner.height) - list_start;
+    let now = (app.clock)();
+    let (display_rows, spans) = build_new_chat_rows(app, width, now);
+    let total_rows = display_rows.len();
+    let cursor = if spans.is_empty() {
+        0
+    } else {
+        app.new_chat.cursor.min(spans.len() - 1)
+    };
+    app.new_chat.cursor = cursor;
+    let mut offset = app.new_chat.offset.min(total_rows.saturating_sub(viewport));
+    if let Some(span) = spans.get(cursor) {
+        if cursor == 0 && span.end <= viewport {
+            offset = 0;
+        } else if span.start < offset || span.len() > viewport {
+            offset = span.start;
+        } else if span.end > offset + viewport {
+            offset = span.end.saturating_sub(viewport);
+        }
+    }
+    app.new_chat.offset = offset;
+    let mut new_chat_rows = Vec::new();
+    for (vis_idx, item) in display_rows.iter().skip(offset).take(viewport).enumerate() {
+        let rect = row(inner, list_start + vis_idx);
+        frame.render_widget(&item.line, rect);
+        if let Some((sel_idx, target)) = &item.selectable {
+            if *sel_idx == cursor {
+                frame.buffer_mut().set_style(rect, SELECTED);
+            }
+            new_chat_rows.push((rect, target.clone()));
+        }
+    }
+    app.areas.new_chat_rows = new_chat_rows;
+}
+
 fn search_hit_date(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
     let at = tz.to_datetime(at);
     let today = tz.to_datetime(now).date();
@@ -1709,7 +1947,14 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             WAITING,
         ));
     }
-    if let Some(activity) = &app.activity {
+    if let Some(hint) = &app.status_hint {
+        let text = one_line(hint);
+        let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
+        if used + cells(GAP) + cells(&text) <= width {
+            spans.push(Span::raw(GAP));
+            spans.push(Span::styled(text, WAITING));
+        }
+    } else if let Some(activity) = &app.activity {
         let text = activity_text(activity);
         let used: usize = spans.iter().map(|span| cells(&span.content)).sum();
         if used + cells(GAP) + cells(&text) <= width {
@@ -4320,5 +4565,145 @@ mod tests {
                 "receipt {expected:?} must render beneath message body:\n{pane:#?}"
             );
         }
+    }
+
+    #[test]
+    fn renders_new_chat_modal_with_candidates_and_new_handle_action() {
+        use crate::app::NewChatTarget;
+
+        let mut app = app();
+        let mut alex = chat(1, "Alex Example");
+        alex.guid = "iMessage;-;+15555550101".to_owned();
+        alex.search_terms = "+15555550101 Alex Example".to_owned();
+        let mut group = chat(2, "Weekend plans");
+        group.is_group = true;
+        app.on_session(Event::Link(LinkState::Connected));
+        app.on_session(Event::Chats(vec![alex, group]));
+
+        // Open modal with empty input -> shows 1:1 candidate (excludes group) and `To:` prompt.
+        app.new_chat.open = true;
+        let term = draw(&mut app, 90, 24);
+        assert!(app.areas.new_chat_overlay.is_some());
+        assert_eq!(app.areas.new_chat_rows.len(), 1);
+        assert_eq!(app.areas.new_chat_rows[0].1, NewChatTarget::Existing(1));
+        let lines = screen(&term);
+        assert!(lines.iter().any(|l| l.contains("New Chat")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.contains("To:")), "{lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Alex Example")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("Start new chat with")),
+            "{lines:#?}"
+        );
+
+        // Typing a new valid phone number shows the `Start new chat with` action row.
+        app.new_chat.input.replace("(555) 555-0199");
+        let term = draw(&mut app, 90, 24);
+        assert_eq!(
+            app.areas.new_chat_rows[0].1,
+            NewChatTarget::Direct("(555) 555-0199".to_owned())
+        );
+        let lines = screen(&term);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Start new chat with (555) 555-0199")),
+            "{lines:#?}"
+        );
+
+        // Inline validation error renders when present.
+        app.new_chat.input.replace("abc");
+        app.new_chat.error = Some("Enter a phone number or email address".to_owned());
+        let term = draw(&mut app, 90, 24);
+        let lines = screen(&term);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Enter a phone number or email address")),
+            "{lines:#?}"
+        );
+
+        // Tiny terminal 10x5 renders without panic.
+        let _ = draw(&mut app, 10, 5);
+
+        // Read-only transient status hint renders on status line.
+        app.new_chat.open = false;
+        app.status_hint = Some("read-only mode".to_owned());
+        let term = draw(&mut app, 90, 24);
+        let lines = screen(&term);
+        assert!(
+            lines.last().unwrap().contains("read-only mode"),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn renders_virtual_direct_conversation_empty_state_and_pending_send() {
+        use tapback_core::session::DirectConversationView;
+
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        app.on_session(Event::DirectConversation(Some(DirectConversationView {
+            to: "+15555550199".to_owned(),
+            messages: Vec::new(),
+            can_send: true,
+        })));
+        app.direct_drafts
+            .entry("+15555550199".to_owned())
+            .or_default()
+            .insert("Hello there");
+
+        let term = draw(&mut app, 100, 24);
+        let lines = screen(&term);
+        assert!(
+            lines.iter().any(|l| l.contains("New chat · +15555550199")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l
+                    .contains("Type a message below to start a conversation with +15555550199")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Hello there")),
+            "{lines:#?}"
+        );
+
+        // Pending and failed sends render with their labels inside the virtual direct pane.
+        let mut sending = mine(0, "First try");
+        sending.key = MessageKey::Local(1);
+        sending.send_state = Some(SendState::Sending);
+        let mut failed = mine(0, "Second try");
+        failed.key = MessageKey::Local(2);
+        failed.send_state = Some(SendState::NotSent);
+        app.on_session(Event::DirectConversation(Some(DirectConversationView {
+            to: "+15555550199".to_owned(),
+            messages: vec![sending, failed],
+            can_send: true,
+        })));
+
+        let term = draw(&mut app, 100, 24);
+        let pane_lines = inside(&term, app.areas.messages);
+        assert!(
+            pane_lines.iter().any(|l| l.contains("First try")),
+            "{pane_lines:#?}"
+        );
+        assert!(
+            pane_lines.iter().any(|l| l.contains("sending…")),
+            "{pane_lines:#?}"
+        );
+        assert!(
+            pane_lines.iter().any(|l| l.contains("Second try")),
+            "{pane_lines:#?}"
+        );
+        assert!(
+            pane_lines.iter().any(|l| l.contains("not sent")),
+            "{pane_lines:#?}"
+        );
+        assert_eq!(app.areas.message_rows.len(), 2);
     }
 }

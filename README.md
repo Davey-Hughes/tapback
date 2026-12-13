@@ -106,6 +106,8 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | Ctrl-N, Ctrl-P | anywhere | Switch directly to the next or previous chat. |
 | Ctrl-F, Ctrl-K | anywhere | Open unified Search to filter chats live by name, phone, or email and search full message history (`Up`/`Down`/`Ctrl-N`/`Ctrl-P` select, `Enter` opens, `Esc` or `Ctrl-K` closes). |
 | / | outside compose | Open unified Search. |
+| Ctrl-T | anywhere | Open New Chat to jump to an existing 1:1 chat or start a new 1:1 conversation by phone number or email (`Up`/`Down`/`Ctrl-N`/`Ctrl-P` select, `Enter` opens, `Esc` or `Ctrl-T` closes). |
+| c | outside compose | Open New Chat. |
 | Up, Down, k, j | list | Move the chat selection and show that chat on the right. |
 | Right, l | list | Move focus to messages. |
 | Enter | list | Open the selected chat and move focus to compose if you can send, otherwise to the messages. |
@@ -127,8 +129,8 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | q | outside compose | Quit. |
 | Ctrl-C | anywhere | Quit. |
 
-Each chat keeps its own draft. Pasting inserts text into the Search overlay when open, or otherwise
-into the open chat's draft, and never sends.
+Each chat keeps its own draft. Pasting inserts text into the Search or New Chat overlay when open,
+or otherwise into the open chat's draft, and never sends.
 
 ### Vim mode (`[ui].vim = true`)
 
@@ -147,8 +149,8 @@ the compose box (displaying `INSERT` or `NORMAL` in the compose border when focu
 | `i`, `a`, `I`, `A`, `o`, `O` | compose (Normal) | Enter Insert mode before/after cursor, at line start/end, or on a new line below/above. |
 | `x`, `dd`, `D`, `C`, `dw`, `cw`, `cc`, `r<char>`, `u` | compose (Normal) | Delete, change, replace, and undo edits per draft. |
 
-Existing non-conflicting bindings (`1`–`9`, `e`, `f`, `/`, `n`, `N`, `r`, `q`, `Tab`, `Ctrl-F`,
-`Ctrl-J`, `Ctrl-K`, `Ctrl-L`, `Ctrl-N`, `Ctrl-P`, `Ctrl-C`) stay active in Vim mode.
+Existing non-conflicting bindings (`1`–`9`, `c`, `e`, `f`, `/`, `n`, `N`, `r`, `q`, `Tab`, `Ctrl-F`,
+`Ctrl-J`, `Ctrl-K`, `Ctrl-L`, `Ctrl-N`, `Ctrl-P`, `Ctrl-T`, `Ctrl-C`) stay active in Vim mode.
 
 On macOS, Option-Enter counts as Alt-Enter only when the terminal sends Option as Meta: "Use Option
 as Meta key" in Terminal.app, the Option key set to Esc+ in iTerm2, `macos-option-as-alt` in
@@ -230,7 +232,8 @@ the compose line is disabled, so nothing queues for later.
 
 - Send reactions, or edit or unsend messages.
 - Send files or photos.
-- Start a new chat.
+- Create new group chats (starting a new 1:1 chat by phone number or email works; creating new group
+  chats requires the bridge).
 - Show typing indicators.
 - Send read receipts or mark chats read on the Mac. tapback displays delivery and read status for
   your own sent messages, but a chat you read in tapback stays unread on your phone; tapback only

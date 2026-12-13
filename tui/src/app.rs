@@ -10,7 +10,8 @@ use ratatui::layout::Rect;
 use tapback_core::config::MessageStyle;
 use tapback_core::session::{
     Action, AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
-    Event, LinkState, MessageKey, MessageView, Notice, PreviewState, ReplyView, SearchHitView,
+    DirectConversationView, Event, LinkState, MessageKey, MessageView, Notice, PreviewState,
+    ReplyView, SearchHitView, handles_match,
 };
 
 use crate::compose::Draft;
@@ -70,6 +71,15 @@ pub enum SearchTarget {
     Message(usize),
 }
 
+/// What selecting a row in the New Chat overlay opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewChatTarget {
+    /// Jump to an existing 1:1 chat.
+    Existing(i64),
+    /// Start a virtual direct conversation with this phone number or email.
+    Direct(String),
+}
+
 /// Where the last frame put what the mouse can hit, and how much of the conversation it showed.
 /// The input side reads it; each frame builds it afresh.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,6 +108,23 @@ pub struct Areas {
     pub search_overlay: Option<Rect>,
     /// Each selectable row rendered inside the unified Search overlay, with its target.
     pub search_rows: Vec<(Rect, SearchTarget)>,
+    /// Bounds of the New Chat overlay while open, for click-outside dismissal.
+    pub new_chat_overlay: Option<Rect>,
+    /// Each selectable row rendered inside the New Chat overlay, with its target.
+    pub new_chat_rows: Vec<(Rect, NewChatTarget)>,
+}
+
+/// New Chat modal overlay state (`Ctrl-T` anywhere, `c` outside compose).
+#[derive(Debug, Default)]
+pub(crate) struct NewChatState {
+    pub open: bool,
+    pub input: Draft,
+    /// Selected index across `App::new_chat_items()`.
+    pub cursor: usize,
+    /// First display row shown inside the overlay's scrollable list viewport.
+    pub offset: usize,
+    /// Inline validation message shown when the user confirms an invalid handle.
+    pub error: Option<String>,
 }
 
 /// Unified Search modal overlay state (`/` outside compose, `Ctrl-F`, `Ctrl-K`).
@@ -160,6 +187,8 @@ pub struct App {
     pub(crate) scroll_anchor: Option<(MessageKey, isize)>,
     /// Each chat's unsent text, by chat id.
     pub drafts: HashMap<i64, Draft>,
+    /// Each virtual direct chat's unsent text, by recipient handle.
+    pub direct_drafts: HashMap<String, Draft>,
     pub areas: Areas,
     /// The next frame scrolls the selected message fully on screen, then clears this.
     pub(crate) reveal_cursor: bool,
@@ -176,6 +205,11 @@ pub struct App {
     /// Newest first.
     pub(crate) chats: Vec<ChatView>,
     pub(crate) conversation: Option<ConversationView>,
+    /// Virtual new-chat conversation when composing to a handle with no real chat yet.
+    pub(crate) direct: Option<DirectConversationView>,
+    /// Recipient handle remembered across `DirectConversation(None)` -> `Conversation(Some(_))`
+    /// transitions so focus, `opened`, `chat_cursor`, and follow-up drafts carry over.
+    pub(crate) pending_direct_to: Option<String>,
     pub(crate) link: LinkState,
     /// The notices in force, one per kind, each with when it last came.
     pub(crate) notices: Vec<(Notice, Timestamp)>,
@@ -231,6 +265,10 @@ pub struct App {
     pub(crate) message_search_match: Option<usize>,
     /// Unified Search modal overlay (`/` outside compose, `Ctrl-F`, `Ctrl-K`).
     pub(crate) search: SearchState,
+    /// New Chat modal overlay (`Ctrl-T` anywhere, `c` outside compose).
+    pub(crate) new_chat: NewChatState,
+    /// Transient status-line hint (for example when a write shortcut is pressed in read-only mode).
+    pub(crate) status_hint: Option<String>,
     /// Deferred jump from a search hit `(chat_id, message_id, at, query)` once history loads.
     pub(crate) pending_search_jump: Option<(i64, i64, Timestamp, String)>,
     /// Search hit waiting for initial `loading_newer` completion so the cursor stays on it.
@@ -258,6 +296,7 @@ impl App {
             scroll_from_bottom: 0,
             scroll_anchor: None,
             drafts: HashMap::new(),
+            direct_drafts: HashMap::new(),
             areas: Areas::default(),
             reveal_cursor: false,
             center_cursor: false,
@@ -267,6 +306,8 @@ impl App {
             list_offset: 0,
             chats: Vec::new(),
             conversation: None,
+            direct: None,
+            pending_direct_to: None,
             link: LinkState::Connecting,
             notices: Vec::new(),
             retry_at: None,
@@ -295,6 +336,8 @@ impl App {
             active_message_search: None,
             message_search_match: None,
             search: SearchState::default(),
+            new_chat: NewChatState::default(),
+            status_hint: None,
             pending_search_jump: None,
             pending_recenter: None,
             pending_jump_to_latest: None,
@@ -349,6 +392,36 @@ impl App {
     pub(crate) fn clamp_search_cursor(&mut self) {
         let count = self.search_targets().len();
         self.search.cursor = self.search.cursor.min(count.saturating_sub(1));
+    }
+
+    /// Selectable targets in the New Chat overlay: matching existing 1:1 chats followed by a
+    /// `Direct` action entry when the trimmed input is a valid handle not already matched.
+    #[must_use]
+    pub(crate) fn new_chat_items(&self) -> Vec<NewChatTarget> {
+        let needle = self.new_chat.input.text().trim();
+        let mut items: Vec<NewChatTarget> = Vec::new();
+        let mut exact_handle_match = false;
+        for chat in self.chats.iter().filter(|chat| !chat.is_group) {
+            let handle_matched = !needle.is_empty() && chat_matches_handle(chat, needle);
+            exact_handle_match |= handle_matched;
+            if needle.is_empty()
+                || handle_matched
+                || !find_matches(&chat.title, needle).is_empty()
+                || !find_matches(&chat.search_terms, needle).is_empty()
+            {
+                items.push(NewChatTarget::Existing(chat.id));
+            }
+        }
+        if !exact_handle_match && is_valid_direct_handle(needle) {
+            items.push(NewChatTarget::Direct(needle.to_owned()));
+        }
+        items
+    }
+
+    /// Re-clamps the New Chat modal cursor after the chat list changes.
+    pub(crate) fn clamp_new_chat_cursor(&mut self) {
+        let count = self.new_chat_items().len();
+        self.new_chat.cursor = self.new_chat.cursor.min(count.saturating_sub(1));
     }
 
     /// Remaining time until the unified Search debounce timer fires, or `None` when idle.
@@ -539,6 +612,7 @@ impl App {
             }
             Event::Chats(chats) => self.set_chats(chats),
             Event::Conversation(conversation) => self.set_conversation(conversation),
+            Event::DirectConversation(direct) => self.set_direct(direct),
             Event::Attachment {
                 message_id,
                 index,
@@ -639,6 +713,7 @@ impl App {
     }
 
     fn on_open_chat_failed(&mut self, chat_id: i64) {
+        self.pending_direct_to = None;
         if self.opened == Some(chat_id) {
             self.opened = self.conversation.as_ref().map(|c| c.chat_id);
         }
@@ -723,6 +798,62 @@ impl App {
         self.chats = chats;
         self.reanchor_chat_cursor(selected);
         self.clamp_search_cursor();
+        self.clamp_new_chat_cursor();
+    }
+
+    fn set_direct(&mut self, next: Option<DirectConversationView>) {
+        let was_same = match (&self.direct, &next) {
+            (Some(old), Some(new)) => old.to == new.to,
+            _ => false,
+        };
+        match (&self.direct, &next, self.message_cursor) {
+            (Some(old), Some(new), cursor) if old.to == new.to => {
+                self.message_cursor = cursor.and_then(|cursor| {
+                    let key = old.messages.get(cursor).map(|message| message.key);
+                    key.and_then(|key| new.messages.iter().position(|m| m.key == key))
+                        .or_else(|| new.messages.len().checked_sub(1).map(|l| cursor.min(l)))
+                });
+            }
+            (_, Some(_), _) => {
+                self.opened = None;
+                self.pending_direct_to = None;
+                self.message_cursor = None;
+                self.center_cursor = false;
+                self.reveal_loading_older = false;
+                self.reveal_loading_newer = false;
+                self.scroll_from_bottom = 0;
+                self.scroll_anchor = None;
+                self.newer_asked = None;
+                self.older_asked = None;
+                self.seen_newest = None;
+                self.pending_recenter = None;
+                self.pending_jump_to_latest = None;
+                self.active_message_search = None;
+                self.message_search_match = None;
+                self.pending_search_jump = None;
+                self.clear_vim_pending();
+                self.insert_undo_saved = false;
+            }
+            (Some(old), None, _) => {
+                if self.opened.is_none() {
+                    self.pending_direct_to = Some(old.to.clone());
+                }
+            }
+            (None, None, _) => {}
+        }
+        let can_send = next.as_ref().is_some_and(|d| d.can_send);
+        self.direct = next;
+        if !was_same && self.direct.is_some() {
+            self.initial_open_attempted = true;
+            if can_send && !self.read_only {
+                self.focus = Focus::Compose;
+                self.vim_mode = VimMode::Insert;
+                self.clear_vim_pending();
+                self.insert_undo_saved = false;
+            } else {
+                self.focus = Focus::Messages;
+            }
+        }
     }
 
     /// Keeps the cursor on the same message as older ones load above it. Another chat opens at
@@ -781,6 +912,29 @@ impl App {
             }
         }
         self.conversation = next;
+        if let Some(conv) = &self.conversation {
+            let transitioned_from = self
+                .direct
+                .take()
+                .map(|d| d.to)
+                .or_else(|| self.pending_direct_to.take());
+            if transitioned_from.is_some() || self.opened.is_none() {
+                self.opened = Some(conv.chat_id);
+                if let Some(pos) = self
+                    .visible_chats()
+                    .iter()
+                    .position(|chat| chat.id == conv.chat_id)
+                {
+                    self.chat_cursor = pos;
+                }
+            }
+            if let Some(to) = transitioned_from
+                && let Some(draft) = self.direct_drafts.remove(&to)
+                && !draft.text().is_empty()
+            {
+                self.drafts.entry(conv.chat_id).or_insert(draft);
+            }
+        }
         self.apply_pending_search_jump();
         if let Some((chat_id, key)) = self.pending_recenter
             && let Some(conversation) = &self.conversation
@@ -970,6 +1124,48 @@ impl App {
             .message_search_match
             .map(|pos| pos.min(matches.len() - 1));
     }
+}
+
+/// Whether `s` is a syntactically valid 1:1 direct-chat handle: an email with one `@` and
+/// non-empty local/domain parts (no whitespace or control chars), or a phone-like string with at
+/// least 3 ASCII digits and only phone punctuation.
+#[must_use]
+pub(crate) fn is_valid_direct_handle(s: &str) -> bool {
+    if s.chars().any(char::is_control) {
+        return false;
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some((local, domain)) = s.split_once('@') {
+        return !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !s.chars().any(char::is_whitespace);
+    }
+    let mut digits = 0usize;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if !matches!(ch, '+' | '-' | '(' | ')' | '.' | ' ') {
+            return false;
+        }
+    }
+    digits >= 3
+}
+
+/// Whether an existing 1:1 `chat` has a handle matching `input`. Uses the handle embedded in
+/// `chat.guid` (`<service>;-;<handle>`) when present so contact-name words containing digits (like
+/// `"Unit 404"`) cannot produce false handle matches; falls back to `chat.title` otherwise.
+fn chat_matches_handle(chat: &ChatView, input: &str) -> bool {
+    if chat.is_group {
+        return false;
+    }
+    if let Some((_, handle)) = chat.guid.rsplit_once(";-;") {
+        return handles_match(handle, input);
+    }
+    handles_match(&chat.title, input)
 }
 
 fn message_matches(message: &MessageView, is_group: bool, needle: &str) -> bool {
@@ -1697,5 +1893,139 @@ mod tests {
             Some(Action::PrefetchChats { chat_ids: vec![] })
         );
         assert_eq!(app.take_prefetch_action(), None);
+    }
+
+    #[test]
+    fn new_chat_modal_filters_existing_one_on_one_chats_and_offers_valid_handle_entry() {
+        use super::NewChatTarget;
+
+        let mut app = app();
+        let mut alex = chat(1, "Alex Example");
+        alex.guid = "iMessage;-;+15555550101".to_owned();
+        alex.search_terms = "+15555550101 Alex Example".to_owned();
+        let mut group = chat(2, "Weekend plans");
+        group.is_group = true;
+        group.search_terms = "Weekend plans +15555550101 +15555550102".to_owned();
+        let mut sam = chat(3, "sam@example.com");
+        sam.guid = "iMessage;-;sam@example.com".to_owned();
+        sam.search_terms = "sam@example.com".to_owned();
+        app.on_session(Event::Chats(vec![alex, group, sam]));
+
+        // Empty input lists only existing 1:1 chats (group excluded).
+        assert_eq!(
+            app.new_chat_items(),
+            vec![NewChatTarget::Existing(1), NewChatTarget::Existing(3)]
+        );
+
+        // Matching formatted phone number matches existing 1:1 chat without offering duplicate Direct entry.
+        app.new_chat.input.replace("(555) 555-0101");
+        assert_eq!(app.new_chat_items(), vec![NewChatTarget::Existing(1)]);
+
+        // New phone number offers Start new chat entry.
+        app.new_chat.input.replace("(555) 555-0199");
+        assert_eq!(
+            app.new_chat_items(),
+            vec![NewChatTarget::Direct("(555) 555-0199".to_owned())]
+        );
+
+        // New email offers Start new chat entry.
+        app.new_chat.input.replace("alex@example.com");
+        assert_eq!(
+            app.new_chat_items(),
+            vec![NewChatTarget::Direct("alex@example.com".to_owned())]
+        );
+
+        // Existing email matches existing chat (case-insensitive) without duplicate Direct entry.
+        app.new_chat.input.replace("SAM@EXAMPLE.COM");
+        assert_eq!(app.new_chat_items(), vec![NewChatTarget::Existing(3)]);
+
+        // Invalid non-matching handle offers nothing.
+        app.new_chat.input.replace("abc");
+        assert_eq!(app.new_chat_items(), vec![]);
+    }
+
+    #[test]
+    fn transition_from_direct_to_real_conversation_preserves_compose_focus_and_syncs_chat_cursor() {
+        use tapback_core::session::DirectConversationView;
+
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        app.on_session(Event::Chats(vec![
+            chat(1, "Alex Example"),
+            chat(2, "Book Club"),
+        ]));
+        app.chat_cursor = 1;
+
+        app.on_session(Event::DirectConversation(Some(DirectConversationView {
+            to: "+15555550199".to_owned(),
+            messages: Vec::new(),
+            can_send: true,
+        })));
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(app.opened, None);
+
+        // Follow-up draft typed while direct send transitions.
+        app.direct_drafts
+            .entry("+15555550199".to_owned())
+            .or_default()
+            .insert("follow-up");
+
+        // Session emits Chats with new chat 99 at index 0, closes DirectConversation, opens Conversation(99).
+        app.on_session(Event::Chats(vec![
+            chat(99, "+15555550199"),
+            chat(1, "Alex Example"),
+            chat(2, "Book Club"),
+        ]));
+        app.on_session(Event::DirectConversation(None));
+        app.on_session(Event::Conversation(Some(conversation(
+            99,
+            vec![mine(500, "Hello")],
+        ))));
+
+        assert_eq!(app.direct, None);
+        assert_eq!(app.focus, Focus::Compose);
+        assert_eq!(app.opened, Some(99));
+        assert_eq!(app.chat_cursor, 0);
+        assert_eq!(
+            app.drafts.get(&99).map(crate::compose::Draft::text),
+            Some("follow-up")
+        );
+    }
+
+    #[test]
+    fn new_chat_handle_matching_ignores_contact_name_digits_and_international_prefix() {
+        use super::NewChatTarget;
+
+        let mut app = app();
+        let mut unit = chat(1, "Unit 404");
+        unit.guid = "iMessage;-;+15555550101".to_owned();
+        unit.search_terms = "+15555550101 Unit 404".to_owned();
+        app.on_session(Event::Chats(vec![unit]));
+
+        // Typing "404" matches "Unit 404" by title substring, but does NOT falsely count as an
+        // exact handle match — so "Start new chat with 404" must still be offered.
+        app.new_chat.input.replace("404");
+        assert_eq!(
+            app.new_chat_items(),
+            vec![
+                NewChatTarget::Existing(1),
+                NewChatTarget::Direct("404".to_owned()),
+            ]
+        );
+
+        // International "+5555550101" must NOT match US "+15555550101".
+        app.new_chat.input.replace("+5555550101");
+        assert_eq!(
+            app.new_chat_items(),
+            vec![NewChatTarget::Direct("+5555550101".to_owned())]
+        );
+    }
+
+    #[test]
+    fn open_chat_failed_clears_pending_direct_to() {
+        let mut app = app();
+        app.pending_direct_to = Some("+15555550199".to_owned());
+        app.on_session(Event::OpenChatFailed { chat_id: 99 });
+        assert_eq!(app.pending_direct_to, None);
     }
 }
