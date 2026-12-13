@@ -108,6 +108,8 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | / | outside compose | Open unified Search. |
 | Ctrl-T | anywhere | Open New Chat to jump to an existing 1:1 chat or start a new 1:1 conversation by phone number or email (`Up`/`Down`/`Ctrl-N`/`Ctrl-P` select, `Enter` opens, `Esc` or `Ctrl-T` closes). |
 | c | outside compose | Open New Chat. |
+| Ctrl-A | anywhere | Open the Attach file prompt (`~` expansion, `Tab` completion, drag-and-drop path cleanup, `Ctrl-V` clipboard image) when the open chat can send. |
+| A | outside compose | Open the Attach file prompt when the open chat can send. |
 | Up, Down, k, j | list | Move the chat selection and show that chat on the right. |
 | Right, l | list | Move focus to messages. |
 | Enter | list | Open the selected chat and move focus to compose if you can send, otherwise to the messages. |
@@ -117,8 +119,10 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | n, N | messages | Step forward or backward through highlighted matches after jumping from Search (`Esc` clears highlights). |
 | Enter | messages | Load the selected message's first photo preview if unloaded, or open its first attachment in your viewer. |
 | 1 to 9 | messages | Load that photo preview if unloaded, or open that attachment of the selected message in your viewer. |
-| e | messages | On a message that was not sent, copy its text into the compose line, on a new line after anything typed there. |
-| Enter | compose | Send. A blank line sends nothing. |
+| e | messages | On a message that was not sent, copy its text into the compose line (on a new line after anything typed there) and re-stage its local file if it was an attachment. |
+| Enter | compose | Send the draft and any staged attachment. A blank draft without a staged attachment sends nothing. |
+| Ctrl-V | compose, attach prompt | Paste an image from the system clipboard (`wl-paste` on Wayland, `xclip` on X11, `pngpaste` or `osascript` on macOS) and stage it in compose. |
+| Ctrl-X | compose | Remove the staged attachment without clearing draft text. |
 | Shift-Enter, Alt-Enter, Ctrl-J | compose | Start a new line (Shift-Enter requires a terminal that distinguishes it from Enter). |
 | Left, Right, Home, End, Backspace, Delete | compose | Edit the draft. |
 | Esc | compose | Move focus to the messages. |
@@ -204,6 +208,7 @@ A message you send appears at once, marked by its state.
 
 | Shown | Meaning | What to do |
 |---|---|---|
+| `uploading…` | The attached file is being staged or uploaded to the Mac over SSH. | Wait. |
 | `sending…` | imsg has not answered yet. | Wait. |
 | `sent` | imsg sent it. The label goes when the Mac's stored copy of the message replaces the row. | Nothing. |
 | (no label) | Sent, and the Mac's stored copy is shown (or delivery status is not yet available). | Nothing. |
@@ -231,7 +236,6 @@ the compose line is disabled, so nothing queues for later.
 ## What v1 does not do
 
 - Send reactions, or edit or unsend messages.
-- Send files or photos.
 - Create new group chats (starting a new 1:1 chat by phone number or email works; creating new group
   chats requires the bridge).
 - Show typing indicators.
@@ -247,14 +251,16 @@ the compose line is disabled, so nothing queues for later.
 | Config | `$XDG_CONFIG_HOME/tapback/config.toml`, default `~/.config/tapback/config.toml` |
 | Attachment copies (SSH mode) | `$XDG_CACHE_HOME/tapback/attachments`, default `~/.cache/tapback/attachments` |
 | Inline photo previews | `$XDG_CACHE_HOME/tapback/previews`, default `~/.cache/tapback/previews` |
+| Clipboard screenshots | `$XDG_CACHE_HOME/tapback/clipboard`, default `~/.cache/tapback/clipboard` |
 | `seen.toml`, `ui.toml` | `$XDG_STATE_HOME/tapback/`, default `~/.local/state/tapback/` |
 | Log | none, unless you pass `--log` |
 
 In SSH mode, opening an attachment copies it from the Mac into `attachments`. Inline photo previews
-are cached as JPEGs in `previews` in both local and SSH modes. tapback prunes both cache folders
-automatically at startup and every 24 hours using `[cache]` (`max_age_days` and `max_mb`, evicting
-oldest-used files first), plus interrupted `.part` files older than a day. You can still delete
-either cache directory by hand at any time to reclaim space.
+are cached as JPEGs in `previews` in both local and SSH modes, and pasted clipboard images are saved
+privately in `clipboard`. tapback prunes all three cache folders automatically at startup and every
+24 hours using `[cache]` (`max_age_days` and `max_mb`, evicting oldest-used files first), plus
+interrupted `.part` files older than a day. You can still delete any cache directory by hand at any
+time to reclaim space.
 
 ## Development
 

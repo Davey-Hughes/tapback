@@ -705,6 +705,7 @@ fn emoji(kind: &str) -> String {
 
 fn send_label(state: SendState) -> (&'static str, Style) {
     match state {
+        SendState::Uploading => ("uploading…", PENDING),
         SendState::Sending => ("sending…", PENDING),
         SendState::Sent => ("sent", PENDING),
         SendState::NotSent => ("not sent", NOT_SENT),
@@ -1241,6 +1242,7 @@ mod tests {
     #[test]
     fn send_states_are_tagged_and_styled() {
         for (state, label, expected_fg, dim) in [
+            (SendState::Uploading, "uploading…", None, true),
             (SendState::Sending, "sending…", None, true),
             (SendState::Sent, "sent", None, true),
             (SendState::NotSent, "not sent", Some(Color::Red), false),

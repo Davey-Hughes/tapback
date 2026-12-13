@@ -18,7 +18,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use super::state::{Effect, Input, Now, State, StateConfig, Tag};
-use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome};
+use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome, StageJob, StageOutcome};
 use super::{Action, Event, PreviewSettings, SeenMap, Timing};
 use crate::attach::{AttachError, CommandOpener, Fetcher, Opener, SshFetcher, fetch_into};
 use crate::cache;
@@ -28,6 +28,7 @@ use crate::imsg::child::{CommandSpawner, Spawner, imsg_rpc_remote, local_command
 use crate::imsg::link::{Link, LinkError, LinkEvent, LinkExit};
 use crate::log::ProtocolLog;
 use crate::preview::{LocalPreviewConverter, PreviewConverter, SshPreviewConverter, preview_into};
+use crate::stage::{FileStager, LocalFileStager, SshFileStager, StagedFile};
 
 /// The file in the state directory that keeps which chats were seen.
 const SEEN_FILE: &str = "seen.toml";
@@ -37,6 +38,9 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// Maximum concurrent attachment fetches so opening many files at once cannot spawn unbounded
 /// threads or ssh processes.
 const MAX_CONCURRENT_FETCHES: usize = 4;
+/// Maximum concurrent outgoing file uploads so staging many attachments cannot spawn unbounded
+/// ssh processes.
+const MAX_CONCURRENT_UPLOADS: usize = 2;
 
 /// Inline photo preview conversion settings for a session.
 pub struct PreviewOptions {
@@ -55,6 +59,8 @@ pub struct SessionOptions {
     /// runs behind ssh.
     pub fetcher: Option<Arc<dyn Fetcher>>,
     pub opener: Arc<dyn Opener>,
+    /// Stages local files for `imsg`'s `send` RPC and cleans up remote temporary copies.
+    pub stager: Arc<dyn FileStager>,
     /// Holds `seen.toml`.
     pub state_dir: PathBuf,
     /// Holds attachments and previews copied from the Mac.
@@ -87,6 +93,7 @@ impl SessionOptions {
             spawner: Arc::new(spawner_for(mode)),
             fetcher: fetcher_for(mode).map(|fetcher| Arc::new(fetcher) as Arc<dyn Fetcher>),
             opener: Arc::new(opener_for(&config.ui, platform)),
+            stager: stager_kind_for(mode).into_arc(),
             state_dir: dirs::state_dir()?,
             cache_dir: dirs::cache_dir()?,
             read_only,
@@ -120,6 +127,28 @@ fn converter_kind_for(mode: &Mode) -> ConverterKind {
     match mode {
         Mode::Local { .. } => ConverterKind::Local(LocalPreviewConverter),
         Mode::Ssh { host, .. } => ConverterKind::Ssh(SshPreviewConverter::new(host)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StagerKind {
+    Local(LocalFileStager),
+    Ssh(SshFileStager),
+}
+
+impl StagerKind {
+    fn into_arc(self) -> Arc<dyn FileStager> {
+        match self {
+            Self::Local(stager) => Arc::new(stager),
+            Self::Ssh(stager) => Arc::new(stager),
+        }
+    }
+}
+
+fn stager_kind_for(mode: &Mode) -> StagerKind {
+    match mode {
+        Mode::Local { .. } => StagerKind::Local(LocalFileStager),
+        Mode::Ssh { host, .. } => StagerKind::Ssh(SshFileStager::new(host)),
     }
 }
 
@@ -239,6 +268,8 @@ enum Msg {
     Fetched(FetchOutcome),
     /// How converting a photo preview ended, from the converter's thread.
     Previewed(PreviewOutcome),
+    /// How staging an outgoing file ended, from an upload worker thread.
+    Staged(StageOutcome),
     /// The background pruner removed expired or evicted files from the cache.
     CachePruned,
     Close,
@@ -389,6 +420,7 @@ struct Core {
     fetcher: Option<Arc<dyn Fetcher>>,
     converter: Option<Arc<dyn PreviewConverter>>,
     opener: Arc<dyn Opener>,
+    stager: Arc<dyn FileStager>,
     log: Option<ProtocolLog>,
     events: Sender<Event>,
     /// Cloned into each link's sink.
@@ -405,6 +437,11 @@ struct Core {
     /// Concurrent attachment fetch count and waiting queue.
     fetches_in_flight: usize,
     fetch_queue: VecDeque<FetchJob>,
+    /// Concurrent attachment upload count and waiting queue.
+    uploads_in_flight: usize,
+    upload_queue: VecDeque<StageJob>,
+    /// Best-effort remote temp-dir cleanup threads.
+    cleanups: Vec<JoinHandle<()>>,
     /// Inputs that carrying out effects gave rise to, handled before the next message.
     follow_ups: VecDeque<Input>,
 }
@@ -415,6 +452,7 @@ impl Core {
             spawner,
             fetcher,
             opener,
+            stager,
             state_dir,
             cache_dir,
             read_only,
@@ -450,6 +488,7 @@ impl Core {
             fetcher,
             converter,
             opener,
+            stager,
             log,
             events,
             inbox,
@@ -460,6 +499,9 @@ impl Core {
             seen_stamp,
             fetches_in_flight: 0,
             fetch_queue: VecDeque::new(),
+            uploads_in_flight: 0,
+            upload_queue: VecDeque::new(),
+            cleanups: Vec::new(),
             follow_ups: VecDeque::new(),
         }
     }
@@ -517,6 +559,11 @@ impl Core {
                 self.feed(Input::Fetch(outcome));
             }
             Msg::Previewed(outcome) => self.feed(Input::Preview(outcome)),
+            Msg::Staged(outcome) => {
+                self.uploads_in_flight = self.uploads_in_flight.saturating_sub(1);
+                self.pump_uploads();
+                self.feed(Input::Staged(outcome));
+            }
             Msg::CachePruned => {
                 let evicted: Vec<(i64, usize)> = self
                     .state
@@ -568,6 +615,8 @@ impl Core {
                     path,
                 } => self.open(message_id, index, &path),
                 Effect::ConvertPreview(job) => self.convert_preview(job),
+                Effect::StageUpload(job) => self.stage_upload(job),
+                Effect::CleanupStaged(staged) => self.cleanup_staged(staged),
             }
         }
     }
@@ -803,19 +852,81 @@ impl Core {
             }));
         });
     }
+
+    /// Stages a local file on a bounded worker pool (`MAX_CONCURRENT_UPLOADS`) so SSH uploads
+    /// never block the session thread or spawn unbounded ssh processes.
+    fn stage_upload(&mut self, job: StageJob) {
+        if self.uploads_in_flight >= MAX_CONCURRENT_UPLOADS {
+            self.upload_queue.push_back(job);
+            return;
+        }
+        self.spawn_upload(job);
+    }
+
+    fn pump_uploads(&mut self) {
+        while self.uploads_in_flight < MAX_CONCURRENT_UPLOADS {
+            let Some(job) = self.upload_queue.pop_front() else {
+                break;
+            };
+            self.spawn_upload(job);
+        }
+    }
+
+    fn spawn_upload(&mut self, job: StageJob) {
+        self.uploads_in_flight += 1;
+        let stager = Arc::clone(&self.stager);
+        let inbox = self.inbox.clone();
+        let log = self.log.clone();
+        thread::spawn(move || {
+            let uploaded = panic::catch_unwind(AssertUnwindSafe(|| stager.stage(&job.path)))
+                .unwrap_or_else(|_| Err(io::Error::other("upload staging panicked")));
+            let result = uploaded.map_err(|e| {
+                // By kind alone: the error's text can name the local or remote path.
+                note(log.as_ref(), format_args!("stage failed {:?}", e.kind()));
+                e.to_string()
+            });
+            if let Err(mpsc::SendError(Msg::Staged(StageOutcome {
+                result: Ok(staged_file),
+                ..
+            }))) = inbox.send(Msg::Staged(StageOutcome {
+                local: job.local,
+                result,
+            })) && staged_file.cleanup_dir.is_some()
+            {
+                let _ = panic::catch_unwind(AssertUnwindSafe(|| stager.cleanup(&staged_file)));
+            }
+        });
+    }
+
+    /// Removes a remote temporary upload directory on a background thread.
+    fn cleanup_staged(&mut self, uploaded: StagedFile) {
+        if uploaded.cleanup_dir.is_none() {
+            return;
+        }
+        self.cleanups.retain(|handle| !handle.is_finished());
+        let stager = Arc::clone(&self.stager);
+        self.cleanups.push(thread::spawn(move || {
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| stager.cleanup(&uploaded)));
+        }));
+    }
 }
 
 impl Drop for Core {
-    /// Closes the link here rather than aside, and waits for the links closing aside, so no link's
-    /// child outlives the session's last event, even after a panic. A copy still running keeps its
-    /// own ssh child until the copy ends, and a viewer runs for as long as the user looks.
+    /// Closes the link here rather than aside, and waits for the links closing aside and any
+    /// pending upload cleanups, so no link's child or remote temp dir outlives a clean shutdown.
     fn drop(&mut self) {
         if let Some(link) = self.link.take() {
             link.close();
         }
+        for staged in self.state.take_pending_cleanups() {
+            self.cleanup_staged(staged);
+        }
         for closing in self.closing.drain(..) {
             // A close that panicked has nothing left to report.
             let _ = closing.join();
+        }
+        for cleanup in self.cleanups.drain(..) {
+            let _ = cleanup.join();
         }
     }
 }
@@ -913,7 +1024,7 @@ mod tests {
 
     use super::*;
     use crate::imsg::types::Notification;
-    use crate::session::LinkState;
+    use crate::session::{LinkState, SendState};
     use crate::test_support::{FakeImsg, NoOpener, fixture};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -977,6 +1088,7 @@ mod tests {
             spawner: Arc::new(fake.clone()),
             fetcher: None,
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.path().to_owned(),
             cache_dir: dir.path().join("cache"),
             read_only: false,
@@ -1141,6 +1253,7 @@ mod tests {
             spawner: Arc::new(FakeImsg::new()),
             fetcher: None,
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.path().to_owned(),
             cache_dir: dir.path().join("cache"),
             read_only: false,
@@ -1231,6 +1344,7 @@ mod tests {
             spawner: Arc::new(FakeImsg::new()),
             fetcher: None,
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.path().to_owned(),
             cache_dir: dir.path().join("cache"),
             read_only: false,
@@ -1315,6 +1429,7 @@ mod tests {
             spawner: Arc::new(fake),
             fetcher: None,
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.path().to_owned(),
             cache_dir: dir.path().join("cache"),
             read_only: false,
@@ -1417,6 +1532,7 @@ mod tests {
             spawner: Arc::new(FakeImsg::new()),
             fetcher: Some(fetcher.clone()),
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.path().to_owned(),
             cache_dir: dir.path().join("cache"),
             read_only: false,
@@ -1537,6 +1653,7 @@ mod tests {
             spawner: Arc::new(fake.clone()),
             fetcher: None,
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.path().to_owned(),
             cache_dir: dir.path().join("cache"),
             read_only: false,
@@ -1635,6 +1752,7 @@ mod tests {
             spawner: Arc::new(fake),
             fetcher: None,
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.path().to_owned(),
             cache_dir: dir.path().join("cache"),
             read_only: false,
@@ -1695,5 +1813,220 @@ mod tests {
         for forbidden in ["+15555550199", "Secret synthetic hello", "M-500"] {
             assert!(!log_text.contains(forbidden), "{forbidden} in {log_text}");
         }
+    }
+
+    #[test]
+    fn session_send_attachment_stages_sends_cleans_up_and_redacts_log() {
+        use crate::test_support::FakeFileStager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("protocol.log");
+        let secret_file = dir.path().join("secret-photo.png");
+        fs::write(&secret_file, b"synthetic bytes").unwrap();
+
+        let fake = FakeImsg::new()
+            .reply("status", fixture("status-ready.json"))
+            .reply("watch.subscribe", json!({"subscription": 1}))
+            .reply("chats.list", fixture("chats.json"))
+            .reply("messages.history", fixture("history-direct.json"))
+            .reply("send", json!({"ok": true, "id": 900}));
+        let stager = FakeFileStager::new();
+        let options = SessionOptions {
+            spawner: Arc::new(fake.clone()),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            stager: Arc::new(stager.clone()),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: Some(ProtocolLog::open(&log_path).unwrap()),
+            timing: Timing {
+                tick: Duration::from_millis(5),
+                ..Timing::default()
+            },
+            previews: None,
+            cache: CacheConfig::default(),
+        };
+        let session = Arc::new(Session::open(options));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let reader = Arc::clone(&session);
+        thread::spawn(move || {
+            while let Some(ev) = reader.next_event() {
+                if ev_tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+        let recv = || ev_rx.recv_timeout(Duration::from_secs(2));
+        while let Ok(ev) = recv() {
+            if matches!(ev, Event::Chats(_)) {
+                break;
+            }
+        }
+        session.send(Action::OpenChat { chat_id: 1 });
+        while let Ok(ev) = recv() {
+            if matches!(ev, Event::Conversation(Some(_))) {
+                break;
+            }
+        }
+        session.send(Action::SendAttachment {
+            path: secret_file.clone(),
+            text: Some("secret caption text".to_owned()),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_sent = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match ev_rx.recv_timeout(left) {
+                Ok(Event::Conversation(Some(view)))
+                    if view
+                        .messages
+                        .iter()
+                        .any(|m| m.send_state == Some(SendState::Sent)) =>
+                {
+                    saw_sent = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        session.close();
+
+        assert!(saw_sent, "expected Sent state after staging + send");
+        assert_eq!(stager.staged_requests(), vec![secret_file]);
+        assert_eq!(stager.cleaned().len(), 1);
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(!log_text.contains("secret-photo.png"), "{log_text}");
+        assert!(!log_text.contains("secret caption text"), "{log_text}");
+        assert!(!log_text.contains("tapback-send."), "{log_text}");
+    }
+
+    #[test]
+    fn upload_concurrency_is_bounded_and_drains_queue() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TrackingStager {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            completed: AtomicUsize,
+        }
+
+        impl FileStager for TrackingStager {
+            fn stage(&self, local_path: &Path) -> io::Result<StagedFile> {
+                let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now_active, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(25));
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                let n = self.completed.fetch_add(1, Ordering::SeqCst) + 1;
+                let dir = format!("/tmp/tapback-send.trk{n}");
+                Ok(StagedFile {
+                    remote_path: format!(
+                        "{dir}/{}",
+                        local_path.file_name().unwrap().to_string_lossy()
+                    ),
+                    cleanup_dir: Some(dir),
+                })
+            }
+
+            fn cleanup(&self, _staged: &StagedFile) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stager = Arc::new(TrackingStager {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+        });
+        let options = SessionOptions {
+            spawner: Arc::new(FakeImsg::new()),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            stager: stager.clone(),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: None,
+            timing: Timing::default(),
+            previews: None,
+            cache: CacheConfig::default(),
+        };
+        let (inbox_tx, inbox) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        let mut core = Core::new(options, inbox_tx, events_tx);
+
+        let total = MAX_CONCURRENT_UPLOADS + 3;
+        for i in 0..total {
+            core.stage_upload(StageJob {
+                local: u64::try_from(i + 1).unwrap(),
+                path: PathBuf::from(format!("/synthetic/{i}.png")),
+            });
+        }
+        assert_eq!(core.uploads_in_flight, MAX_CONCURRENT_UPLOADS);
+        assert_eq!(core.upload_queue.len(), 3);
+
+        let mut finished = 0;
+        while finished < total {
+            let msg = inbox.recv_timeout(WAIT).expect("staged message");
+            if matches!(msg, Msg::Staged(_)) {
+                finished += 1;
+            }
+            core.receive(msg);
+        }
+        assert_eq!(core.uploads_in_flight, 0);
+        assert!(core.upload_queue.is_empty());
+        assert_eq!(stager.completed.load(Ordering::SeqCst), total);
+        assert!(stager.max_active.load(Ordering::SeqCst) <= MAX_CONCURRENT_UPLOADS);
+    }
+
+    #[test]
+    fn upload_finishing_after_session_closes_cleans_up_orphaned_temp_dir() {
+        use std::sync::Barrier;
+
+        use crate::test_support::FakeFileStager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let stager = FakeFileStager::new().barrier(Arc::clone(&barrier));
+        let options = SessionOptions {
+            spawner: Arc::new(FakeImsg::new()),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            stager: Arc::new(stager.clone()),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: None,
+            timing: Timing::default(),
+            previews: None,
+            cache: CacheConfig::default(),
+        };
+        let (inbox_tx, inbox_rx) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        let mut core = Core::new(options, inbox_tx, events_tx);
+
+        core.stage_upload(StageJob {
+            local: 1,
+            path: PathBuf::from("/synthetic/orphan.png"),
+        });
+        // Close the session's inbox before the worker completes staging.
+        drop(core);
+        drop(inbox_rx);
+        barrier.wait();
+
+        let deadline = Instant::now() + WAIT;
+        while stager.cleaned().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "orphaned staged file was not cleaned up"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stager.cleaned().len(), 1);
+        assert_eq!(
+            stager.cleaned()[0].cleanup_dir.as_deref(),
+            Some("/tmp/tapback-send.fake1")
+        );
     }
 }

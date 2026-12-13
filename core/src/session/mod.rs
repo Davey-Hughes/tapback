@@ -10,6 +10,7 @@ mod seen;
 mod state;
 mod views;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -59,6 +60,13 @@ pub enum Action {
     /// later; in read-only mode it is dropped.
     SendText {
         text: String,
+    },
+    /// Send a local file (and optional caption text) to the open chat. When the session cannot
+    /// send now, the message shows in the chat as not sent and is never sent later; in read-only
+    /// mode it is dropped.
+    SendAttachment {
+        path: PathBuf,
+        text: Option<String>,
     },
     /// Open the attachment at `index` on a message.
     OpenAttachment {
@@ -174,6 +182,8 @@ pub enum Notice {
     SendBlocked,
     /// Contact names did not load, so chats show handles.
     ContactsUnavailable,
+    /// Staging or uploading an attachment failed before `send` ran.
+    UploadFailed,
 }
 
 /// The session's clocks. Tests shrink them to milliseconds.

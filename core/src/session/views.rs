@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 
 use crate::attach::AttachError;
+use crate::stage::StagedFile;
 
 /// One row of the chat list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +157,7 @@ pub enum PreviewState {
 /// How sending a message is going.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendState {
+    Uploading,
     Sending,
     Sent,
     NotSent,
@@ -224,4 +226,18 @@ pub(crate) struct PreviewOutcome {
     pub index: usize,
     /// The cached preview's path, or why conversion failed.
     pub result: Result<PathBuf, String>,
+}
+
+/// A local file for the runner to validate and stage on the Mac before `send` runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StageJob {
+    pub local: u64,
+    pub path: PathBuf,
+}
+
+/// How staging a local file for `send` ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StageOutcome {
+    pub local: u64,
+    pub result: Result<StagedFile, String>,
 }

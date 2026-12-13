@@ -1,6 +1,8 @@
 //! tapback, a terminal iMessage client, on the Mac or over SSH.
 
 mod app;
+mod attach_prompt;
+mod clipboard;
 mod compose;
 mod images;
 mod input;
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -45,6 +47,10 @@ use tapback_core::log::ProtocolLog;
 use tapback_core::session::{Event, Session, SessionOptions};
 
 use crate::app::App;
+use crate::attach_prompt::{StagedAttachment, inspect_attachment};
+use crate::clipboard::{
+    ClipboardError, ClipboardReader, SystemClipboardReader, save_clipboard_image,
+};
 use crate::images::{
     DecodeQueue, DecodeResult, DecodeWorklist, ImageBackend, ImageStore, RatatuiBackend,
 };
@@ -103,6 +109,10 @@ enum Input {
     /// reader nothing could quit.
     TerminalEnded(String),
     ImageDecoded(DecodeResult),
+    ClipboardRead {
+        chat_id: i64,
+        result: Result<StagedAttachment, ClipboardError>,
+    },
 }
 
 /// Why the loop stopped.
@@ -241,6 +251,7 @@ fn main() -> ExitCode {
         Ok(start) => start,
         Err(error) => return fail(&error, 2),
     };
+    let options_cache_dir = options.cache_dir.clone();
     let session = Arc::new(Session::open(options));
     let (mut terminal, mut frame_sync) =
         match open_terminal(app.mouse, app.images_enabled(), tmux_guard.restore_handle()) {
@@ -262,8 +273,14 @@ fn main() -> ExitCode {
             .generation_counter();
         spawn_image_worker(backend, generation, &to_window)
     });
+    let clipboard_jobs = ClipboardWorker::spawn(
+        Arc::new(SystemClipboardReader),
+        options_cache_dir,
+        &to_window,
+    );
     // The forwarders signal exit via `Event::Ended` or `Input::TerminalEnded`; `main` holds
-    // `image_jobs` until `run` returns so the decode worker stays alive across the loop.
+    // `image_jobs` and `clipboard_jobs` until `run` returns so the workers stay alive across the
+    // loop.
     drop(to_window);
     let ran = run(
         &mut terminal,
@@ -271,8 +288,10 @@ fn main() -> ExitCode {
         &inputs,
         &session,
         image_jobs.as_ref(),
+        Some(&clipboard_jobs),
         &mut frame_sync,
     );
+    drop(clipboard_jobs);
     drop(image_jobs);
     close_terminal();
     drop(tmux_guard);
@@ -567,6 +586,58 @@ fn image_worker(
     }
 }
 
+/// Background worker that reads clipboard images off the UI thread, saves them privately under
+/// `<cache_dir>/clipboard/`, and posts `Input::ClipboardRead` back to the window loop.
+struct ClipboardWorker {
+    tx: Sender<i64>,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl ClipboardWorker {
+    fn spawn(
+        reader: Arc<dyn ClipboardReader>,
+        cache_dir: PathBuf,
+        to_window: &Sender<Input>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<i64>();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&in_flight);
+        let to_loop = to_window.clone();
+        thread::spawn(move || {
+            while let Ok(chat_id) = rx.recv() {
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    let image = reader.read_image()?;
+                    let saved = save_clipboard_image(&cache_dir, &image)
+                        .map_err(|e| ClipboardError::Failed(e.to_string()))?;
+                    inspect_attachment(&saved).map_err(ClipboardError::Failed)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ClipboardError::Failed("clipboard reader panicked".into()))
+                });
+                worker_flag.store(false, Ordering::Release);
+                if to_loop
+                    .send(Input::ClipboardRead { chat_id, result })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Self { tx, in_flight }
+    }
+
+    fn request(&self, chat_id: i64) {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && self.tx.send(chat_id).is_err()
+        {
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Runs the window until the user quits, the session ends or the terminal can no longer be read,
 /// then closes the session and flushes final Kitty image deletions. Returns why tapback ends with
 /// an error: the reason the session gave when it ended on its own, or why the terminal cannot be
@@ -580,9 +651,18 @@ fn run<B: Backend>(
     inputs: &Receiver<Input>,
     session: &Session,
     image_jobs: Option<&DecodeWorklist>,
+    clipboard_jobs: Option<&ClipboardWorker>,
     frame_sync: &mut impl FrameSync<B>,
 ) -> Result<Option<String>, B::Error> {
-    let stopped = window(terminal, app, inputs, session, image_jobs, frame_sync);
+    let stopped = window(
+        terminal,
+        app,
+        inputs,
+        session,
+        image_jobs,
+        clipboard_jobs,
+        frame_sync,
+    );
     session.close();
     app.close_images();
     let _ = write_kitty_deletes(terminal.backend_mut(), app, frame_sync);
@@ -600,6 +680,7 @@ fn window<B: Backend>(
     inputs: &Receiver<Input>,
     session: &Session,
     image_jobs: Option<&DecodeWorklist>,
+    clipboard_jobs: Option<&ClipboardWorker>,
     frame_sync: &mut impl FrameSync<B>,
 ) -> Result<Stop, B::Error> {
     loop {
@@ -639,6 +720,11 @@ fn window<B: Backend>(
                     Feed::Stop(stop) => return Ok(stop),
                     Feed::Redraw => redraw = true,
                     Feed::NoRedraw => {}
+                }
+                if let Some(chat_id) = app.take_clipboard_request()
+                    && let Some(worker) = clipboard_jobs
+                {
+                    worker.request(chat_id);
                 }
             }
             let tick_actions = app.on_tick();
@@ -705,6 +791,10 @@ fn feed(app: &mut App, input: Input, session: &Session) -> Feed {
         }
         Input::TerminalEnded(why) => return Feed::Stop(Stop::Ended(Some(why))),
         Input::ImageDecoded(result) => app.on_image_decoded(result),
+        Input::ClipboardRead { chat_id, result } => {
+            app.on_clipboard_read(chat_id, result);
+            true
+        }
     };
     if app.should_quit() {
         Feed::Stop(Stop::Quit)
@@ -750,6 +840,7 @@ mod tests {
     use tapback_core::config::CacheConfig;
     use tapback_core::imsg::child::{ChildIo, Spawner};
     use tapback_core::session::{MessageKey, PreviewOptions, Timing};
+    use tapback_core::stage::LocalFileStager;
     use tapback_core::test_support::{FakeConverter, FakeImsg, NoOpener, fixture};
 
     use super::*;
@@ -765,6 +856,7 @@ mod tests {
             spawner,
             fetcher: None,
             opener: Arc::new(NoOpener),
+            stager: Arc::new(LocalFileStager),
             state_dir: dir.to_owned(),
             cache_dir: dir.join("cache"),
             read_only: false,
@@ -848,6 +940,7 @@ mod tests {
             app,
             &inputs,
             session,
+            None,
             None,
             &mut WriterFrameSync(&mut sink),
         )
@@ -960,6 +1053,7 @@ mod tests {
             &mut app(),
             &inputs,
             &session,
+            None,
             None,
             &mut WriterFrameSync(&mut sink),
         )
@@ -1119,6 +1213,7 @@ mod tests {
             &mut app(),
             &inputs,
             &session,
+            None,
             None,
             &mut WriterFrameSync(&mut sink),
         )
@@ -1666,6 +1761,7 @@ mod tests {
             &inputs,
             &session,
             Some(&image_jobs),
+            None,
             &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();
@@ -2116,6 +2212,7 @@ mod tests {
             &inputs,
             &session,
             Some(&worklist),
+            None,
             &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();
@@ -2423,6 +2520,7 @@ mod tests {
             &inputs,
             &session,
             Some(&worklist),
+            None,
             &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();
@@ -2546,6 +2644,7 @@ mod tests {
             &inputs,
             &session,
             Some(&image_jobs),
+            None,
             &mut WriterFrameSync(&mut delete_sink),
         )
         .unwrap();
@@ -2657,5 +2756,60 @@ mod tests {
             1,
             "{history_chat_ids:?}"
         );
+    }
+
+    #[test]
+    fn clipboard_worker_reads_and_stages_off_ui_thread() {
+        use std::collections::VecDeque;
+
+        use crate::clipboard::ClipboardImage;
+
+        struct FakeClipboard {
+            results: Mutex<VecDeque<Result<ClipboardImage, ClipboardError>>>,
+        }
+
+        impl ClipboardReader for FakeClipboard {
+            fn read_image(&self) -> Result<ClipboardImage, ClipboardError> {
+                self.results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Err(ClipboardError::Empty))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Arc::new(FakeClipboard {
+            results: Mutex::new(VecDeque::from([
+                Ok(ClipboardImage {
+                    bytes: b"\x89PNG\r\n\x1a\nsynthetic".to_vec(),
+                    ext: "png",
+                }),
+                Err(ClipboardError::Empty),
+            ])),
+        });
+        let (tx, rx) = mpsc::channel();
+        let worker = ClipboardWorker::spawn(reader, dir.path().to_path_buf(), &tx);
+
+        worker.request(1);
+        match rx.recv_timeout(WAIT).unwrap() {
+            Input::ClipboardRead {
+                chat_id: 1,
+                result: Ok(staged),
+            } => {
+                assert!(staged.path.starts_with(dir.path().join("clipboard")));
+                assert_eq!(staged.bytes, 17);
+            }
+            _ => panic!("expected Ok clipboard read for chat 1"),
+        }
+
+        worker.request(2);
+        match rx.recv_timeout(WAIT).unwrap() {
+            Input::ClipboardRead {
+                chat_id: 2,
+                result: Err(ClipboardError::Empty),
+            } => {}
+            _ => panic!("expected Empty clipboard read for chat 2"),
+        }
     }
 }

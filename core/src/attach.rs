@@ -200,7 +200,7 @@ fn copy_from_with_timeouts(
     check_exit(status, detail)
 }
 
-fn wait_bounded(child: &mut Child, within: Duration) -> io::Result<ExitStatus> {
+pub(crate) fn wait_bounded(child: &mut Child, within: Duration) -> io::Result<ExitStatus> {
     let deadline = Instant::now() + within;
     loop {
         if let Some(status) = child.try_wait()? {

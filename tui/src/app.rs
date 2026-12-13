@@ -1,6 +1,6 @@
 //! The window's state: what the session last said, and where the user is in it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,8 @@ use tapback_core::session::{
     ReplyView, SearchHitView, handles_match,
 };
 
+use crate::attach_prompt::StagedAttachment;
+use crate::clipboard::ClipboardError;
 use crate::compose::Draft;
 use crate::images::{DecodeJob, DecodeOutcome, DecodeResult, ImageStore};
 use crate::state::UiState;
@@ -61,6 +63,9 @@ pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Maximum number of visible non-open chats sent to the session's idle prefetch scheduler.
 pub(crate) const PREFETCH_CHAT_LIMIT: usize = 8;
+
+/// Maximum number of local sent attachment paths remembered for `e` retry after failure.
+const MAX_SENT_ATTACHMENT_HISTORY: usize = 64;
 
 /// What selecting a row in the unified Search overlay opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +117,8 @@ pub struct Areas {
     pub new_chat_overlay: Option<Rect>,
     /// Each selectable row rendered inside the New Chat overlay, with its target.
     pub new_chat_rows: Vec<(Rect, NewChatTarget)>,
+    /// Bounds of the Attach file modal while open, for click-outside dismissal.
+    pub attach_overlay: Option<Rect>,
 }
 
 /// New Chat modal overlay state (`Ctrl-T` anywhere, `c` outside compose).
@@ -124,6 +131,15 @@ pub(crate) struct NewChatState {
     /// First display row shown inside the overlay's scrollable list viewport.
     pub offset: usize,
     /// Inline validation message shown when the user confirms an invalid handle.
+    pub error: Option<String>,
+}
+
+/// Attach file modal state (`Ctrl-A` anywhere or `A` outside compose when `can_send`).
+#[derive(Debug, Default)]
+pub(crate) struct AttachPromptState {
+    pub open: bool,
+    pub input: Draft,
+    pub candidates: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -156,6 +172,7 @@ pub enum ActivityState {
     Attachment(AttachmentState),
     PreviewFailed(String),
     ChatUnavailable,
+    Notice(String),
 }
 
 /// How opening one attachment or loading a preview is going, for the status line.
@@ -277,6 +294,19 @@ pub struct App {
     pub(crate) pending_jump_to_latest: Option<i64>,
     /// Last prefetch target list emitted after draw, used to suppress duplicate actions.
     pub(crate) last_prefetch_targets: Vec<i64>,
+    /// Attach file path prompt modal.
+    pub(crate) attach_prompt: AttachPromptState,
+    /// Per-chat staged attachment shown as a chip above the compose input.
+    pub(crate) staged_attachments: HashMap<i64, StagedAttachment>,
+    /// Chat id awaiting an off-UI-thread clipboard image read, taken by the main event loop.
+    pub(crate) pending_clipboard_chat: Option<i64>,
+    /// Outgoing attachments sent by the window, matched to `MessageKey::Local` ids once the
+    /// session echoes the pending row so `e` can re-stage a failed send.
+    pub(crate) pending_sent_attachments: VecDeque<(i64, String, PathBuf)>,
+    /// Local send id -> original local file path for `e` retry after `NotSent`/`MaybeSent`.
+    pub(crate) sent_attachment_paths: HashMap<u64, PathBuf>,
+    /// Home directory used for `~` expansion in the Attach file modal.
+    pub(crate) home_dir: Option<PathBuf>,
     pub(crate) quit: bool,
 }
 
@@ -342,7 +372,115 @@ impl App {
             pending_recenter: None,
             pending_jump_to_latest: None,
             last_prefetch_targets: Vec::new(),
+            attach_prompt: AttachPromptState::default(),
+            staged_attachments: HashMap::new(),
+            pending_clipboard_chat: None,
+            pending_sent_attachments: VecDeque::new(),
+            sent_attachment_paths: HashMap::new(),
+            home_dir: std::env::var_os("HOME").map(PathBuf::from),
             quit: false,
+        }
+    }
+
+    /// Takes a pending clipboard read request for the main loop to run off the UI thread.
+    pub fn take_clipboard_request(&mut self) -> Option<i64> {
+        self.pending_clipboard_chat.take()
+    }
+
+    /// Applies the result of a background clipboard image capture.
+    pub fn on_clipboard_read(
+        &mut self,
+        chat_id: i64,
+        result: Result<StagedAttachment, ClipboardError>,
+    ) {
+        match result {
+            Ok(staged) => {
+                self.staged_attachments.insert(chat_id, staged);
+                if matches!(
+                    self.activity.as_ref().map(|a| &a.state),
+                    Some(ActivityState::Notice(_))
+                ) {
+                    self.activity = None;
+                }
+                if self.opened == Some(chat_id)
+                    && !self.read_only
+                    && self
+                        .conversation
+                        .as_ref()
+                        .map_or(self.link == LinkState::Connected, |c| c.can_send)
+                {
+                    self.focus = Focus::Compose;
+                    self.vim_mode = VimMode::Insert;
+                    self.clear_vim_pending();
+                    self.insert_undo_saved = false;
+                }
+            }
+            Err(err) => {
+                self.set_notice_activity(err.to_string());
+            }
+        }
+    }
+
+    /// Records a transient user-facing status notice in the status bar activity slot.
+    pub(crate) fn set_notice_activity(&mut self, message: impl Into<String>) {
+        self.activity = Some(Activity {
+            message_id: 0,
+            index: 0,
+            name: String::new(),
+            state: ActivityState::Notice(message.into()),
+        });
+    }
+
+    /// The staged attachment for the open sendable chat, if any.
+    #[must_use]
+    pub(crate) fn active_staged_attachment(&self) -> Option<&StagedAttachment> {
+        let conv = self.conversation.as_ref().filter(|c| c.can_send)?;
+        self.staged_attachments.get(&conv.chat_id)
+    }
+
+    /// Remembers a newly dispatched attachment send so it can be paired with its `MessageKey::Local`
+    /// row when the session echoes it back.
+    pub(crate) fn record_pending_sent_attachment(
+        &mut self,
+        chat_id: i64,
+        name: String,
+        path: PathBuf,
+    ) {
+        while self.pending_sent_attachments.len() >= MAX_SENT_ATTACHMENT_HISTORY {
+            self.pending_sent_attachments.pop_front();
+        }
+        self.pending_sent_attachments
+            .push_back((chat_id, name, path));
+    }
+
+    fn match_local_sent_attachments(&mut self) {
+        let Some(conv) = &self.conversation else {
+            return;
+        };
+        let chat_id = conv.chat_id;
+        for msg in &conv.messages {
+            let MessageKey::Local(local) = msg.key else {
+                continue;
+            };
+            let Some(first) = msg.attachments.first() else {
+                continue;
+            };
+            if self.sent_attachment_paths.contains_key(&local) {
+                continue;
+            }
+            if let Some(pos) = self
+                .pending_sent_attachments
+                .iter()
+                .position(|(cid, name, _)| *cid == chat_id && name == &first.name)
+                && let Some((_, _, path)) = self.pending_sent_attachments.remove(pos)
+            {
+                if self.sent_attachment_paths.len() >= MAX_SENT_ATTACHMENT_HISTORY
+                    && let Some(&oldest) = self.sent_attachment_paths.keys().min()
+                {
+                    self.sent_attachment_paths.remove(&oldest);
+                }
+                self.sent_attachment_paths.insert(local, path);
+            }
         }
     }
 
@@ -912,29 +1050,10 @@ impl App {
             }
         }
         self.conversation = next;
-        if let Some(conv) = &self.conversation {
-            let transitioned_from = self
-                .direct
-                .take()
-                .map(|d| d.to)
-                .or_else(|| self.pending_direct_to.take());
-            if transitioned_from.is_some() || self.opened.is_none() {
-                self.opened = Some(conv.chat_id);
-                if let Some(pos) = self
-                    .visible_chats()
-                    .iter()
-                    .position(|chat| chat.id == conv.chat_id)
-                {
-                    self.chat_cursor = pos;
-                }
-            }
-            if let Some(to) = transitioned_from
-                && let Some(draft) = self.direct_drafts.remove(&to)
-                && !draft.text().is_empty()
-            {
-                self.drafts.entry(conv.chat_id).or_insert(draft);
-            }
+        if let Some(chat_id) = self.conversation.as_ref().map(|conv| conv.chat_id) {
+            self.sync_direct_transition(chat_id);
         }
+        self.match_local_sent_attachments();
         self.apply_pending_search_jump();
         if let Some((chat_id, key)) = self.pending_recenter
             && let Some(conversation) = &self.conversation
@@ -958,6 +1077,30 @@ impl App {
             for ((message_id, index), reason) in failures {
                 self.set_preview_failed(message_id, index, reason);
             }
+        }
+    }
+
+    fn sync_direct_transition(&mut self, chat_id: i64) {
+        let transitioned_from = self
+            .direct
+            .take()
+            .map(|d| d.to)
+            .or_else(|| self.pending_direct_to.take());
+        if transitioned_from.is_some() || self.opened.is_none() {
+            self.opened = Some(chat_id);
+            if let Some(pos) = self
+                .visible_chats()
+                .iter()
+                .position(|chat| chat.id == chat_id)
+            {
+                self.chat_cursor = pos;
+            }
+        }
+        if let Some(to) = transitioned_from
+            && let Some(draft) = self.direct_drafts.remove(&to)
+            && !draft.text().is_empty()
+        {
+            self.drafts.entry(chat_id).or_insert(draft);
         }
     }
 

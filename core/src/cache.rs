@@ -37,9 +37,10 @@ struct CachedFile {
 }
 
 /// Removes stale `.part` files, expired files, oldest files above the size cap, and empty
-/// subdirectories under `<cache_dir>/attachments/` and `<cache_dir>/previews/`.
+/// subdirectories under `<cache_dir>/attachments/`, `<cache_dir>/previews/`, and
+/// `<cache_dir>/clipboard/`.
 ///
-/// Symlinks and files outside those two folders are never touched, and I/O errors are ignored
+/// Symlinks and files outside those folders are never touched, and I/O errors are ignored
 /// without logging file names.
 pub fn prune(cache_dir: &Path, config: &CacheConfig, now: SystemTime) -> PruneReport {
     let mut report = PruneReport::default();
@@ -52,6 +53,7 @@ pub fn prune(cache_dir: &Path, config: &CacheConfig, now: SystemTime) -> PruneRe
         &mut attachment_subdirs,
     );
     collect_dir_files(&cache_dir.join("previews"), &mut files);
+    collect_dir_files(&cache_dir.join("clipboard"), &mut files);
 
     // Step 1: sweep stale `.part` files; fresh `.part` files stay untouched and out of steps 2-3.
     let mut finished = Vec::with_capacity(files.len());
@@ -427,5 +429,43 @@ mod tests {
             assert_eq!(sym_report, PruneReport::default());
             assert!(outside.join("keep.jpg").exists());
         }
+    }
+
+    #[test]
+    fn prune_sweeps_expired_and_evicts_oldest_files_in_clipboard_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let now = SystemTime::now();
+
+        let stale_part = cache.join("clipboard/.clipboard-1-0.png.1.0.part");
+        let expired = cache.join("clipboard/clipboard-old.png");
+        let older = cache.join("clipboard/clipboard-older.png");
+        let newer = cache.join("clipboard/clipboard-newer.png");
+        let size = 600 * 1024;
+
+        write_sized_file(&stale_part, 128, now - 2 * DAY);
+        write_sized_file(&expired, 128, now - 31 * DAY);
+        write_sized_file(&older, size, now - Duration::from_secs(200));
+        write_sized_file(&newer, size, now - Duration::from_secs(100));
+
+        let config = CacheConfig {
+            max_age_days: 30,
+            max_mb: 1,
+        };
+        let report = prune(cache, &config, now);
+        assert_eq!(
+            report,
+            PruneReport {
+                part_removed: 1,
+                expired_removed: 1,
+                evicted_removed: 1,
+                dirs_removed: 0,
+            }
+        );
+        assert!(!stale_part.exists());
+        assert!(!expired.exists());
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert!(cache.join("clipboard").is_dir());
     }
 }

@@ -10,5 +10,6 @@ pub mod imsg;
 pub mod log;
 pub mod preview;
 pub mod session;
+pub mod stage;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

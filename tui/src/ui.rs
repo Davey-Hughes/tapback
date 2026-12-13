@@ -58,7 +58,8 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     ])
     .areas(main);
     let compose = compose_text(app, right.width.saturating_sub(4));
-    let compose_height = to_u16(compose.rows.len().clamp(1, COMPOSE_ROWS) + 2);
+    let chip_rows = usize::from(app.active_staged_attachment().is_some());
+    let compose_height = to_u16(compose.rows.len().clamp(1, COMPOSE_ROWS) + chip_rows + 2);
     let [messages, compose_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(compose_height)]).areas(right);
     app.areas = Areas {
@@ -75,11 +76,13 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         draw_search(app, frame, frame.area());
     } else if app.new_chat.open {
         draw_new_chat(app, frame, frame.area());
+    } else if app.attach_prompt.open {
+        draw_attach_prompt(app, frame, frame.area());
     }
 }
 
 fn modal_open(app: &App) -> bool {
-    app.search.open || app.new_chat.open
+    app.search.open || app.new_chat.open || app.attach_prompt.open
 }
 
 /// The chat list's width: three tenths of the window, at least 24 cells or half a narrow window,
@@ -1341,8 +1344,34 @@ fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let height = usize::from(inner.height);
-    if height == 0 || inner.width == 0 {
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let text_inner = if let Some(staged) = app.active_staged_attachment() {
+        let kind = match staged.kind {
+            AttachmentKind::Photo => "photo",
+            AttachmentKind::File | AttachmentKind::Missing => "file",
+        };
+        let chip = format!(
+            "[{kind} {} · {}] · Ctrl-X remove",
+            one_line(&staged.name),
+            size(staged.bytes),
+        );
+        let chip_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::DIM);
+        frame.render_widget(
+            Line::styled(cut(&chip, usize::from(inner.width)), chip_style),
+            row(inner, 0),
+        );
+        Rect {
+            y: inner.y + 1,
+            height: inner.height.saturating_sub(1),
+            ..inner
+        }
+    } else {
+        inner
+    };
+    let height = usize::from(text_inner.height);
+    if height == 0 {
         return;
     }
     // A draft taller than the box shows the rows that end at the cursor's.
@@ -1355,13 +1384,101 @@ fn draw_compose(app: &App, frame: &mut Frame, area: Rect, compose: Compose) {
         .take(height)
         .enumerate()
     {
-        frame.render_widget(line, row(inner, offset));
+        frame.render_widget(line, row(text_inner, offset));
     }
     if focused && let Some((cursor_row, column)) = compose.cursor {
         // A cursor after a full row's last cell would land on the border: it stays on that cell.
-        let x = inner.x + column.min(inner.width - 1);
-        let y = inner.y + to_u16(cursor_row - first);
+        let x = text_inner.x + column.min(text_inner.width - 1);
+        let y = text_inner.y + to_u16(cursor_row - first);
         frame.set_cursor_position(Position::new(x, y));
+    }
+}
+
+/// Centered rect for the Attach file modal, sized to fit its input, optional error, and up to 8
+/// Tab-completion candidates while clamping safely on tiny screens.
+fn attach_overlay_area(screen: Rect, candidate_rows: usize, has_error: bool) -> Rect {
+    let width = (screen.width.saturating_mul(3) / 4)
+        .clamp(40, 76)
+        .min(screen.width);
+    let extra_candidates = if candidate_rows > 0 {
+        1 + candidate_rows
+    } else {
+        0
+    };
+    let desired_inner = 1 + usize::from(has_error) + extra_candidates;
+    let height = to_u16(desired_inner.max(3) + 2).min(screen.height);
+    let x = screen.x + screen.width.saturating_sub(width) / 2;
+    let y = screen.y + screen.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
+}
+
+fn draw_attach_prompt(app: &mut App, frame: &mut Frame, area: Rect) {
+    let candidate_rows = app.attach_prompt.candidates.len().min(8);
+    let has_error = app.attach_prompt.error.is_some();
+    let popup = attach_overlay_area(area, candidate_rows, has_error);
+    app.areas.attach_overlay = Some(popup);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, popup);
+    let title = if popup.width >= 66 {
+        " Attach file (Tab: complete · Ctrl-V: clipboard · Enter: attach) "
+    } else {
+        " Attach file "
+    };
+    let block = pane(Some(title.to_owned()), true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    if let Some(pos) = draw_search_input(
+        frame,
+        row(inner, 0),
+        "Path: ",
+        &app.attach_prompt.input,
+        "~/path/to/file or drop file here",
+    ) {
+        frame.set_cursor_position(pos);
+    }
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let mut next_row = 1usize;
+    if let Some(err) = &app.attach_prompt.error
+        && next_row < height
+    {
+        frame.render_widget(
+            Line::styled(cut(&one_line(err), width), BAD),
+            row(inner, next_row),
+        );
+        next_row += 1;
+    }
+    if !app.attach_prompt.candidates.is_empty() && next_row < height {
+        if height - next_row > 1 {
+            frame.render_widget(Line::styled("─".repeat(width), HINT), row(inner, next_row));
+            next_row += 1;
+        }
+        for candidate in app.attach_prompt.candidates.iter().take(8) {
+            if next_row >= height {
+                break;
+            }
+            frame.render_widget(
+                Line::styled(cut(&format!("  {}", one_line(candidate)), width), HINT),
+                row(inner, next_row),
+            );
+            next_row += 1;
+        }
+    } else if !has_error && next_row + 1 < height {
+        frame.render_widget(
+            Line::styled(
+                cut(
+                    "Tab: complete · Ctrl-V: clipboard image · Esc: cancel",
+                    width,
+                ),
+                HINT,
+            ),
+            row(inner, next_row + 1),
+        );
     }
 }
 
@@ -1935,6 +2052,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     let pressing = [
         Notice::DatabaseUnavailable,
         Notice::SendBlocked,
+        Notice::UploadFailed,
         Notice::ContactsUnavailable,
     ]
     .into_iter()
@@ -2039,6 +2157,7 @@ fn notice_text(notice: Notice) -> &'static str {
         Notice::DatabaseUnavailable => "database unreadable (Full Disk Access?)",
         Notice::SendBlocked => "send lane blocked; restarting the link",
         Notice::ContactsUnavailable => "contact names did not load; showing handles",
+        Notice::UploadFailed => "attachment upload failed",
     }
 }
 
@@ -2062,6 +2181,7 @@ fn activity_text(activity: &Activity) -> String {
         ActivityState::Attachment(AttachmentState::Failed(error)) => format!("{name}: {error}"),
         ActivityState::PreviewFailed(reason) => format!("{name}: {}", one_line(reason)),
         ActivityState::ChatUnavailable => "couldn't open chat".to_owned(),
+        ActivityState::Notice(msg) => one_line(msg),
     }
 }
 
@@ -2412,6 +2532,7 @@ mod tests {
                 Notice::SendBlocked,
                 "send lane blocked; restarting the link",
             ),
+            (Notice::UploadFailed, "attachment upload failed"),
             (
                 Notice::ContactsUnavailable,
                 "contact names did not load; showing handles",
@@ -4705,5 +4826,90 @@ mod tests {
             "{pane_lines:#?}"
         );
         assert_eq!(app.areas.message_rows.len(), 2);
+    }
+
+    #[test]
+    fn renders_compose_with_staged_attachment_chip_and_narrow_width() {
+        use crate::attach_prompt::StagedAttachment;
+
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        app.on_session(Event::Chats(vec![chat(1, "Alex Example")]));
+        app.opened = Some(1);
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![message(1, "hello")],
+        ))));
+        app.focus = Focus::Compose;
+
+        // Baseline compose height without staged attachment.
+        draw(&mut app, 80, 24);
+        let base_height = app.areas.compose.height;
+
+        // Stage a photo attachment: compose grows by 1 row and shows the chip on row 0.
+        app.staged_attachments.insert(
+            1,
+            StagedAttachment {
+                path: PathBuf::from("/synthetic/screenshot.png"),
+                name: "screenshot.png".to_owned(),
+                bytes: 1_200_000,
+                kind: AttachmentKind::Photo,
+            },
+        );
+        let mut term = draw(&mut app, 80, 24);
+        assert_eq!(app.areas.compose.height, base_height + 1);
+        let compose_lines = inside(&term, app.areas.compose);
+        assert!(
+            compose_lines[0].contains("[photo screenshot.png · 1.2 MB] · Ctrl-X remove"),
+            "{compose_lines:#?}"
+        );
+        let cursor_empty = term.get_cursor_position().unwrap();
+        assert_eq!(cursor_empty.y, app.areas.compose.y + 2);
+
+        // With multiline draft, cursor sits on the draft row below the chip.
+        app.drafts.insert(1, Draft::with_text("line1\nline2", 11));
+        let mut term2 = draw(&mut app, 80, 24);
+        assert_eq!(app.areas.compose.height, base_height + 2);
+        let cursor_multi = term2.get_cursor_position().unwrap();
+        assert_eq!(cursor_multi.y, app.areas.compose.y + 3);
+
+        // Narrow and tiny terminals render safely without panicking.
+        for (w, h) in [(12, 6), (4, 4), (20, 4)] {
+            draw(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn renders_attach_file_modal_with_completions_and_error() {
+        let mut app = app();
+        app.on_session(Event::Link(LinkState::Connected));
+        app.on_session(Event::Chats(vec![chat(1, "Alex Example")]));
+        app.opened = Some(1);
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![message(1, "hello")],
+        ))));
+        app.attach_prompt.open = true;
+        app.attach_prompt.input = Draft::with_text("~/Pictures/a", 12);
+        app.attach_prompt.candidates = vec!["alpha.png".to_owned(), "assets/".to_owned()];
+        app.attach_prompt.error = Some("file not found".to_owned());
+
+        let term = draw(&mut app, 80, 24);
+        let overlay = app
+            .areas
+            .attach_overlay
+            .expect("attach overlay rect recorded");
+        let lines = screen(&term).join("\n");
+        assert!(lines.contains("Attach file"), "{lines}");
+        assert!(lines.contains("~/Pictures/a"), "{lines}");
+        assert!(lines.contains("file not found"), "{lines}");
+        assert!(lines.contains("alpha.png"), "{lines}");
+        assert!(lines.contains("assets/"), "{lines}");
+        assert!(overlay.width > 0 && overlay.height > 0);
+
+        // Tiny terminals render safely without panicking.
+        for (w, h) in [(12, 6), (4, 4)] {
+            draw(&mut app, w, h);
+        }
     }
 }

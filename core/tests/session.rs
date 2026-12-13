@@ -19,6 +19,7 @@ use tapback_core::session::{
     MessageKey, Notice, PreviewOptions, PreviewState, SeenMap, SendState, Session, SessionOptions,
     Timing,
 };
+use tapback_core::stage::LocalFileStager;
 use tapback_core::test_support::{FakeConverter, FakeImsg, NoOpener, RecordingOpener, fixture};
 
 /// How long a test waits for an event before it fails. Far past what any step takes, so only a
@@ -56,6 +57,7 @@ fn options(spawner: Arc<dyn Spawner>, state_dir: &Path) -> SessionOptions {
         spawner,
         fetcher: None,
         opener: Arc::new(NoOpener),
+        stager: Arc::new(LocalFileStager),
         state_dir: state_dir.to_owned(),
         cache_dir: state_dir.join("cache"),
         read_only: false,
