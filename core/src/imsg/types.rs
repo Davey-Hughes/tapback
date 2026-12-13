@@ -174,6 +174,44 @@ pub struct SendResult {
     pub guid: Option<String>,
 }
 
+/// The `message.send_status` result; `status_fields` is absent when the row is not yet indexed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SendStatusResult {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub guid: Option<String>,
+    #[serde(default)]
+    pub send_state: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub delivered_at: Option<Timestamp>,
+    #[serde(default)]
+    pub status_fields: Option<SendStatusFields>,
+}
+
+/// Delivery and read flags from the Mac's message row inside `message.send_status`.
+// The flags mirror imsg's wire fields directly; grouping them would obscure the protocol mapping.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct SendStatusFields {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub is_sent: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub is_delivered: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub is_finished: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub error: i64,
+    #[serde(default)]
+    pub date_delivered: Option<Timestamp>,
+    #[serde(default)]
+    pub date_read: Option<Timestamp>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub was_downgraded: bool,
+}
+
 /// A JSON-RPC error object. `data` is a string for ordinary errors and an object for delivery
 /// failures.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -524,5 +562,82 @@ mod tests {
         assert_eq!(status.methods, Vec::<String>::new());
         assert_eq!(status.database, DatabaseStatus::default());
         assert_eq!(status.contacts, ContactsStatus::default());
+    }
+
+    #[test]
+    fn send_status_parses_delivered_read_sms_failed_and_missing_row() {
+        let read: SendStatusResult = serde_json::from_str(
+            r#"{
+                "ok": true, "guid": "MSG-0001", "send_state": "delivered", "service": "iMessage",
+                "checked_at": "2026-12-12T12:05:00Z", "delivered_at": "2026-12-12T12:00:05Z",
+                "future_extra": 42,
+                "status_fields": {
+                    "is_sent": true, "is_delivered": true, "is_finished": true,
+                    "is_delayed": false, "is_prepared": false, "is_pending_satellite_send": false,
+                    "error": 0, "date_delivered": "2026-12-12T12:00:05Z",
+                    "date_read": "2026-12-12T12:01:00Z", "was_downgraded": false
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(read.ok);
+        assert_eq!(read.guid.as_deref(), Some("MSG-0001"));
+        assert_eq!(read.send_state.as_deref(), Some("delivered"));
+        assert_eq!(read.service.as_deref(), Some("iMessage"));
+        assert_eq!(
+            read.delivered_at,
+            Some("2026-12-12T12:00:05Z".parse().unwrap())
+        );
+        let fields = read.status_fields.expect("status_fields");
+        assert!(fields.is_sent && fields.is_delivered && fields.is_finished);
+        assert_eq!(fields.error, 0);
+        assert_eq!(
+            fields.date_delivered,
+            Some("2026-12-12T12:00:05Z".parse().unwrap())
+        );
+        assert_eq!(
+            fields.date_read,
+            Some("2026-12-12T12:01:00Z".parse().unwrap())
+        );
+        assert!(!fields.was_downgraded);
+
+        let sms: SendStatusResult = serde_json::from_str(
+            r#"{"ok": true, "guid": "MSG-0002", "send_state": "sent", "service": "SMS",
+                "status_fields": {"is_sent": true, "is_delivered": false, "is_finished": true,
+                "error": 0, "date_delivered": null, "date_read": null, "was_downgraded": true}}"#,
+        )
+        .unwrap();
+        assert!(sms.status_fields.as_ref().unwrap().was_downgraded);
+
+        let failed: SendStatusResult = serde_json::from_str(
+            r#"{"ok": true, "guid": "MSG-0003", "send_state": "failed", "service": "iMessage",
+                "status_fields": {"is_sent": false, "is_delivered": false, "is_finished": true, "error": 22}}"#,
+        )
+        .unwrap();
+        assert_eq!(failed.send_state.as_deref(), Some("failed"));
+        assert_eq!(failed.status_fields.as_ref().unwrap().error, 22);
+
+        let missing: SendStatusResult = serde_json::from_str(
+            r#"{"ok": true, "guid": "MSG-1", "send_state": "pending", "service": null,
+                "checked_at": "2026-12-12T00:00:00Z", "status_fields": null}"#,
+        )
+        .unwrap();
+        assert!(missing.ok);
+        assert_eq!(missing.send_state.as_deref(), Some("pending"));
+        assert_eq!(missing.service, None);
+        assert_eq!(missing.status_fields, None);
+
+        let nulls: SendStatusResult = serde_json::from_str(
+            r#"{"ok": null, "status_fields": {"is_sent": null, "is_delivered": null,
+                "is_finished": null, "error": null, "date_delivered": null,
+                "date_read": null, "was_downgraded": null}}"#,
+        )
+        .unwrap();
+        assert!(!nulls.ok);
+        let nf = nulls.status_fields.expect("null status_fields object");
+        assert!(!nf.is_sent && !nf.is_delivered && !nf.is_finished && !nf.was_downgraded);
+        assert_eq!(nf.error, 0);
+        assert_eq!(nf.date_delivered, None);
+        assert_eq!(nf.date_read, None);
     }
 }

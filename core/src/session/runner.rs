@@ -1489,4 +1489,106 @@ mod tests {
             "pruner thread must finish before StopOnDrop returns"
         );
     }
+
+    #[test]
+    fn send_status_emits_delivery_and_read_events_without_logging_guid() {
+        use crate::session::DeliveryStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("protocol.log");
+        let mut status = fixture("status-ready.json");
+        status["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::from("message.send_status"));
+
+        let now = Timestamp::now();
+        let read_ts: Timestamp = "2026-12-12T12:01:00Z".parse().unwrap();
+        let secret_guid = "SECRET-MSG-GUID-5550199";
+        let fake = FakeImsg::new()
+            .reply("status", status)
+            .reply("watch.subscribe", json!({"subscription": 1}))
+            .reply("chats.list", fixture("chats.json"))
+            .reply(
+                "messages.history",
+                json!({"messages": [{
+                    "id": 42, "chat_id": 1, "guid": secret_guid, "is_from_me": true,
+                    "text": "hello there", "created_at": now.to_string(),
+                    "attachments": [], "reactions": [],
+                }]}),
+            )
+            .reply_once(
+                "message.send_status",
+                json!({
+                    "ok": true, "guid": secret_guid, "send_state": "delivered",
+                    "delivered_at": "2026-12-12T12:00:05Z",
+                    "status_fields": {"is_sent": true, "is_delivered": true, "error": 0}
+                }),
+            )
+            .reply(
+                "message.send_status",
+                json!({
+                    "ok": true, "guid": secret_guid, "send_state": "delivered",
+                    "status_fields": {"is_delivered": true, "error": 0, "date_read": read_ts.to_string()}
+                }),
+            );
+
+        let session = Session::open(SessionOptions {
+            spawner: Arc::new(fake.clone()),
+            fetcher: None,
+            opener: Arc::new(NoOpener),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().join("cache"),
+            read_only: false,
+            log: Some(ProtocolLog::open(&log_path).unwrap()),
+            timing: Timing {
+                tick: Duration::from_millis(5),
+                send_status_fast: Duration::from_millis(20),
+                send_status_slow: Duration::from_millis(60),
+                chats_refresh: Duration::from_secs(600),
+                prune_interval: Duration::from_secs(600),
+                ..Timing::default()
+            },
+            previews: None,
+            cache: CacheConfig::default(),
+        });
+
+        let (mut connected, mut listed) = (false, false);
+        while !(connected && listed) {
+            match session.next_event().expect("startup event") {
+                Event::Link(LinkState::Connected) => connected = true,
+                Event::Chats(_) => listed = true,
+                _ => {}
+            }
+        }
+        session.send(Action::OpenChat { chat_id: 1 });
+
+        let (mut saw_delivered, mut saw_read) = (false, false);
+        let deadline = Instant::now() + WAIT;
+        while !(saw_delivered && saw_read) {
+            assert!(Instant::now() < deadline, "timed out waiting for status");
+            if let Event::Conversation(Some(conv)) = session.next_event().expect("conv event")
+                && let Some(msg) = conv.messages.first()
+            {
+                match msg.delivery {
+                    Some(DeliveryStatus::Delivered { .. }) => saw_delivered = true,
+                    Some(DeliveryStatus::Read { at }) if at == Some(read_ts) => saw_read = true,
+                    _ => {}
+                }
+            }
+        }
+        session.close();
+
+        let status_reqs: Vec<_> = fake
+            .requests()
+            .into_iter()
+            .filter(|r| r["method"] == "message.send_status")
+            .collect();
+        assert!(status_reqs.len() >= 2, "{status_reqs:?}");
+        assert_eq!(status_reqs[0]["params"], json!({"guid": secret_guid}));
+
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains(" message.send_status\n"), "{log_text}");
+        assert!(!log_text.contains(secret_guid), "{log_text}");
+    }
 }

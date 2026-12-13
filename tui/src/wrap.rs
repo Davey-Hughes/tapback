@@ -3,12 +3,14 @@
 
 use std::ops::Range;
 
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use tapback_core::session::{
-    AttachmentKind, AttachmentView, Body, MessageView, PreviewState, ReactionCount, ReplyView,
-    SendState,
+    AttachmentKind, AttachmentView, Body, DeliveryStatus, MessageView, PreviewState, ReactionCount,
+    ReplyView, SendState,
 };
 use textwrap::WordSeparator;
 use textwrap::core::Word;
@@ -142,11 +144,18 @@ pub(crate) fn header_line_with(
 
 /// `view` as structured lines no wider than `width` cells, in this order: what it answers, a
 /// caption per attachment, its text (wrapped with highlighted links), its reactions, and its send
-/// state.
+/// state or delivery receipt.
 #[cfg(test)]
 #[must_use]
 pub fn wrap_message(view: &MessageView, width: u16) -> WrappedMessage {
-    wrap_message_with(view, width, false, |_| false, None)
+    wrap_message_with(
+        view,
+        width,
+        false,
+        |_| false,
+        None,
+        (Timestamp::UNIX_EPOCH, &TimeZone::UTC),
+    )
 }
 
 /// Like `wrap_message`, with inline photo captions reflecting preview state and any local decode
@@ -158,6 +167,7 @@ pub(crate) fn wrap_message_with(
     inline: bool,
     decode_failed: impl Fn(usize) -> bool,
     highlight: Option<(&str, Style)>,
+    clock: (Timestamp, &TimeZone),
 ) -> WrappedMessage {
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
@@ -214,6 +224,16 @@ pub(crate) fn wrap_message_with(
         let (label, style) = send_label(state);
         lines.extend(
             fill(label, width, style)
+                .into_iter()
+                .map(|line| WrappedLine {
+                    line,
+                    kind: LineKind::SendState,
+                }),
+        );
+    } else if let Some(delivery) = view.delivery {
+        let (label, style) = format_delivery(delivery, clock.0, clock.1);
+        lines.extend(
+            fill(&label, width, style)
                 .into_iter()
                 .map(|line| WrappedLine {
                     line,
@@ -692,6 +712,34 @@ fn send_label(state: SendState) -> (&'static str, Style) {
     }
 }
 
+/// Formats a delivery or read receipt in the app's local timezone for display below the latest
+/// outgoing message.
+pub(crate) fn format_delivery(
+    status: DeliveryStatus,
+    now: Timestamp,
+    tz: &TimeZone,
+) -> (String, Style) {
+    match status {
+        DeliveryStatus::Delivered { .. } => ("Delivered".to_owned(), META),
+        DeliveryStatus::Read { at: None } => ("Read".to_owned(), META),
+        DeliveryStatus::Read { at: Some(ts) } => {
+            let today = tz.to_datetime(now).date();
+            let read_dt = tz.to_datetime(ts);
+            let read_day = read_dt.date();
+            let label = if read_day == today {
+                format!("Read {}", read_dt.strftime("%H:%M"))
+            } else if read_day == today.saturating_sub(1.days()) {
+                "Read Yesterday".to_owned()
+            } else {
+                format!("Read {}", read_dt.strftime("%b %-d"))
+            };
+            (label, META)
+        }
+        DeliveryStatus::SentAsSms => ("Sent as SMS".to_owned(), META),
+        DeliveryStatus::Failed => ("Not delivered".to_owned(), NOT_SENT),
+    }
+}
+
 /// A size in decimal units, as the Mac's Finder shows it: bytes under a thousand, whole
 /// kilobytes, and megabytes or gigabytes to one decimal.
 pub(crate) fn size(bytes: u64) -> String {
@@ -872,10 +920,13 @@ pub(crate) fn highlight_line(line: Line<'static>, needle: &str, highlight: Style
 mod tests {
     use std::path::PathBuf;
 
+    use jiff::Timestamp;
+    use jiff::tz::TimeZone;
     use ratatui::style::{Color, Modifier};
     use ratatui::text::Line;
     use tapback_core::session::{
-        AttachmentKind, AttachmentView, Body, PreviewState, ReactionCount, ReplyView, SendState,
+        AttachmentKind, AttachmentView, Body, DeliveryStatus, PreviewState, ReactionCount,
+        ReplyView, SendState,
     };
 
     use super::{
@@ -1478,17 +1529,21 @@ mod tests {
         };
 
         // Wrapped match across line break and across URL boundary.
+        let clock = (Timestamp::UNIX_EPOCH, &TimeZone::UTC);
         let mut msg = message(1, "visit https://example.com today");
         msg.edited = true;
-        let wrapped_wide = wrap_message_with(&msg, 40, false, |_| false, Some(("visit https", hi)));
+        let wrapped_wide =
+            wrap_message_with(&msg, 40, false, |_| false, Some(("visit https", hi)), clock);
         assert_eq!(highlighted_text(&wrapped_wide.lines[0].line), "visit https");
-        let wrapped = wrap_message_with(&msg, 12, false, |_| false, Some(("visit https", hi)));
+        let wrapped =
+            wrap_message_with(&msg, 12, false, |_| false, Some(("visit https", hi)), clock);
         assert_eq!(highlighted_text(&wrapped.lines[0].line), "visit");
         assert_eq!(highlighted_text(&wrapped.lines[1].line), "https");
 
         // Multi-word wrapped match highlights both lines even across the wrap break.
         let msg2 = message(2, "dinner at seven");
-        let wrapped2 = wrap_message_with(&msg2, 10, false, |_| false, Some(("at seven", hi)));
+        let wrapped2 =
+            wrap_message_with(&msg2, 10, false, |_| false, Some(("at seven", hi)), clock);
         assert_eq!(text(&wrapped2), ["dinner at", "seven"]);
         assert_eq!(highlighted_text(&wrapped2.lines[0].line), "at");
         assert_eq!(highlighted_text(&wrapped2.lines[1].line), "seven");
@@ -1513,7 +1568,14 @@ mod tests {
             "missing",
             "attachment",
         ] {
-            let w = wrap_message_with(&chrome, 50, true, |_| false, Some((chrome_needle, hi)));
+            let w = wrap_message_with(
+                &chrome,
+                50,
+                true,
+                |_| false,
+                Some((chrome_needle, hi)),
+                clock,
+            );
             for line in &w.lines {
                 assert_eq!(
                     highlighted_text(&line.line),
@@ -1525,18 +1587,18 @@ mod tests {
         }
 
         // Attachment name itself IS highlighted without highlighting surrounding chrome.
-        let w = wrap_message_with(&chrome, 50, true, |_| false, Some(("sunset", hi)));
+        let w = wrap_message_with(&chrome, 50, true, |_| false, Some(("sunset", hi)), clock);
         assert_eq!(highlighted_text(&w.lines[1].line), "sunset");
         // Narrow attachment caption still highlights only the name, never "[photo ".
-        let w_narrow = wrap_message_with(&chrome, 10, true, |_| false, Some(("photo", hi)));
+        let w_narrow = wrap_message_with(&chrome, 10, true, |_| false, Some(("photo", hi)), clock);
         assert_eq!(highlighted_text(&w_narrow.lines[1].line), "");
 
         // Quote text is highlighted, but enclosing quotes and prefix are not.
         let mut quoted = message(4, "ok");
         quoted.reply = Some(ReplyView::Quote("meet at noon".to_owned()));
-        let wq = wrap_message_with(&quoted, 40, false, |_| false, Some(("\"", hi)));
+        let wq = wrap_message_with(&quoted, 40, false, |_| false, Some(("\"", hi)), clock);
         assert_eq!(highlighted_text(&wq.lines[0].line), "");
-        let wq2 = wrap_message_with(&quoted, 40, false, |_| false, Some(("noon", hi)));
+        let wq2 = wrap_message_with(&quoted, 40, false, |_| false, Some(("noon", hi)), clock);
         assert_eq!(highlighted_text(&wq2.lines[0].line), "noon");
 
         // Header highlights sender name, never the timestamp suffix, even when narrow.
@@ -1548,5 +1610,124 @@ mod tests {
         assert_eq!(highlighted_text(&hdr_narrow), "");
         let hdr_hit = header_line_with(&group_msg, 20, true, "12:00", Some(("alex", hi)));
         assert_eq!(highlighted_text(&hdr_hit), "Alex");
+    }
+
+    #[test]
+    fn delivery_status_formats_delivered_read_today_yesterday_older_sms_and_failed() {
+        use super::{NOT_SENT, format_delivery};
+        use jiff::tz::offset;
+
+        let tz = TimeZone::fixed(offset(-5));
+        // 2026-12-12 01:30 local (-05:00) == 2026-12-12T06:30:00Z
+        let now: Timestamp = "2026-12-12T06:30:00Z".parse().unwrap();
+        // Same local day (2026-12-12 00:45 -05:00 == 2026-12-12T05:45:00Z)
+        let read_today: Timestamp = "2026-12-12T05:45:00Z".parse().unwrap();
+        // Previous local day even though same UTC date! (2026-12-11 23:15 -05:00 == 2026-12-12T04:15:00Z)
+        let read_yesterday: Timestamp = "2026-12-12T04:15:00Z".parse().unwrap();
+        // Earlier date (2026-12-08 14:00 -05:00 == 2026-12-08T19:00:00Z)
+        let read_older: Timestamp = "2026-12-08T19:00:00Z".parse().unwrap();
+
+        assert_eq!(
+            format_delivery(
+                DeliveryStatus::Delivered {
+                    at: Some(read_today)
+                },
+                now,
+                &tz
+            ),
+            ("Delivered".to_owned(), META)
+        );
+        assert_eq!(
+            format_delivery(
+                DeliveryStatus::Read {
+                    at: Some(read_today)
+                },
+                now,
+                &tz
+            ),
+            ("Read 00:45".to_owned(), META)
+        );
+        assert_eq!(
+            format_delivery(
+                DeliveryStatus::Read {
+                    at: Some(read_yesterday)
+                },
+                now,
+                &tz
+            ),
+            ("Read Yesterday".to_owned(), META)
+        );
+        assert_eq!(
+            format_delivery(
+                DeliveryStatus::Read {
+                    at: Some(read_older)
+                },
+                now,
+                &tz
+            ),
+            ("Read Dec 8".to_owned(), META)
+        );
+        assert_eq!(
+            format_delivery(DeliveryStatus::Read { at: None }, now, &tz),
+            ("Read".to_owned(), META)
+        );
+        assert_eq!(
+            format_delivery(DeliveryStatus::SentAsSms, now, &tz),
+            ("Sent as SMS".to_owned(), META)
+        );
+        assert_eq!(
+            format_delivery(DeliveryStatus::Failed, now, &tz),
+            ("Not delivered".to_owned(), NOT_SENT)
+        );
+    }
+
+    #[test]
+    fn send_state_takes_precedence_over_delivery_status() {
+        let mut view = mine(1, "hello");
+        view.send_state = Some(SendState::Sending);
+        view.delivery = Some(DeliveryStatus::Delivered { at: None });
+        let wrapped = wrap_message(&view, 40);
+        let state_lines: Vec<String> = wrapped
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::SendState)
+            .map(|l| l.line.to_string())
+            .collect();
+        assert_eq!(state_lines, ["sending…"]);
+    }
+
+    #[test]
+    fn delivery_status_wraps_safely_at_width_1() {
+        use super::wrap_message_with;
+
+        let now: Timestamp = "2026-12-12T12:00:00Z".parse().unwrap();
+        let tz = TimeZone::UTC;
+        for status in [
+            DeliveryStatus::Delivered { at: None },
+            DeliveryStatus::Read {
+                at: Some("2026-12-11T12:00:00Z".parse().unwrap()),
+            },
+            DeliveryStatus::SentAsSms,
+            DeliveryStatus::Failed,
+        ] {
+            let mut view = mine(1, "hi");
+            view.delivery = Some(status);
+            for width in [1u16, 4u16] {
+                let wrapped = wrap_message_with(&view, width, false, |_| false, None, (now, &tz));
+                let state_lines: Vec<_> = wrapped
+                    .lines
+                    .iter()
+                    .filter(|l| l.kind == LineKind::SendState)
+                    .collect();
+                assert_ne!(state_lines.len(), 0);
+                for line in state_lines {
+                    assert!(
+                        line_cells(&line.line) <= usize::from(width),
+                        "line {:?} exceeded width {width}",
+                        line.line
+                    );
+                }
+            }
+        }
     }
 }

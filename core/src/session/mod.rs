@@ -17,8 +17,9 @@ use jiff::Timestamp;
 pub use runner::{PreviewOptions, Session, SessionOptions};
 pub use seen::SeenMap;
 pub use views::{
-    AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView, MessageKey,
-    MessageView, PreviewState, ReactionCount, ReplyView, SearchHitView, SendState,
+    AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
+    DeliveryStatus, MessageKey, MessageView, PreviewState, ReactionCount, ReplyView, SearchHitView,
+    SendState,
 };
 
 /// What a window asks the session to do.
@@ -186,6 +187,12 @@ pub struct Timing {
     pub backoff_reset_after: Duration,
     /// How often cached attachments and previews are pruned in the background.
     pub prune_interval: Duration,
+    /// How often `message.send_status` is polled while the latest outgoing message is recent
+    /// (under 2 minutes old).
+    pub send_status_fast: Duration,
+    /// How often `message.send_status` is polled while the latest outgoing message is between
+    /// 2 minutes and 24 hours old.
+    pub send_status_slow: Duration,
 }
 
 impl Default for Timing {
@@ -201,6 +208,8 @@ impl Default for Timing {
             backoff_max: Duration::from_secs(30),
             backoff_reset_after: Duration::from_secs(60),
             prune_interval: Duration::from_hours(24),
+            send_status_fast: Duration::from_secs(5),
+            send_status_slow: Duration::from_secs(30),
         }
     }
 }

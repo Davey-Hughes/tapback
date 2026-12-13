@@ -117,6 +117,7 @@ pub fn message(id: i64, text: &str) -> MessageView {
         reactions: Vec::new(),
         attachments: Vec::new(),
         send_state: None,
+        delivery: None,
     }
 }
 

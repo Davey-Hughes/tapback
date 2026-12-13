@@ -620,6 +620,7 @@ fn prepare_group_messages(
     wrap_width: u16,
     images: Option<&ImageStore>,
     highlight: Option<(&str, Option<usize>)>,
+    clock: (Timestamp, &TimeZone),
 ) -> Vec<PreparedMessage> {
     group
         .iter()
@@ -645,10 +646,11 @@ fn prepare_group_messages(
                     true,
                     |idx| message_id.is_some_and(|id| store.failed((id, idx))),
                     msg_highlight,
+                    clock,
                 )
                 .lines
             } else {
-                wrap_message_with(message, wrap_width, false, |_| false, msg_highlight).lines
+                wrap_message_with(message, wrap_width, false, |_| false, msg_highlight, clock).lines
             };
             // A message always has a row, so a cursor on it has somewhere to be.
             if lines.is_empty() {
@@ -762,7 +764,8 @@ fn conversation_rows(
             0
         };
         rows.push(Row::plain(header, to_u16(header_x), to_u16(header_width)));
-        let prepared = prepare_group_messages(group, start, wrap_width, images, highlight);
+        let prepared =
+            prepare_group_messages(group, start, wrap_width, images, highlight, (now, tz));
         match (style, chrome) {
             (MessageStyle::Rail, 2) => {
                 push_rail_group(prepared, width, &mut rows, &mut spans, &mut photos);
@@ -4283,6 +4286,38 @@ mod tests {
                 "height={height} hid message item 0: areas={:?}\nscreen={:#?}",
                 app.areas.search_rows,
                 screen(&term2)
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_status_renders_beneath_outgoing_message() {
+        use tapback_core::session::DeliveryStatus;
+
+        let read_at = at("2026-12-09T14:30:00Z");
+        for (status, expected) in [
+            (DeliveryStatus::Read { at: Some(read_at) }, "Read 14:30"),
+            (DeliveryStatus::Delivered { at: None }, "Delivered"),
+            (DeliveryStatus::SentAsSms, "Sent as SMS"),
+            (DeliveryStatus::Failed, "Not delivered"),
+        ] {
+            let mut app = app();
+            let mut msg = mine(1, "on my way");
+            msg.delivery = Some(status);
+            app.on_session(Event::Conversation(Some(conversation(1, vec![msg]))));
+            let term = draw(&mut app, 80, 20);
+            let pane = inside(&term, app.areas.messages);
+            let msg_row = pane
+                .iter()
+                .position(|row| row.contains("on my way"))
+                .expect("outgoing message row");
+            let status_row = pane
+                .iter()
+                .position(|row| row.contains(expected))
+                .unwrap_or_else(|| panic!("expected {expected:?} in pane:\n{pane:#?}"));
+            assert!(
+                status_row > msg_row,
+                "receipt {expected:?} must render beneath message body:\n{pane:#?}"
             );
         }
     }

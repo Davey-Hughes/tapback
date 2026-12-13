@@ -14,14 +14,14 @@ use serde_json::{Value, json};
 use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome};
 use super::{
     Action, AttachmentKind, AttachmentState, AttachmentView, Body, ChatView, ConversationView,
-    Event, FailReason, LinkState, MessageKey, MessageView, Notice, PreviewSettings, PreviewState,
-    ReactionCount, ReplyView, SearchHitView, SeenMap, SendState, Timing,
+    DeliveryStatus, Event, FailReason, LinkState, MessageKey, MessageView, Notice, PreviewSettings,
+    PreviewState, ReactionCount, ReplyView, SearchHitView, SeenMap, SendState, Timing,
 };
 use crate::attach::{AttachError, cache_path, messages_dir, validate};
 use crate::imsg::link::{LinkError, LinkEvent, LinkExit};
 use crate::imsg::types::{
-    Attachment, Chat, Message, Mutation, Notification, Reaction, RpcError, SendResult, Status,
-    strip_part_prefix,
+    Attachment, Chat, Message, Mutation, Notification, Reaction, RpcError, SendResult,
+    SendStatusResult, Status, strip_part_prefix,
 };
 use crate::preview::preview_cache_path;
 
@@ -81,6 +81,12 @@ const PREFETCH_NEWEST_MESSAGES: usize = 20;
 const CHAT_CACHE_CAPACITY: usize = 20;
 /// Maximum messages retained per cached chat; older rows are trimmed with `has_older = true`.
 const MAX_CACHED_MESSAGES_PER_CHAT: usize = 200;
+/// Maximum `(chat_id, guid)` delivery receipts cached in memory across chat switches.
+const DELIVERY_CACHE_CAPACITY: usize = 64;
+/// Messages newer than this poll `message.send_status` on the fast cadence (`Timing::send_status_fast`).
+const SEND_STATUS_FAST_WINDOW_SECS: i64 = 2 * 60;
+/// Messages older than this are checked once on open with no ongoing polling.
+const SEND_STATUS_SLOW_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 /// What the state starts from.
 pub(crate) struct StateConfig {
@@ -226,6 +232,62 @@ pub(crate) enum Tag {
         chat_id: i64,
         epoch: u64,
     },
+    /// A `message.send_status` poll for the open live-tail chat's newest outgoing row.
+    SendStatus {
+        chat_id: i64,
+        open: u64,
+        seq: u64,
+    },
+}
+
+struct InFlightSendStatus {
+    chat_id: i64,
+    open: u64,
+    seq: u64,
+    guid: String,
+}
+
+/// Tracks the monitored `(chat_id, open_generation, guid)` and when to poll it next.
+struct SendStatusPoll {
+    chat_id: i64,
+    open: u64,
+    guid: String,
+    /// `None` while a poll is in flight or after polling stops (terminal status or >24 h old).
+    next_poll: Option<Instant>,
+}
+
+/// Bounded least-recently-updated cache of delivery receipts keyed by `(chat_id, guid)`
+/// (back = most recently updated; reads do not promote).
+#[derive(Default)]
+struct DeliveryCache {
+    entries: VecDeque<(i64, String, DeliveryStatus)>,
+}
+
+impl DeliveryCache {
+    fn get(&self, chat_id: i64, guid: &str) -> Option<DeliveryStatus> {
+        self.entries
+            .iter()
+            .find(|(id, g, _)| *id == chat_id && g == guid)
+            .map(|(_, _, status)| *status)
+    }
+
+    fn insert(&mut self, chat_id: i64, guid: String, status: DeliveryStatus) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(id, g, _)| *id == chat_id && *g == guid)
+        {
+            self.entries.remove(pos);
+        }
+        self.entries.push_back((chat_id, guid, status));
+        while self.entries.len() > DELIVERY_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 struct InFlightPrefetch {
@@ -592,6 +654,16 @@ pub(crate) struct State {
     messages_search: bool,
     /// Whether this link's imsg lists `messages.after`.
     messages_after: bool,
+    /// Whether this link's imsg lists `message.send_status`.
+    has_send_status: bool,
+    /// Monotonic counter for `message.send_status` requests so stale answers are dropped.
+    send_status_seq: u64,
+    /// Single in-flight `message.send_status` query, if any.
+    send_status_in_flight: Option<InFlightSendStatus>,
+    /// Current target and next scheduled poll for `message.send_status`.
+    send_status_poll: Option<SendStatusPoll>,
+    /// Last known delivery receipts across chat switches; cleared on reconnect.
+    delivery_cache: DeliveryCache,
     /// Monotonic counter for `messages.search` requests so late answers are ignored.
     search_seq: u64,
     /// The in-flight search's sequence number and trimmed query, if any.
@@ -942,6 +1014,11 @@ impl State {
             chats_get: false,
             messages_search: false,
             messages_after: false,
+            has_send_status: false,
+            send_status_seq: 0,
+            send_status_in_flight: None,
+            send_status_poll: None,
+            delivery_cache: DeliveryCache::default(),
             search_seq: 0,
             active_search: None,
             held: HashMap::new(),
@@ -1044,6 +1121,7 @@ impl State {
                 }
             }
         }
+        self.pump_send_status(now, &mut out);
         self.pump_prefetch(&mut out);
         // Neither a tick nor a copy's progress changes what the conversation shows, and building it
         // for each would cost more than the check saves.
@@ -2311,10 +2389,21 @@ impl State {
             open.title = chat_title(chat, &self.names);
             open.is_group = chat.is_group;
         }
+        let delivery_target =
+            latest_trackable_outgoing(open, &self.sends).and_then(|(id, guid, _)| {
+                self.delivery_cache
+                    .get(open.chat_id, guid)
+                    .map(|status| (id, status))
+            });
         let mut messages: Vec<MessageView> = open
             .messages
             .iter()
-            .map(|message| message.view(&open.messages, &self.previews.states))
+            .map(|message| {
+                let delivery = delivery_target
+                    .filter(|(id, _)| *id == message.id)
+                    .map(|(_, status)| status);
+                message.view(&open.messages, &self.previews.states, delivery)
+            })
             .collect();
         if !open.has_newer {
             // An echo that beat its send's answer stands for that send: showing both would draw
@@ -2403,6 +2492,9 @@ impl State {
             Tag::Search { seq } => self.search_answered(seq, result, out),
             Tag::Prefetch { chat_id, epoch } => {
                 self.prefetch_answered(chat_id, epoch, result.ok(), out);
+            }
+            Tag::SendStatus { chat_id, open, seq } => {
+                self.send_status_answered(chat_id, open, seq, parse(result), now);
             }
         }
     }
@@ -2633,6 +2725,9 @@ impl State {
             Tag::Send { local } => self.send_not_taken(local, now, out),
             Tag::Search { seq } => self.search_not_sent(seq, out),
             Tag::Prefetch { chat_id, epoch } => self.prefetch_answered(chat_id, epoch, None, out),
+            Tag::SendStatus { chat_id, open, seq } => {
+                self.send_status_answered(chat_id, open, seq, None, now);
+            }
         }
     }
 
@@ -2666,6 +2761,7 @@ impl State {
         self.chats_get = status.methods.iter().any(|m| m == "chats.get");
         self.messages_search = status.methods.iter().any(|m| m == "messages.search");
         self.messages_after = status.methods.iter().any(|m| m == "messages.after");
+        self.has_send_status = status.methods.iter().any(|m| m == "message.send_status");
         self.attachments_dir = status.database.path.as_deref().and_then(messages_dir);
         self.phase = Phase::Subscribing;
         out.push(request(
@@ -3249,6 +3345,10 @@ impl State {
         self.next_refresh = None;
         self.held.clear();
         self.chats_getting.clear();
+        self.has_send_status = false;
+        self.send_status_in_flight = None;
+        self.send_status_poll = None;
+        self.delivery_cache.clear();
     }
 
     fn invalidate_cache(&mut self) {
@@ -3278,6 +3378,7 @@ impl State {
             && self.db_tries == 0
             && self.db_retries.is_empty()
             && self.prefetch_in_flight.is_none()
+            && self.send_status_in_flight.is_none()
             && self.lists_waiting == 0
             && self.pending_open.is_none()
             && self.chats_getting.is_empty()
@@ -3364,6 +3465,190 @@ impl State {
             self.emit_chats(out);
         }
     }
+
+    fn can_poll_send_status(&self) -> bool {
+        self.phase == Phase::Connected
+            && !self.blocked
+            && self.db_tries == 0
+            && self.has_send_status
+            && self.send_status_in_flight.is_none()
+    }
+
+    fn next_send_status_poll(&self, created_at: Timestamp, now: Now) -> Option<Instant> {
+        let age = now.wall.duration_since(created_at);
+        if age < SignedDuration::from_secs(SEND_STATUS_FAST_WINDOW_SECS) {
+            Some(now.mono + self.timing.send_status_fast)
+        } else if age < SignedDuration::from_secs(SEND_STATUS_SLOW_WINDOW_SECS) {
+            Some(now.mono + self.timing.send_status_slow)
+        } else {
+            None
+        }
+    }
+
+    fn pump_send_status(&mut self, now: Now, out: &mut Vec<Effect>) {
+        let Some(open) = self
+            .open
+            .as_ref()
+            .filter(|o| o.loaded && !o.stale && !o.has_newer)
+        else {
+            self.send_status_poll = None;
+            return;
+        };
+        let Some((_, guid, _)) = latest_trackable_outgoing(open, &self.sends) else {
+            self.send_status_poll = None;
+            return;
+        };
+        if !self.can_poll_send_status() {
+            return;
+        }
+        let chat_id = open.chat_id;
+        let generation = open.generation;
+        let guid = guid.to_owned();
+        let due = match &self.send_status_poll {
+            Some(poll)
+                if poll.chat_id == chat_id && poll.open == generation && poll.guid == guid =>
+            {
+                poll.next_poll.is_some_and(|at| now.mono >= at)
+            }
+            _ => true,
+        };
+        if !due {
+            return;
+        }
+        self.send_status_seq = self.send_status_seq.wrapping_add(1);
+        let seq = self.send_status_seq;
+        self.send_status_in_flight = Some(InFlightSendStatus {
+            chat_id,
+            open: generation,
+            seq,
+            guid: guid.clone(),
+        });
+        self.send_status_poll = Some(SendStatusPoll {
+            chat_id,
+            open: generation,
+            guid: guid.clone(),
+            next_poll: None,
+        });
+        out.push(request(
+            "message.send_status",
+            Some(json!({"guid": guid})),
+            Tag::SendStatus {
+                chat_id,
+                open: generation,
+                seq,
+            },
+        ));
+    }
+
+    fn send_status_answered(
+        &mut self,
+        chat_id: i64,
+        open: u64,
+        seq: u64,
+        result: Option<SendStatusResult>,
+        now: Now,
+    ) {
+        let Some(in_flight) = self
+            .send_status_in_flight
+            .take_if(|f| f.chat_id == chat_id && f.open == open && f.seq == seq)
+        else {
+            return;
+        };
+        let Some(current_open) = self.open.as_ref().filter(|o| {
+            o.chat_id == chat_id && o.generation == open && o.loaded && !o.stale && !o.has_newer
+        }) else {
+            return;
+        };
+        let Some((_, current_guid, created_at)) =
+            latest_trackable_outgoing(current_open, &self.sends)
+        else {
+            return;
+        };
+        if current_guid != in_flight.guid {
+            return;
+        }
+        let next_poll = match result {
+            Some(parsed) => {
+                let status = normalize_delivery(&parsed);
+                if let Some(delivery) = status {
+                    self.delivery_cache
+                        .insert(chat_id, in_flight.guid.clone(), delivery);
+                }
+                if status.is_some_and(is_terminal_delivery) {
+                    None
+                } else {
+                    self.next_send_status_poll(created_at, now)
+                }
+            }
+            None => self.next_send_status_poll(created_at, now),
+        };
+        self.send_status_poll = Some(SendStatusPoll {
+            chat_id,
+            open,
+            guid: in_flight.guid,
+            next_poll,
+        });
+    }
+}
+
+fn is_terminal_delivery(status: DeliveryStatus) -> bool {
+    matches!(
+        status,
+        DeliveryStatus::Read { .. } | DeliveryStatus::Failed | DeliveryStatus::SentAsSms
+    )
+}
+
+/// Normalizes imsg's `message.send_status` response into the view model's receipt status.
+fn normalize_delivery(result: &SendStatusResult) -> Option<DeliveryStatus> {
+    let fields = result.status_fields.as_ref();
+    if result.send_state.as_deref() == Some("failed") || fields.is_some_and(|f| f.error != 0) {
+        return Some(DeliveryStatus::Failed);
+    }
+    if let Some(date_read) = fields.and_then(|f| f.date_read) {
+        return Some(DeliveryStatus::Read {
+            at: Some(date_read),
+        });
+    }
+    if fields.is_some_and(|f| f.was_downgraded) {
+        return Some(DeliveryStatus::SentAsSms);
+    }
+    let date_delivered = fields.and_then(|f| f.date_delivered);
+    if result.send_state.as_deref() == Some("delivered")
+        || fields.is_some_and(|f| f.is_delivered)
+        || result.delivered_at.is_some()
+        || date_delivered.is_some()
+    {
+        return Some(DeliveryStatus::Delivered {
+            at: result.delivered_at.or(date_delivered),
+        });
+    }
+    None
+}
+
+/// The latest non-unsent outgoing stored row eligible for a delivery receipt in `open`.
+fn latest_trackable_outgoing<'a>(
+    open: &'a Open,
+    sends: &[Outgoing],
+) -> Option<(i64, &'a str, Timestamp)> {
+    if open.has_newer {
+        return None;
+    }
+    let latest = open
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.from_me && !m.unsent && !m.guid.is_empty())?;
+    // Suppress receipts while an active send is in flight/unsettled or a failed send is at or
+    // after `latest`, while allowing earlier retained NotSent/MaybeSent rows not to mask newer
+    // stored outgoing messages.
+    if sends.iter().any(|s| {
+        s.chat_id == open.chat_id
+            && (s.at >= latest.created_at
+                || matches!(s.state, SendState::Sending | SendState::Sent))
+    }) {
+        return None;
+    }
+    Some((latest.id, latest.guid.as_str(), latest.created_at))
 }
 
 impl Loaded {
@@ -3410,6 +3695,7 @@ impl Loaded {
         &self,
         loaded: &[Loaded],
         previews: &HashMap<(i64, usize), PreviewState>,
+        delivery: Option<DeliveryStatus>,
     ) -> MessageView {
         let body = if self.unsent {
             Body::Unsent
@@ -3453,6 +3739,7 @@ impl Loaded {
                 })
                 .collect(),
             send_state: None,
+            delivery,
         }
     }
 }
@@ -3485,6 +3772,7 @@ impl Outgoing {
             reactions: Vec::new(),
             attachments: Vec::new(),
             send_state: Some(self.state),
+            delivery: None,
         }
     }
 }
@@ -11533,5 +11821,608 @@ mod tests {
         assert_eq!(requests(&reopen_fx), []);
         let view = conversation(&reopen_fx).expect("reopen cached chat 2");
         assert_eq!(ids(&view), [201, 202, 203, 204, 205]);
+    }
+
+    fn ready_with_send_status() -> Value {
+        let mut status = ready();
+        status["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::from("message.send_status"));
+        status
+    }
+
+    fn send_status_run(wall_base: &str) -> Run {
+        let mut run = Run::new();
+        run.wall_base = at_time(wall_base);
+        run.connect(ready_with_send_status());
+        run.answer(run.list_tag(), chats());
+        run
+    }
+
+    fn outgoing_row(chat_id: i64, id: i64, guid: &str, created_at: &str) -> Value {
+        json!({
+            "id": id,
+            "chat_id": chat_id,
+            "guid": guid,
+            "is_from_me": true,
+            "text": format!("out {id}"),
+            "created_at": created_at,
+        })
+    }
+
+    fn send_status_tag(effects: &[Effect]) -> Option<Tag> {
+        tags(effects)
+            .into_iter()
+            .find(|t| matches!(t, Tag::SendStatus { .. }))
+    }
+
+    #[test]
+    fn send_status_normalization_precedence() {
+        let delivered_ts = at_time("2026-12-12T12:00:05Z");
+        let read_ts = at_time("2026-12-12T12:01:00Z");
+        let norm = |payload: Value| {
+            normalize_delivery(&serde_json::from_value::<SendStatusResult>(payload).unwrap())
+        };
+
+        // 1. Failed via send_state or non-zero error beats Read, SentAsSms, and Delivered.
+        assert_eq!(
+            norm(json!({
+                "ok": true, "send_state": "failed", "delivered_at": "2026-12-12T12:00:05Z",
+                "status_fields": {"is_delivered": true, "date_read": "2026-12-12T12:01:00Z", "was_downgraded": true, "error": 0}
+            })),
+            Some(DeliveryStatus::Failed)
+        );
+        assert_eq!(
+            norm(json!({
+                "ok": true, "send_state": "delivered",
+                "status_fields": {"is_delivered": true, "date_read": "2026-12-12T12:01:00Z", "was_downgraded": true, "error": 22}
+            })),
+            Some(DeliveryStatus::Failed)
+        );
+
+        // 2. Read beats SentAsSms and Delivered.
+        assert_eq!(
+            norm(json!({
+                "ok": true, "send_state": "delivered", "delivered_at": "2026-12-12T12:00:05Z",
+                "status_fields": {"is_delivered": true, "date_delivered": "2026-12-12T12:00:05Z", "date_read": "2026-12-12T12:01:00Z", "was_downgraded": true, "error": 0}
+            })),
+            Some(DeliveryStatus::Read { at: Some(read_ts) })
+        );
+
+        // 3. SentAsSms beats Delivered when date_read is absent.
+        assert_eq!(
+            norm(json!({
+                "ok": true, "send_state": "delivered", "delivered_at": "2026-12-12T12:00:05Z",
+                "status_fields": {"is_delivered": true, "was_downgraded": true, "error": 0}
+            })),
+            Some(DeliveryStatus::SentAsSms)
+        );
+
+        // 4. Delivered via send_state, is_delivered, delivered_at, or date_delivered.
+        assert_eq!(
+            norm(json!({
+                "ok": true, "send_state": "delivered", "delivered_at": "2026-12-12T12:00:05Z",
+                "status_fields": {"is_delivered": true, "error": 0}
+            })),
+            Some(DeliveryStatus::Delivered {
+                at: Some(delivered_ts)
+            })
+        );
+        assert_eq!(
+            norm(json!({
+                "ok": true, "send_state": "sent",
+                "status_fields": {"is_delivered": false, "date_delivered": "2026-12-12T12:00:05Z", "error": 0}
+            })),
+            Some(DeliveryStatus::Delivered {
+                at: Some(delivered_ts)
+            })
+        );
+        assert_eq!(
+            norm(json!({
+                "ok": true, "send_state": "sent",
+                "status_fields": {"is_delivered": true, "error": 0}
+            })),
+            Some(DeliveryStatus::Delivered { at: None })
+        );
+
+        // 5. Pending, sent, or null status_fields normalize to None.
+        for payload in [
+            json!({"ok": true, "send_state": "pending", "service": null, "status_fields": null}),
+            json!({"ok": true, "send_state": "sent", "status_fields": {"is_sent": true, "is_delivered": false, "error": 0}}),
+        ] {
+            assert_eq!(norm(payload), None);
+        }
+    }
+
+    #[test]
+    fn send_status_queries_only_latest_non_unsent_outgoing_on_live_tail() {
+        let mut run = send_status_run("2026-12-12T12:01:00Z");
+        run.handle(open(1));
+        let mut unsent_row = outgoing_row(1, 13, "MSG-13", "2026-12-12T12:00:30Z");
+        unsent_row["unsent_at"] = Value::from("2026-12-12T12:00:40Z");
+        let effects = run.answer(
+            run.tag(1, false),
+            json!({
+                "messages": [
+                    outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:00Z"),
+                    outgoing_row(1, 11, "MSG-11", "2026-12-12T12:00:10Z"),
+                    incoming(1, 12, "2026-12-12T12:00:20Z"),
+                    unsent_row,
+                ]
+            }),
+        );
+        // Exact params {"guid": "MSG-11"} — skips the newer unsent row MSG-13 and older MSG-10.
+        assert_eq!(
+            requests(&effects),
+            [("message.send_status", Some(json!({"guid": "MSG-11"})))]
+        );
+        let tag = send_status_tag(&effects).expect("send_status tag");
+        let answered = run.answer(
+            tag,
+            json!({
+                "ok": true,
+                "guid": "MSG-11",
+                "send_state": "delivered",
+                "delivered_at": "2026-12-12T12:00:12Z",
+                "status_fields": {"is_delivered": true, "error": 0}
+            }),
+        );
+        let view = conversation(&answered).expect("conversation updated with delivery");
+        let deliveries: Vec<(MessageKey, Option<DeliveryStatus>)> =
+            view.messages.iter().map(|m| (m.key, m.delivery)).collect();
+        assert_eq!(
+            deliveries,
+            [
+                (MessageKey::Row(10), None),
+                (
+                    MessageKey::Row(11),
+                    Some(DeliveryStatus::Delivered {
+                        at: Some(at_time("2026-12-12T12:00:12Z"))
+                    })
+                ),
+                (MessageKey::Row(12), None),
+                (MessageKey::Row(13), None),
+            ]
+        );
+
+        // Sending a newer local Outgoing message clears delivery from the older stored row.
+        let send_fx = run.handle(Input::Action(Action::SendText {
+            text: "follow-up".to_owned(),
+        }));
+        let view = conversation(&send_fx).expect("conversation after local send");
+        assert!(
+            view.messages.iter().all(|m| m.delivery.is_none()),
+            "older delivery must clear while local outgoing send is present: {:?}",
+            view.messages
+        );
+
+        // Once the new outgoing send settles and lands via watch, it immediately queries the new GUID.
+        run.answer(
+            Tag::Send { local: 1 },
+            json!({"ok": true, "id": 14, "guid": "MSG-14"}),
+        );
+        let live_fx = run.handle(live(outgoing_row(1, 14, "MSG-14", "2026-12-12T12:01:01Z")));
+        assert_eq!(
+            requests(&live_fx),
+            [("message.send_status", Some(json!({"guid": "MSG-14"})))]
+        );
+
+        // Detached historical anchor (`open.has_newer`) never queries or attaches delivery.
+        let anchor_at = at_time("2026-12-12T11:00:00Z");
+        run.handle(open_at(2, 50, anchor_at));
+        let anchor_fx = run.answer(
+            history_kind_tag(2, HistoryKind::Anchor, run.state.opened),
+            json!({
+                "messages": [outgoing_row(2, 50, "MSG-50", "2026-12-12T11:00:00Z")]
+            }),
+        );
+        assert!(
+            !requests(&anchor_fx)
+                .iter()
+                .any(|(m, _)| *m == "message.send_status"),
+            "detached history must not poll send_status: {anchor_fx:?}"
+        );
+        let anchor_view = conversation(&anchor_fx).expect("anchor conversation");
+        assert!(anchor_view.has_newer);
+        assert_eq!(anchor_view.messages[0].delivery, None);
+    }
+
+    #[test]
+    fn send_status_skips_when_method_unsupported_and_ignores_errors() {
+        // Older imsg without "message.send_status" in status.methods issues zero status RPCs.
+        let mut old_run = ready_run();
+        old_run.handle(open(1));
+        let fx = old_run.answer(
+            old_run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:00Z")]}),
+        );
+        assert!(requests(&fx).is_empty(), "unexpected requests: {fx:?}");
+
+        // RPC errors (-32002 database unavailable and -32603 internal error) are silent and back off.
+        let mut run = send_status_run("2026-12-12T12:01:00Z");
+        run.handle(open(1));
+        let fx = run.answer(
+            run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:30Z")]}),
+        );
+        let tag1 = send_status_tag(&fx).expect("initial send_status");
+
+        let err1 = run.answer_error(tag1, rpc_error(DATABASE_UNAVAILABLE));
+        assert!(
+            !events(&err1)
+                .iter()
+                .any(|e| matches!(e, Event::Notice(Notice::DatabaseUnavailable))),
+            "send_status -32002 must not emit DatabaseUnavailable: {err1:?}"
+        );
+        assert_eq!(run.state.db_tries, 0);
+        // No tight retry before send_status_fast elapses.
+        assert_eq!(requests(&run.tick_at(secs(4))), []);
+        let retry_fx = run.tick_at(secs(5));
+        assert_eq!(
+            requests(&retry_fx),
+            [("message.send_status", Some(json!({"guid": "MSG-10"})))]
+        );
+        let tag2 = send_status_tag(&retry_fx).expect("retry send_status");
+
+        let err2 = run.answer_error(tag2, rpc_error(-32603));
+        assert!(events(&err2).is_empty(), "unexpected events: {err2:?}");
+        assert_eq!(requests(&run.tick_at(secs(9))), []);
+        let retry2 = run.tick_at(secs(10));
+        assert_eq!(
+            requests(&retry2),
+            [("message.send_status", Some(json!({"guid": "MSG-10"})))]
+        );
+    }
+
+    #[test]
+    fn send_status_drops_stale_response_after_chat_switch_or_newer_send() {
+        let mut run = send_status_run("2026-12-12T12:01:00Z");
+        run.handle(open(1));
+        let fx1 = run.answer(
+            run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:30Z")]}),
+        );
+        let stale_chat1_tag = send_status_tag(&fx1).expect("chat 1 send_status");
+
+        // Switch to chat 2 while chat 1's send_status is still in flight.
+        run.handle(open(2));
+        let fx2 = run.answer(
+            run.tag(2, false),
+            json!({"messages": [outgoing_row(2, 20, "MSG-20", "2026-12-12T12:00:40Z")]}),
+        );
+        // Single in-flight invariant: chat 2 waits for chat 1's in-flight status RPC to finish.
+        assert!(
+            send_status_tag(&fx2).is_none(),
+            "at most 1 send_status RPC may be in flight"
+        );
+
+        // Late Read response for chat 1 is discarded, never stamps chat 2, and immediately starts chat 2's check.
+        let late_fx = run.answer(
+            stale_chat1_tag,
+            json!({
+                "ok": true,
+                "guid": "MSG-10",
+                "send_state": "delivered",
+                "status_fields": {
+                    "is_delivered": true,
+                    "date_read": "2026-12-12T12:00:50Z",
+                    "error": 0
+                }
+            }),
+        );
+        assert_eq!(
+            requests(&late_fx),
+            [("message.send_status", Some(json!({"guid": "MSG-20"})))]
+        );
+        assert!(conversation(&late_fx).is_none());
+        let chat2_tag = send_status_tag(&late_fx).expect("chat 2 send_status");
+
+        // Now a newer outgoing message lands in chat 2 before MSG-20's response returns.
+        let live_fx = run.handle(live(outgoing_row(2, 21, "MSG-21", "2026-12-12T12:01:05Z")));
+        assert!(send_status_tag(&live_fx).is_none());
+
+        // Late Read response for superseded MSG-20 must be discarded and trigger MSG-21's check.
+        let stale_guid_fx = run.answer(
+            chat2_tag,
+            json!({
+                "ok": true,
+                "guid": "MSG-20",
+                "send_state": "delivered",
+                "status_fields": {
+                    "is_delivered": true,
+                    "date_read": "2026-12-12T12:01:00Z",
+                    "error": 0
+                }
+            }),
+        );
+        assert!(conversation(&stale_guid_fx).is_none());
+        assert_eq!(
+            requests(&stale_guid_fx),
+            [("message.send_status", Some(json!({"guid": "MSG-21"})))]
+        );
+    }
+
+    #[test]
+    fn send_status_polling_cadence_and_terminal_stop() {
+        // 1. Recent message (< 2 min old): polls at send_status_fast (5 s), stops on Read.
+        let mut run = send_status_run("2026-12-12T12:00:10Z");
+        run.handle(open(1));
+        let fx = run.answer(
+            run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:00Z")]}),
+        );
+        let tag = send_status_tag(&fx).expect("initial fast poll");
+        run.answer(
+            tag,
+            json!({
+                "ok": true,
+                "send_state": "delivered",
+                "status_fields": {"is_delivered": true, "error": 0}
+            }),
+        );
+        assert_eq!(requests(&run.tick_at(secs(4))), []);
+        let fast_fx = run.tick_at(secs(5));
+        let tag2 = send_status_tag(&fast_fx).expect("fast tick at 5s");
+
+        // Terminal Read stops polling completely.
+        run.answer(
+            tag2,
+            json!({
+                "ok": true,
+                "send_state": "delivered",
+                "status_fields": {
+                    "is_delivered": true,
+                    "date_read": "2026-12-12T12:00:14Z",
+                    "error": 0
+                }
+            }),
+        );
+        assert!(
+            !requests(&run.tick_at(secs(55)))
+                .iter()
+                .any(|(m, _)| *m == "message.send_status")
+        );
+
+        // 2. Medium-age message (between 2 min and 24 h): polls at send_status_slow (30 s), stops on SentAsSms and Failed.
+        for terminal_payload in [
+            json!({"ok": true, "send_state": "sent", "status_fields": {"was_downgraded": true, "error": 0}}),
+            json!({"ok": true, "send_state": "failed", "status_fields": {"error": 22}}),
+        ] {
+            let mut run = send_status_run("2026-12-12T12:10:00Z");
+            run.handle(open(1));
+            let fx = run.answer(
+                run.tag(1, false),
+                json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:00Z")]}),
+            );
+            let tag = send_status_tag(&fx).expect("initial medium poll");
+            run.answer(
+                tag,
+                json!({"ok": true, "send_state": "pending", "status_fields": null}),
+            );
+            assert_eq!(requests(&run.tick_at(secs(29))), []);
+            let slow_fx = run.tick_at(secs(30));
+            let tag2 = send_status_tag(&slow_fx).expect("slow tick at 30s");
+            run.answer(tag2, terminal_payload);
+            assert!(
+                !requests(&run.tick_at(secs(59)))
+                    .iter()
+                    .any(|(m, _)| *m == "message.send_status")
+            );
+        }
+
+        // 3. Message older than 24 h: checked once on open only, no ongoing polling.
+        let mut old_run = send_status_run("2026-12-14T12:00:00Z");
+        old_run.handle(open(1));
+        let fx = old_run.answer(
+            old_run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:00Z")]}),
+        );
+        let tag = send_status_tag(&fx).expect("single check on open for >24h msg");
+        old_run.answer(
+            tag,
+            json!({"ok": true, "send_state": "delivered", "status_fields": {"is_delivered": true, "error": 0}}),
+        );
+        assert!(
+            !requests(&old_run.tick_at(secs(55)))
+                .iter()
+                .any(|(m, _)| *m == "message.send_status")
+        );
+    }
+
+    #[test]
+    fn send_status_cache_shows_last_known_on_reopen_and_clears_on_reconnect() {
+        let mut run = send_status_run("2026-12-12T12:01:00Z");
+        run.handle(open(1));
+        let fx = run.answer(
+            run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:30Z")]}),
+        );
+        let tag = send_status_tag(&fx).expect("initial poll");
+        run.answer(
+            tag,
+            json!({
+                "ok": true,
+                "send_state": "delivered",
+                "delivered_at": "2026-12-12T12:00:32Z",
+                "status_fields": {"is_delivered": true, "error": 0}
+            }),
+        );
+
+        // Switch away to chat 2 and back to chat 1 (served from ChatCache).
+        run.handle(open(2));
+        run.answer(
+            run.tag(2, false),
+            json!({"messages": [incoming(2, 20, "2026-12-12T12:00:00Z")]}),
+        );
+        let reopen_fx = run.handle(open(1));
+        // Displays cached Delivered immediately AND triggers one refresh.
+        let view = conversation(&reopen_fx).expect("cached chat 1 view");
+        assert_eq!(
+            view.messages[0].delivery,
+            Some(DeliveryStatus::Delivered {
+                at: Some(at_time("2026-12-12T12:00:32Z"))
+            })
+        );
+        assert_eq!(
+            requests(&reopen_fx),
+            [("message.send_status", Some(json!({"guid": "MSG-10"})))]
+        );
+
+        // Dropping the link clears the cache and in-flight state.
+        run.handle(ended());
+        assert!(run.state.send_status_in_flight.is_none());
+        assert!(!run.state.has_send_status);
+        assert!(run.state.delivery_cache.get(1, "MSG-10").is_none());
+
+        // Cache stays bounded at DELIVERY_CACHE_CAPACITY (evicting oldest entries first).
+        for i in 0..=DELIVERY_CACHE_CAPACITY {
+            run.state.delivery_cache.insert(
+                1,
+                format!("MSG-{i}"),
+                DeliveryStatus::Delivered { at: None },
+            );
+        }
+        assert!(run.state.delivery_cache.get(1, "MSG-0").is_none());
+        assert_eq!(
+            run.state
+                .delivery_cache
+                .get(1, &format!("MSG-{DELIVERY_CACHE_CAPACITY}")),
+            Some(DeliveryStatus::Delivered { at: None })
+        );
+    }
+
+    #[test]
+    fn send_status_gates_background_prefetch() {
+        let mut run = send_status_run("2026-12-12T12:01:00Z");
+        run.handle(open(1));
+        // Queue prefetch target while chat 1 is still loading so prefetch waits for idle.
+        let queued_fx = run.handle(prefetch_chats(vec![2]));
+        assert_eq!(tags(&queued_fx), []);
+
+        let fx = run.answer(
+            run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:30Z")]}),
+        );
+        let tag = send_status_tag(&fx).expect("send_status starts first");
+        assert!(
+            !tags(&fx).iter().any(|t| matches!(t, Tag::Prefetch { .. })),
+            "prefetch must not start while send_status is in flight: {fx:?}"
+        );
+        assert!(!run.state.can_prefetch());
+
+        let after_fx = run.answer(
+            tag,
+            json!({"ok": true, "send_state": "delivered", "status_fields": {"is_delivered": true, "error": 0}}),
+        );
+        assert!(
+            tags(&after_fx)
+                .iter()
+                .any(|t| matches!(t, Tag::Prefetch { chat_id: 2, .. })),
+            "prefetch should resume once send_status finishes: {after_fx:?}"
+        );
+
+        // RequestFailed clears in-flight status silently and backs off to the next scheduled tick.
+        let retry_fx = run.tick_at(secs(5));
+        let retry_tag = send_status_tag(&retry_fx).expect("scheduled retry");
+        run.handle(Input::RequestFailed {
+            tag: retry_tag,
+            error: LinkError::Busy,
+        });
+        assert!(run.state.send_status_in_flight.is_none());
+        assert_eq!(requests(&run.tick_at(secs(9))), []);
+        assert!(send_status_tag(&run.tick_at(secs(10))).is_some());
+    }
+
+    #[test]
+    fn send_status_survives_earlier_failed_local_send_and_suppresses_newer_or_active() {
+        let mut run = send_status_run("2026-12-12T12:00:30Z");
+        run.handle(open(1));
+        run.answer(
+            run.tag(1, false),
+            json!({"messages": [outgoing_row(1, 10, "MSG-10", "2026-12-12T12:00:00Z")]}),
+        );
+        // Drain initial MSG-10 status check.
+        let init_tag = Tag::SendStatus {
+            chat_id: 1,
+            open: run.state.opened,
+            seq: run.state.send_status_seq,
+        };
+        run.answer(
+            init_tag,
+            json!({"ok": true, "send_state": "delivered", "status_fields": {"is_delivered": true, "error": 0}}),
+        );
+
+        // Send fails with a retry-safe error -> leaves a NotSent row at 12:00:30Z in `sends`.
+        // Because it is newer than MSG-10 (12:00:00Z), MSG-10's receipt is suppressed.
+        run.handle(Input::Action(Action::SendText {
+            text: "failed attempt".to_owned(),
+        }));
+        let err_fx = run.answer_error(
+            Tag::Send { local: 1 },
+            RpcError {
+                code: -32000,
+                message: "synthetic failure".to_owned(),
+                data: Some(json!({"retry_safe": true})),
+            },
+        );
+        if let Some(view) = conversation(&err_fx) {
+            assert!(
+                view.messages
+                    .iter()
+                    .all(|m| m.key != MessageKey::Row(10) || m.delivery.is_none()),
+                "NotSent newer than latest stored row must suppress its receipt"
+            );
+        }
+
+        // Later at 12:01:00Z, a new outgoing message succeeds and lands as MSG-11.
+        // The earlier NotSent row at 12:00:30Z must NOT disable receipts for MSG-11.
+        run.at = secs(30);
+        run.handle(Input::Action(Action::SendText {
+            text: "second try".to_owned(),
+        }));
+        run.answer(
+            Tag::Send { local: 2 },
+            json!({"ok": true, "id": 11, "guid": "MSG-11"}),
+        );
+        let live_fx = run.handle(live(outgoing_row(1, 11, "MSG-11", "2026-12-12T12:01:00Z")));
+        assert_eq!(
+            requests(&live_fx),
+            [("message.send_status", Some(json!({"guid": "MSG-11"})))]
+        );
+        let msg11_tag = send_status_tag(&live_fx).expect("MSG-11 send_status tag");
+        let delivered_fx = run.answer(
+            msg11_tag,
+            json!({
+                "ok": true,
+                "send_state": "delivered",
+                "delivered_at": "2026-12-12T12:01:02Z",
+                "status_fields": {"is_delivered": true, "error": 0}
+            }),
+        );
+        let view = conversation(&delivered_fx).expect("conversation with MSG-11 receipt");
+        let msg11 = view
+            .messages
+            .iter()
+            .find(|m| m.key == MessageKey::Row(11))
+            .expect("MSG-11");
+        assert_eq!(
+            msg11.delivery,
+            Some(DeliveryStatus::Delivered {
+                at: Some(at_time("2026-12-12T12:01:02Z"))
+            })
+        );
+
+        // An active Sending/Sent local row suppresses receipts even if its local clock timestamp
+        // is earlier than the stored row's timestamp (client/Mac clock skew).
+        run.at = secs(20);
+        let active_fx = run.handle(Input::Action(Action::SendText {
+            text: "skewed active send".to_owned(),
+        }));
+        let active_view = conversation(&active_fx).expect("conversation while active Sending");
+        assert!(active_view.messages.iter().all(|m| m.delivery.is_none()));
+        let sent_no_id_fx = run.answer(Tag::Send { local: 3 }, json!({"ok": true}));
+        let sent_view = conversation(&sent_no_id_fx).expect("conversation while active Sent");
+        assert!(sent_view.messages.iter().all(|m| m.delivery.is_none()));
     }
 }

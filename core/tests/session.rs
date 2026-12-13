@@ -42,6 +42,8 @@ fn timing() -> Timing {
         backoff_max: ms(200),
         backoff_reset_after: ms(1_000),
         prune_interval: ms(600_000),
+        send_status_fast: ms(20),
+        send_status_slow: ms(60),
     }
 }
 

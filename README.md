@@ -204,12 +204,17 @@ A message you send appears at once, marked by its state.
 |---|---|---|
 | `sending…` | imsg has not answered yet. | Wait. |
 | `sent` | imsg sent it. The label goes when the Mac's stored copy of the message replaces the row. | Nothing. |
-| (no label) | Sent, and the Mac's stored copy is shown. | Nothing. |
+| (no label) | Sent, and the Mac's stored copy is shown (or delivery status is not yet available). | Nothing. |
+| `Delivered` | The recipient's device received the latest outgoing message. | Nothing. |
+| `Read HH:MM` / `Read Yesterday` / `Read Mon D` | The recipient read the latest outgoing message (when read receipts are enabled on their side). | Nothing. |
+| `Sent as SMS` | The latest outgoing message fell back to SMS. | Nothing. |
+| `Not delivered` | The Mac reported that the latest outgoing message failed to deliver. | Check the recipient or retry manually. |
 | `not sent` | The message did not leave. | Press `e` to copy it back into the compose line, then send it again. |
 | `may not have sent — check your phone` | The link broke or imsg gave no clear answer. | Look at your phone. If it is missing, copy it back with `e` and send it again. |
 
-tapback never resends a message on its own. While the link is down the compose line is disabled, so
-nothing queues for later.
+Delivery and read receipts appear beneath the latest outgoing message in the open chat when imsg
+supports `message.send_status`. tapback never resends a message on its own. While the link is down
+the compose line is disabled, so nothing queues for later.
 
 ## Status line
 
@@ -227,8 +232,9 @@ nothing queues for later.
 - Send files or photos.
 - Start a new chat.
 - Show typing indicators.
-- Send read receipts or mark chats read on the Mac. A chat you read in tapback stays unread on your
-  phone. tapback only remembers what you have seen, for its own unread dots.
+- Send read receipts or mark chats read on the Mac. tapback displays delivery and read status for
+  your own sent messages, but a chat you read in tapback stays unread on your phone; tapback only
+  remembers what you have seen, for its own unread dots.
 - Send notifications.
 
 ## Where files live

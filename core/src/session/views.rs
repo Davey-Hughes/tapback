@@ -84,6 +84,8 @@ pub struct MessageView {
     pub attachments: Vec<AttachmentView>,
     /// How a send is going; `None` for a row imsg stored.
     pub send_state: Option<SendState>,
+    /// Delivery or read receipt for the latest outgoing stored row in the open live-tail chat.
+    pub delivery: Option<DeliveryStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +151,15 @@ pub enum SendState {
     /// imsg could not say whether the message went out, or the link dropped before it answered.
     /// Never sent again on its own: sending again could deliver it twice.
     MaybeSent,
+}
+
+/// Delivery or read receipt reported by `message.send_status` for an outgoing stored row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    Delivered { at: Option<Timestamp> },
+    Read { at: Option<Timestamp> },
+    SentAsSms,
+    Failed,
 }
 
 /// How opening an attachment is going.
