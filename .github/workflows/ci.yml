@@ -27,3 +27,54 @@ jobs:
       # gates, is enough.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  # The Qt app (gui/qt/): bindings generated from ffi/, QML lint, CMake/Ninja build, and offscreen
+  # CTest on Debug; Release builds all targets with optimisation to catch warnings Debug misses.
+  # Like `macos`, this job runs on GitHub and does not gate Forgejo PRs, so inspect both legs
+  # before merging.
+  gui-macos:
+    name: gui-macos (${{ matrix.build }})
+    runs-on: macos-latest
+    # Fails a hang outside tests rather than running to GitHub's six-hour limit.
+    timeout-minutes: 30
+    strategy:
+      # One leg's failure does not cancel the other: each checks what the other does not.
+      fail-fast: false
+      matrix:
+        build: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v7
+      # The toolchain rust-toolchain.toml names, which Corrosion and the bindgen build with.
+      - run: rustup toolchain install
+      - run: rustc --version
+      - name: Install Homebrew dependencies
+        run: brew install qtbase qtdeclarative corrosion ninja
+      # Cached by tag, which moves together with the `--tag` in the install step below.
+      - name: Cache uniffi-bindgen-cpp
+        id: bindgen
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/uniffi-bindgen-cpp
+          key: gui-macos-bindgen-${{ runner.os }}-${{ runner.arch }}-v0.10.0+v0.31.0
+      # Keep `--tag` literal on one line so scripts/check-gui.sh can verify it matches Forgejo CI.
+      - name: Install uniffi-bindgen-cpp
+        if: steps.bindgen.outputs.cache-hit != 'true'
+        run: cargo install uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0 --locked
+      - name: Cache Cargo crates
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            build/cargo
+          key: gui-macos-cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.build }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'core/Cargo.toml', 'tui/Cargo.toml', 'ffi/Cargo.toml', 'rust-toolchain.toml') }}
+      - name: Configure
+        run: cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build }} -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+      - name: qmllint
+        if: matrix.build == 'Debug'
+        run: cmake --build build --target all_qmllint
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        if: matrix.build == 'Debug'
+        run: ctest --test-dir build --output-on-failure --no-tests=error

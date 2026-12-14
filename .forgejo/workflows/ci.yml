@@ -123,6 +123,104 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # The Qt app (gui/qt/): clang-format, qmllint, C++ bindings generated from ffi/, offscreen CTest
+  # tests, a line-coverage floor under gui/qt/src/, and a Release build of every target (tests
+  # built, not run). It runs on Arch, matching the target desktop packages, with nothing cached
+  # because this runner runs no JS actions. No path filter: a change to core/ or ffi/ can break the
+  # app. It waits for `rust`, so the faster job reports first and the two never build side by side
+  # on one runner. scripts/check-gui.sh runs these same steps locally: change it with this job.
+  gui:
+    name: gui
+    needs: rust
+    runs-on: docker
+    # A hang outside the tests, which CTest limits one by one (gui/qt/CMakeLists.txt), fails the
+    # job rather than holding the runner until its own limit: a download, pacman, or a build.
+    timeout-minutes: 30
+    container:
+      image: archlinux:base-devel
+    steps:
+      # The keyring first: pacman checks every package against the keyring it has before it
+      # installs any, a new keyring among them, and the runner's copy of the image only ages.
+      # `pacman-key --init` ensures a local signing key exists if the base image lacks one.
+      #
+      # git for the checkout, which the image lacks. corrosion depends on `rust`, which rustup
+      # provides; without rustup here, Arch's rust package comes in instead and ignores
+      # rust-toolchain.toml. The check below asserts rustup provides `rust`.
+      - name: Install the tools
+        run: |
+          pacman-key --init
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -Su --noconfirm --needed git rustup cmake ninja clang corrosion qt6-base qt6-declarative gcovr
+          [ "$(pacman -Qq rust)" = rustup ] || {
+            echo "error: Arch's rust package came in, and ignores rust-toolchain.toml" >&2
+            exit 1
+          }
+
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+
+      # The toolchain rust-toolchain.toml names, which Corrosion and the bindgen build with.
+      - name: Install Rust
+        run: rustup toolchain install
+
+      # So the log says which Rust this was.
+      - run: rustc --version
+
+      # Our C++ against gui/qt/.clang-format, before the slow steps. An empty list stops it, as
+      # clang-format given no file reads an empty stdin and passes.
+      - name: clang-format
+        run: |
+          [ -n "$(git ls-files 'gui/qt/*.cpp' 'gui/qt/*.h' 'gui/qt/*.hpp')" ] || {
+            echo "error: no C++ under gui/qt/ for clang-format to check" >&2
+            exit 1
+          }
+          git ls-files -z 'gui/qt/*.cpp' 'gui/qt/*.h' 'gui/qt/*.hpp' | xargs -0 clang-format --dry-run -Werror
+
+      # The bindgen, outside the workspace: as a member, every clippy run would compile it. Its
+      # tag names the uniffi it is built against, which the root Cargo.toml pins: the two move
+      # together, and the same line is in .github/workflows/ci.yml. scripts/check-gui.sh reads the
+      # tag out of this line, so it stays the one such line in this file.
+      - name: Install uniffi-bindgen-cpp
+        run: cargo install uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0 --locked
+
+      # Built for gcov, so that the tests run once and the floor below reads what they reached.
+      - run: cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DTAPBACK_COVERAGE=ON
+
+      # Our QML, against the types our C++ gives it, which this builds first, the Rust under it
+      # included. A warning fails it, as gui/qt/.qmllint.ini says.
+      - name: qmllint
+        run: cmake --build build --target all_qmllint
+
+      # A warning in our C++, or in the C++ Qt generates for it, fails the build; one in the
+      # bindings' generated .cpp, or in the QML plugin's, does not, as gui/qt/CMakeLists.txt says.
+      # Finding no tests fails the step, as CTest alone passes with none run.
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+
+      # The share of our C++'s lines the tests reach (gui/qt/src/, less main.cpp, which only wires
+      # the parts together), and the floor it must not fall under, as the Rust's in the rust job.
+      # A line counts as reached when any copy of it the compiler made ran: a destructor's line has
+      # one per kind of destructor, and the deleting one never runs here. scripts/check-gui.sh
+      # reads the floor out of the `cpp_floor=` line below, so it stays a line of its own and the
+      # one such line in this file.
+      - name: C++ coverage
+        run: |
+          cpp_floor=90
+          gcovr --root . --filter gui/qt/src/ --exclude gui/qt/src/main.cpp --merge-lines --fail-under-line "$cpp_floor" build
+
+      # A Release build of every target, the tests built but not run: optimisation brings out GCC
+      # warnings that the Debug build never runs.
+      - run: cmake -S gui/qt -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build-release
+
   # The tests of scripts/forge-commit-message.mjs, the script pr-title.yml and merge-message.yml
   # run. Neither of those runs a test, so without this job the script's tests would run nowhere. A
   # job of its own because the Rust image carries no node. Node and git alone: the tests stand a

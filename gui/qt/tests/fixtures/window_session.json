@@ -1,0 +1,1040 @@
+{
+  "replies": {
+    "status": {
+      "version": "0.21.2",
+      "database": {
+        "path": "/Users/example/Library/Messages/chat.db",
+        "ready": true
+      },
+      "contacts": {
+        "available": true
+      },
+      "methods": [
+        "initialize",
+        "status",
+        "watch.subscribe",
+        "watch.unsubscribe",
+        "chats.list",
+        "chats.get",
+        "messages.history",
+        "messages.search",
+        "message.send_status",
+        "send"
+      ]
+    },
+    "watch.subscribe": {
+      "subscription": 1
+    },
+    "chats.list": {
+      "chats": [
+        {
+          "id": 1,
+          "guid": "iMessage;-;+15555550101",
+          "name": "Alex Example",
+          "display_name": "",
+          "contact_name": "Alex Example",
+          "identifier": "+15555550101",
+          "service": "iMessage",
+          "last_message_at": "2026-12-09T12:30:00.000Z",
+          "is_group": false,
+          "participants": [
+            "+15555550101"
+          ],
+          "unread_count": 2
+        },
+        {
+          "id": 2,
+          "guid": "iMessage;+;chat000000000000001",
+          "name": "Weekend plans",
+          "display_name": "Weekend plans",
+          "identifier": "chat000000000000001",
+          "service": "iMessage",
+          "last_message_at": "2026-12-09T11:00:00.000Z",
+          "is_group": true,
+          "participants": [
+            "+15555550101",
+            "+15555550102",
+            "sam@example.com"
+          ],
+          "unread_count": 0
+        },
+        {
+          "id": 3,
+          "guid": "iMessage;-;unknown@example.com",
+          "name": "unknown@example.com",
+          "identifier": "unknown@example.com",
+          "service": "iMessage",
+          "last_message_at": "2026-12-08T08:00:00.000Z",
+          "is_group": false,
+          "participants": [
+            "unknown@example.com"
+          ],
+          "unread_count": 0
+        }
+      ]
+    },
+    "messages.history": {
+      "messages": [
+        {
+          "id": 20,
+          "chat_id": 1,
+          "guid": "MSG-A020",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 20",
+          "created_at": "2026-12-07T12:19:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 19,
+          "chat_id": 1,
+          "guid": "MSG-A019",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 19",
+          "created_at": "2026-12-07T12:18:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 18,
+          "chat_id": 1,
+          "guid": "MSG-A018",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 18",
+          "created_at": "2026-12-07T12:17:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 17,
+          "chat_id": 1,
+          "guid": "MSG-A017",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 17",
+          "created_at": "2026-12-07T12:16:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 16,
+          "chat_id": 1,
+          "guid": "MSG-A016",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 16",
+          "created_at": "2026-12-07T12:15:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 15,
+          "chat_id": 1,
+          "guid": "MSG-A015",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 15",
+          "created_at": "2026-12-07T12:14:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 14,
+          "chat_id": 1,
+          "guid": "MSG-A014",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 14",
+          "created_at": "2026-12-07T12:13:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 13,
+          "chat_id": 1,
+          "guid": "MSG-A013",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 13",
+          "created_at": "2026-12-07T12:12:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 12,
+          "chat_id": 1,
+          "guid": "MSG-A012",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 12",
+          "created_at": "2026-12-07T12:11:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 11,
+          "chat_id": 1,
+          "guid": "MSG-A011",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 11",
+          "created_at": "2026-12-07T12:10:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 10,
+          "chat_id": 1,
+          "guid": "MSG-A010",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 10",
+          "created_at": "2026-12-07T12:09:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 9,
+          "chat_id": 1,
+          "guid": "MSG-A009",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 9",
+          "created_at": "2026-12-07T12:08:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 8,
+          "chat_id": 1,
+          "guid": "MSG-A008",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 8",
+          "created_at": "2026-12-07T12:07:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 7,
+          "chat_id": 1,
+          "guid": "MSG-A007",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 7",
+          "created_at": "2026-12-07T12:06:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 6,
+          "chat_id": 1,
+          "guid": "MSG-A006",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 6",
+          "created_at": "2026-12-07T12:05:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 5,
+          "chat_id": 1,
+          "guid": "MSG-A005",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 5",
+          "created_at": "2026-12-07T12:04:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 4,
+          "chat_id": 1,
+          "guid": "MSG-A004",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 4",
+          "created_at": "2026-12-07T12:03:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 3,
+          "chat_id": 1,
+          "guid": "MSG-A003",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 3",
+          "created_at": "2026-12-07T12:02:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 2,
+          "chat_id": 1,
+          "guid": "MSG-A002",
+          "sender": "+15555550100",
+          "is_from_me": true,
+          "is_read": true,
+          "text": "Archived message 2",
+          "created_at": "2026-12-07T12:01:00.000Z",
+          "attachments": [],
+          "reactions": []
+        },
+        {
+          "id": 1,
+          "chat_id": 1,
+          "guid": "MSG-A001",
+          "sender": "+15555550101",
+          "sender_name": "Alex Example",
+          "is_from_me": false,
+          "is_read": true,
+          "text": "Archived message 1",
+          "created_at": "2026-12-07T12:00:00.000Z",
+          "attachments": [],
+          "reactions": []
+        }
+      ]
+    },
+    "message.send_status": {
+      "ok": true,
+      "guid": "MSG-0002",
+      "send_state": "delivered",
+      "service": "iMessage",
+      "status_fields": {
+        "is_sent": true,
+        "is_delivered": true,
+        "is_finished": true,
+        "error": 0,
+        "date_delivered": "2026-12-09T12:05:10.000Z",
+        "date_read": null,
+        "was_downgraded": false
+      }
+    }
+  },
+  "once": {
+    "messages.history": [
+      {
+        "result": {
+          "messages": [
+            {
+              "id": 103,
+              "chat_id": 1,
+              "guid": "MSG-0003",
+              "reply_to_guid": "MSG-0002",
+              "sender": "+15555550101",
+              "sender_name": "Alex Example",
+              "is_from_me": false,
+              "is_read": false,
+              "text": "Here is the menu",
+              "created_at": "2026-12-09T12:30:00.000Z",
+              "edited_at": "2026-12-09T12:31:00.000Z",
+              "attachments": [
+                {
+                  "filename": "~/Library/Messages/Attachments/ab/11/IMG_0001.heic",
+                  "transfer_name": "IMG_0001.heic",
+                  "uti": "public.heic",
+                  "mime_type": "image/heic",
+                  "total_bytes": 2048000,
+                  "is_sticker": false,
+                  "missing": false,
+                  "original_path": "/Users/example/Library/Messages/Attachments/ab/11/IMG_0001.heic"
+                }
+              ],
+              "reactions": []
+            },
+            {
+              "id": 102,
+              "chat_id": 1,
+              "guid": "MSG-0002",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "text": "Yes, noon works.",
+              "created_at": "2026-12-09T12:05:00.000Z",
+              "attachments": [],
+              "reactions": [
+                {
+                  "id": 110,
+                  "type": "like",
+                  "sender": "+15555550101",
+                  "sender_name": "Alex Example",
+                  "is_from_me": false
+                }
+              ]
+            },
+            {
+              "id": 101,
+              "chat_id": 1,
+              "guid": "MSG-0001",
+              "sender": "+15555550101",
+              "sender_name": "Alex Example",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Are we still on for lunch?",
+              "created_at": "2026-12-08T12:00:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 100,
+              "chat_id": 1,
+              "guid": "MSG-E100",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 100",
+              "created_at": "2026-12-08T09:46:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 99,
+              "chat_id": 1,
+              "guid": "MSG-E099",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 99",
+              "created_at": "2026-12-08T09:45:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 98,
+              "chat_id": 1,
+              "guid": "MSG-E098",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 98",
+              "created_at": "2026-12-08T09:44:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 97,
+              "chat_id": 1,
+              "guid": "MSG-E097",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 97",
+              "created_at": "2026-12-08T09:43:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 96,
+              "chat_id": 1,
+              "guid": "MSG-E096",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 96",
+              "created_at": "2026-12-08T09:42:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 95,
+              "chat_id": 1,
+              "guid": "MSG-E095",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 95",
+              "created_at": "2026-12-08T09:41:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 94,
+              "chat_id": 1,
+              "guid": "MSG-E094",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 94",
+              "created_at": "2026-12-08T09:40:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 93,
+              "chat_id": 1,
+              "guid": "MSG-E093",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 93",
+              "created_at": "2026-12-08T09:39:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 92,
+              "chat_id": 1,
+              "guid": "MSG-E092",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 92",
+              "created_at": "2026-12-08T09:38:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 91,
+              "chat_id": 1,
+              "guid": "MSG-E091",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 91",
+              "created_at": "2026-12-08T09:37:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 90,
+              "chat_id": 1,
+              "guid": "MSG-E090",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 90",
+              "created_at": "2026-12-08T09:36:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 89,
+              "chat_id": 1,
+              "guid": "MSG-E089",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 89",
+              "created_at": "2026-12-08T09:35:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 88,
+              "chat_id": 1,
+              "guid": "MSG-E088",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 88",
+              "created_at": "2026-12-08T09:34:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 87,
+              "chat_id": 1,
+              "guid": "MSG-E087",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 87",
+              "created_at": "2026-12-08T09:33:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 86,
+              "chat_id": 1,
+              "guid": "MSG-E086",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 86",
+              "created_at": "2026-12-08T09:32:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 85,
+              "chat_id": 1,
+              "guid": "MSG-E085",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 85",
+              "created_at": "2026-12-08T09:31:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 84,
+              "chat_id": 1,
+              "guid": "MSG-E084",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 84",
+              "created_at": "2026-12-08T09:30:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 83,
+              "chat_id": 1,
+              "guid": "MSG-E083",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 83",
+              "created_at": "2026-12-08T09:29:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 82,
+              "chat_id": 1,
+              "guid": "MSG-E082",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 82",
+              "created_at": "2026-12-08T09:28:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 81,
+              "chat_id": 1,
+              "guid": "MSG-E081",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 81",
+              "created_at": "2026-12-08T09:27:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 80,
+              "chat_id": 1,
+              "guid": "MSG-E080",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 80",
+              "created_at": "2026-12-08T09:26:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 79,
+              "chat_id": 1,
+              "guid": "MSG-E079",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 79",
+              "created_at": "2026-12-08T09:25:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 78,
+              "chat_id": 1,
+              "guid": "MSG-E078",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 78",
+              "created_at": "2026-12-08T09:24:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 77,
+              "chat_id": 1,
+              "guid": "MSG-E077",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 77",
+              "created_at": "2026-12-08T09:23:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 76,
+              "chat_id": 1,
+              "guid": "MSG-E076",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 76",
+              "created_at": "2026-12-08T09:22:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 75,
+              "chat_id": 1,
+              "guid": "MSG-E075",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 75",
+              "created_at": "2026-12-08T09:21:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 74,
+              "chat_id": 1,
+              "guid": "MSG-E074",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 74",
+              "created_at": "2026-12-08T09:20:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 73,
+              "chat_id": 1,
+              "guid": "MSG-E073",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 73",
+              "created_at": "2026-12-08T09:19:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 72,
+              "chat_id": 1,
+              "guid": "MSG-E072",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 72",
+              "created_at": "2026-12-08T09:18:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 71,
+              "chat_id": 1,
+              "guid": "MSG-E071",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 71",
+              "created_at": "2026-12-08T09:17:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 70,
+              "chat_id": 1,
+              "guid": "MSG-E070",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 70",
+              "created_at": "2026-12-08T09:16:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 69,
+              "chat_id": 1,
+              "guid": "MSG-E069",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 69",
+              "created_at": "2026-12-08T09:15:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 68,
+              "chat_id": 1,
+              "guid": "MSG-E068",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 68",
+              "created_at": "2026-12-08T09:14:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 67,
+              "chat_id": 1,
+              "guid": "MSG-E067",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 67",
+              "created_at": "2026-12-08T09:13:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 66,
+              "chat_id": 1,
+              "guid": "MSG-E066",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 66",
+              "created_at": "2026-12-08T09:12:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 65,
+              "chat_id": 1,
+              "guid": "MSG-E065",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 65",
+              "created_at": "2026-12-08T09:11:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 64,
+              "chat_id": 1,
+              "guid": "MSG-E064",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 64",
+              "created_at": "2026-12-08T09:10:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 63,
+              "chat_id": 1,
+              "guid": "MSG-E063",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 63",
+              "created_at": "2026-12-08T09:09:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 62,
+              "chat_id": 1,
+              "guid": "MSG-E062",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 62",
+              "created_at": "2026-12-08T09:08:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 61,
+              "chat_id": 1,
+              "guid": "MSG-E061",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 61",
+              "created_at": "2026-12-08T09:07:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 60,
+              "chat_id": 1,
+              "guid": "MSG-E060",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 60",
+              "created_at": "2026-12-08T09:06:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 59,
+              "chat_id": 1,
+              "guid": "MSG-E059",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 59",
+              "created_at": "2026-12-08T09:05:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 58,
+              "chat_id": 1,
+              "guid": "MSG-E058",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 58",
+              "created_at": "2026-12-08T09:04:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 57,
+              "chat_id": 1,
+              "guid": "MSG-E057",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 57",
+              "created_at": "2026-12-08T09:03:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 56,
+              "chat_id": 1,
+              "guid": "MSG-E056",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 56",
+              "created_at": "2026-12-08T09:02:00.000Z",
+              "attachments": [],
+              "reactions": []
+            },
+            {
+              "id": 55,
+              "chat_id": 1,
+              "guid": "MSG-E055",
+              "sender": "+15555550101",
+              "is_from_me": false,
+              "is_read": true,
+              "text": "Earlier message 55",
+              "created_at": "2026-12-08T09:01:00.000Z",
+              "attachments": [],
+              "reactions": [],
+              "sender_name": "Alex Example"
+            },
+            {
+              "id": 54,
+              "chat_id": 1,
+              "guid": "MSG-E054",
+              "sender": "+15555550100",
+              "is_from_me": true,
+              "is_read": true,
+              "text": "Earlier message 54",
+              "created_at": "2026-12-08T09:00:00.000Z",
+              "attachments": [],
+              "reactions": []
+            }
+          ]
+        }
+      }
+    ],
+    "send": [
+      {
+        "result": {
+          "ok": true,
+          "id": 900,
+          "guid": "MSG-0900"
+        },
+        "notify": [
+          {
+            "jsonrpc": "2.0",
+            "method": "message",
+            "params": {
+              "subscription": 1,
+              "message": {
+                "id": 900,
+                "chat_id": 1,
+                "guid": "MSG-0900",
+                "sender": "+15555550100",
+                "is_from_me": true,
+                "text": "$LAST_TEXT",
+                "created_at": "2026-12-09T12:35:00.000Z",
+                "attachments": [],
+                "reactions": []
+              }
+            }
+          }
+        ]
+      },
+      {
+        "error": {
+          "code": -32001,
+          "message": "Send failed",
+          "data": {
+            "retry_safe": true,
+            "disposition": "not_started"
+          }
+        }
+      }
+    ]
+  }
+}
