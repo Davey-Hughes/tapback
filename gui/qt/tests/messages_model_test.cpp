@@ -880,6 +880,113 @@ private slots:
             QCOMPARE(model.index(6, 0).data(MessagesModel::MessageIdRole).toLongLong(), 904);
         }
     }
+
+    void matchingMessageIdsAndRowLookup() {
+        MessagesModel model;
+        QAbstractItemModelTester tester(&model,
+                                        QAbstractItemModelTester::FailureReportingMode::QtTest);
+        const QDateTime now(QDate(2026, 12, 12), QTime(15, 30), QTimeZone::utc());
+
+        QCOMPARE(model.matchingMessageIds(QStringLiteral("menu")), (std::vector<qint64>{}));
+        QCOMPARE(model.rowForMessageId(101), -1);
+        QVERIFY(!model.closestRowIdTo(utcMs(2026, 12, 12, 10, 0)).has_value());
+
+        // Local-only model has no row IDs for lookup or closestRowIdTo.
+        model.setDirectConversation(
+            tapback_ffi::DirectConversationView{
+                .to = "+15555550101",
+                .messages = {makeLocalMessage(1, "menu", utcMs(2026, 12, 12, 10, 0),
+                                              tapback_ffi::SendState::kSending)},
+                .can_send = true,
+            },
+            now);
+        QCOMPARE(model.matchingMessageIds(QStringLiteral("menu")), (std::vector<qint64>{}));
+        QCOMPARE(model.rowForMessageId(1), -1);
+        QVERIFY(!model.closestRowIdTo(utcMs(2026, 12, 12, 10, 0)).has_value());
+
+        std::vector<tapback_ffi::MessageView> msgs;
+
+        // 101: matches body text case-insensitively.
+        msgs.push_back(makeRowMessage(101, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"Check the MENU"}},
+                                      utcMs(2026, 12, 12, 10, 0)));
+
+        // 102: incoming group sender name matches "menu".
+        msgs.push_back(makeRowMessage(102, false, "Menu Bot",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"Ready"}},
+                                      utcMs(2026, 12, 12, 10, 10)));
+
+        // 103: outgoing group message with matching sender is NOT matched on sender.
+        msgs.push_back(makeRowMessage(103, true, "Menu Bot",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"On it"}},
+                                      utcMs(2026, 12, 12, 10, 20)));
+
+        // 104: reply quote matches "menu".
+        auto m104 = makeRowMessage(104, false, "Sam Example",
+                                   tapback_ffi::Body{tapback_ffi::Body::kText{"Sounds good"}},
+                                   utcMs(2026, 12, 12, 10, 30));
+        m104.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"lunch menu?"}};
+        msgs.push_back(std::move(m104));
+
+        // 105: attachment filename matches "menu", with Unknown reply.
+        auto m105 = makeRowMessage(105, true, std::nullopt,
+                                   tapback_ffi::Body{tapback_ffi::Body::kText{"See attached"}},
+                                   utcMs(2026, 12, 12, 10, 40));
+        m105.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}};
+        m105.attachments.push_back(tapback_ffi::AttachmentView{
+            tapback_ffi::AttachmentKind::kFile, "Dinner_Menu.pdf", 4096,
+            tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}}});
+        msgs.push_back(std::move(m105));
+
+        // 106: Unsent is ignored even when sender/reply/attachment contain "menu".
+        auto m106 =
+            makeRowMessage(106, false, "Menu Bot", tapback_ffi::Body{tapback_ffi::Body::kUnsent{}},
+                           utcMs(2026, 12, 12, 10, 50));
+        m106.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"menu"}};
+        m106.attachments.push_back(tapback_ffi::AttachmentView{
+            tapback_ffi::AttachmentKind::kFile, "menu.pdf", 1024,
+            tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}}});
+        msgs.push_back(std::move(m106));
+
+        // 107: Unsupported is ignored even when sender/reply/attachment contain "menu".
+        auto m107 = makeRowMessage(107, false, "Menu Bot",
+                                   tapback_ffi::Body{tapback_ffi::Body::kUnsupported{}},
+                                   utcMs(2026, 12, 12, 11, 0));
+        m107.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"menu"}};
+        msgs.push_back(std::move(m107));
+
+        // Local(108): local row is ignored even though body matches "menu".
+        msgs.push_back(makeLocalMessage(108, "menu draft", utcMs(2026, 12, 12, 11, 2),
+                                        tapback_ffi::SendState::kSending));
+
+        model.setConversation(makeConversation(50, true, msgs), now);
+
+        QCOMPARE(model.matchingMessageIds(QString()), (std::vector<qint64>{}));
+        QCOMPARE(model.matchingMessageIds(QStringLiteral("   ")), (std::vector<qint64>{}));
+        QCOMPARE(model.matchingMessageIds(QStringLiteral("  menu  ")),
+                 (std::vector<qint64>{101, 102, 104, 105}));
+
+        // In 1:1 chat, incoming sender does not match.
+        model.setConversation(makeConversation(51, false, msgs), now);
+        QCOMPARE(model.matchingMessageIds(QStringLiteral("menu")),
+                 (std::vector<qint64>{101, 104, 105}));
+
+        // rowForMessageId returns display index for kRow and ignores kLocal IDs.
+        QCOMPARE(model.rowForMessageId(101), 0);
+        QCOMPARE(model.rowForMessageId(104), 3);
+        QCOMPARE(model.rowForMessageId(107), 6);
+        QCOMPARE(model.rowForMessageId(108), -1);
+        QCOMPARE(model.rowForMessageId(999), -1);
+
+        // closestRowIdTo picks nearest kRow by absolute timestamp distance, ignoring kLocal.
+        QCOMPARE(model.closestRowIdTo(utcMs(2026, 12, 12, 9, 0)), std::optional<qint64>{101});
+        QCOMPARE(model.closestRowIdTo(utcMs(2026, 12, 12, 10, 26)), std::optional<qint64>{104});
+        QCOMPARE(model.closestRowIdTo(utcMs(2026, 12, 12, 10, 30)), std::optional<qint64>{104});
+        // Exact tie between 101 (10:00) and 102 (10:10) prefers earlier row 101.
+        QCOMPARE(model.closestRowIdTo(utcMs(2026, 12, 12, 10, 5)), std::optional<qint64>{101});
+        // 11:02 is closer to Local(108) at 11:02, so it must pick Row(107) at 11:00.
+        QCOMPARE(model.closestRowIdTo(utcMs(2026, 12, 12, 11, 2)), std::optional<qint64>{107});
+    }
 };
 
 TAPBACK_OFFSCREEN_TEST_MAIN(MessagesModelTest)

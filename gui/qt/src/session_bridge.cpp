@@ -3,7 +3,12 @@
 #include "overloaded.h"
 #include "window_settings.h"
 
+#include <QBuffer>
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QIODevice>
 #include <QMetaObject>
+#include <QSet>
 
 #include <algorithm>
 #include <variant>
@@ -11,17 +16,47 @@
 namespace {
 
 constexpr size_t kPrefetchChatLimit = 10;
+constexpr size_t kMaxSentAttachmentHistory = 64;
+
+bool stagedAttachmentEquals(const tapback_ffi::StagedAttachmentInfo &a,
+                            const tapback_ffi::StagedAttachmentInfo &b) {
+    return a.path == b.path && a.name == b.name && a.bytes == b.bytes && a.kind == b.kind;
+}
+
+QString stagedAttachmentKindString(tapback_ffi::AttachmentKind kind) {
+    if (kind == tapback_ffi::AttachmentKind::kPhoto) {
+        return QStringLiteral("photo");
+    }
+    return QStringLiteral("file");
+}
 
 } // namespace
 
 SessionBridge::SessionBridge(std::unique_ptr<SessionPort> port, bool readOnly,
-                             WindowSettings *settings, Clock clock, QObject *parent)
+                             WindowSettings *settings, Clock clock,
+                             ClipboardImageReader clipboardReader,
+                             std::chrono::milliseconds searchDebounce, QObject *parent)
     : QObject(parent), port_(std::move(port)), readOnly_(readOnly), settings_(settings),
       clock_(clock ? std::move(clock) : [] { return QDateTime::currentDateTime(); }),
-      chats_(new ChatsModel(this)), messages_(new MessagesModel(this)),
+      clipboardReader_(clipboardReader
+                           ? std::move(clipboardReader)
+                           : [] {
+                                 const QClipboard *cb = QGuiApplication::clipboard();
+                                 return cb ? cb->image() : QImage();
+                             }),
+      searchDebounce_(searchDebounce), chats_(new ChatsModel(this)),
+      messages_(new MessagesModel(this)), search_(new SearchModel(this)),
+      newChat_(new NewChatModel(
+          [this](const std::string &a, const std::string &b) {
+              return port_->handlesMatch(a, b);
+          },
+          [this](const std::string &raw) { return port_->validateDirectHandle(raw); }, this)),
       statusText_(tapback::fmt::formatLinkStatus(
           tapback_ffi::LinkState{tapback_ffi::LinkState::kConnecting{}}, now())) {
     Q_ASSERT(port_ != nullptr);
+
+    searchDebounceTimer_.setSingleShot(true);
+    connect(&searchDebounceTimer_, &QTimer::timeout, this, &SessionBridge::submitSearchNow);
 
     if (settings_) {
         knownContactsOnly_ = settings_->knownContactsOnly();
@@ -41,6 +76,7 @@ SessionBridge::SessionBridge(std::unique_ptr<SessionPort> port, bool readOnly,
 }
 
 SessionBridge::~SessionBridge() {
+    searchDebounceTimer_.stop();
     closing_.store(true, std::memory_order_release);
     if (port_) {
         port_->close();
@@ -53,6 +89,10 @@ SessionBridge::~SessionBridge() {
 ChatsModel *SessionBridge::chats() const { return chats_; }
 
 MessagesModel *SessionBridge::messages() const { return messages_; }
+
+SearchModel *SessionBridge::search() const { return search_; }
+
+NewChatModel *SessionBridge::newChat() const { return newChat_; }
 
 bool SessionBridge::linkConnected() const { return linkConnected_; }
 
@@ -103,6 +143,42 @@ bool SessionBridge::windowActive() const { return windowActive_; }
 
 bool SessionBridge::atBottom() const { return atBottom_; }
 
+QString SessionBridge::activeSearchQuery() const { return activeSearchQuery_; }
+
+int SessionBridge::searchMatchCount() const { return static_cast<int>(searchMatchIds_.size()); }
+
+int SessionBridge::currentSearchMatchIndex() const { return currentSearchMatchIndex_; }
+
+bool SessionBridge::hasStagedAttachment() const { return activeStagedAttachment().has_value(); }
+
+QString SessionBridge::stagedAttachmentName() const {
+    const auto staged = activeStagedAttachment();
+    return staged ? QString::fromStdString(staged->name) : QString();
+}
+
+QString SessionBridge::stagedAttachmentSizeText() const {
+    const auto staged = activeStagedAttachment();
+    return staged ? tapback::fmt::formatFileSize(staged->bytes) : QString();
+}
+
+QString SessionBridge::stagedAttachmentKind() const {
+    const auto staged = activeStagedAttachment();
+    return staged ? stagedAttachmentKindString(staged->kind) : QString();
+}
+
+QString SessionBridge::stagedAttachmentPath() const {
+    const auto staged = activeStagedAttachment();
+    return staged ? QString::fromStdString(staged->path) : QString();
+}
+
+QUrl SessionBridge::stagedAttachmentPreviewUrl() const {
+    const auto staged = activeStagedAttachment();
+    if (!staged || staged->kind != tapback_ffi::AttachmentKind::kPhoto) {
+        return {};
+    }
+    return QUrl::fromLocalFile(QString::fromStdString(staged->path));
+}
+
 void SessionBridge::setDraftText(const QString &text) {
     const auto target = activeComposeTarget();
     if (!target || drafts_.value(*target) == text) {
@@ -138,6 +214,10 @@ void SessionBridge::openChat(qint64 chatId) {
     if (closing_.load(std::memory_order_acquire)) {
         return;
     }
+    pendingDirectTo_.reset();
+    closingDirect_ = closingDirect_ || isDirect_;
+    pendingSearchJump_.reset();
+    pendingRecenter_.reset();
     sendAction(tapback_ffi::Action{tapback_ffi::Action::kOpenChat{static_cast<int64_t>(chatId)}});
 }
 
@@ -146,6 +226,7 @@ void SessionBridge::loadOlder() {
         loadingOlder_) {
         return;
     }
+    pendingRecenter_.reset();
     sendAction(tapback_ffi::Action{tapback_ffi::Action::kLoadOlder{}});
 }
 
@@ -154,6 +235,7 @@ void SessionBridge::loadNewer() {
         loadingNewer_) {
         return;
     }
+    pendingRecenter_.reset();
     sendAction(tapback_ffi::Action{tapback_ffi::Action::kLoadNewer{}});
 }
 
@@ -161,6 +243,8 @@ void SessionBridge::jumpToLatest() {
     if (closing_.load(std::memory_order_acquire) || !hasActiveChat_ || isDirect_) {
         return;
     }
+    pendingSearchJump_.reset();
+    pendingRecenter_.reset();
     sendAction(tapback_ffi::Action{tapback_ffi::Action::kJumpToLatest{}});
 }
 
@@ -172,13 +256,40 @@ void SessionBridge::sendCurrentDraft() {
     if (!target) {
         return;
     }
+    if (auto stagedIt = stagedAttachments_.find(*target); stagedIt != stagedAttachments_.end()) {
+        const tapback_ffi::StagedAttachmentInfo staged = std::move(stagedIt.value());
+        stagedAttachments_.erase(stagedIt);
+        emit stagedAttachmentChanged();
+
+        std::optional<std::string> caption;
+        if (auto draftIt = drafts_.find(*target); draftIt != drafts_.end()) {
+            const QString rawCaption = std::move(draftIt.value());
+            drafts_.erase(draftIt);
+            emit draftTextChanged();
+            if (!rawCaption.trimmed().isEmpty()) {
+                caption = rawCaption.toStdString();
+            }
+        }
+
+        recordPendingSentAttachment(*target, staged.name, staged.path);
+        pendingRecenter_.reset();
+        sendAction(tapback_ffi::Action{tapback_ffi::Action::kSendAttachment{
+            .path = staged.path,
+            .text = std::move(caption),
+        }});
+        emit scrollToBottomRequested();
+        return;
+    }
+
     const QString text = drafts_.value(*target);
     if (text.trimmed().isEmpty()) {
         return;
     }
     drafts_.remove(*target);
     emit draftTextChanged();
+    pendingRecenter_.reset();
     sendAction(tapback_ffi::Action{tapback_ffi::Action::kSendText{text.toStdString()}});
+    emit scrollToBottomRequested();
 }
 
 void SessionBridge::openAttachment(qint64 messageId, int index) {
@@ -221,15 +332,37 @@ void SessionBridge::retryFailedMessage(qint64 localId) {
     if (!bodyText) {
         return;
     }
+
+    bool restoredAny = false;
     const QString failedText = QString::fromStdString(bodyText->v1);
-    if (failedText.trimmed().isEmpty()) {
-        return;
+    if (!failedText.trimmed().isEmpty()) {
+        const QString current = drafts_.value(*target);
+        const QString next =
+            current.trimmed().isEmpty() ? failedText : (current + QLatin1Char('\n') + failedText);
+        setDraftText(next);
+        restoredAny = true;
     }
-    const QString current = drafts_.value(*target);
-    const QString next =
-        current.trimmed().isEmpty() ? failedText : (current + QLatin1Char('\n') + failedText);
-    setDraftText(next);
-    emit focusComposeRequested();
+
+    const uint64_t localKey = static_cast<uint64_t>(localId);
+    if (!msg->attachments.empty()) {
+        if (auto pathIt = sentAttachmentPaths_.find(localKey);
+            pathIt != sentAttachmentPaths_.end()) {
+            const AttachmentInspectResult inspect = port_->inspectAttachment(pathIt->second);
+            if (inspect.info.has_value()) {
+                setStagedAttachment(*target, *inspect.info);
+            } else {
+                const QString err = inspect.error.isEmpty()
+                                        ? QStringLiteral("file no longer available")
+                                        : inspect.error;
+                setActivityText(QStringLiteral("Cannot re-attach: %1").arg(err));
+            }
+            restoredAny = true;
+        }
+    }
+
+    if (restoredAny) {
+        emit focusComposeRequested();
+    }
 }
 
 void SessionBridge::reconnect() {
@@ -252,6 +385,7 @@ void SessionBridge::setKnownContactsOnly(bool on) {
 }
 
 void SessionBridge::quit() {
+    searchDebounceTimer_.stop();
     closing_.store(true, std::memory_order_release);
     if (port_) {
         port_->close();
@@ -263,6 +397,307 @@ void SessionBridge::quit() {
         finishedEmitted_ = true;
         emit finished(0);
     }
+}
+
+void SessionBridge::setSearchQuery(const QString &query) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const QString prevTrimmed = search_->query().trimmed();
+    search_->setQuery(query);
+    const QString nextTrimmed = query.trimmed();
+    if (nextTrimmed == prevTrimmed) {
+        return;
+    }
+    searchDebounceTimer_.stop();
+    submittedSearchQuery_.reset();
+    search_->clearResults();
+    if (nextTrimmed.isEmpty()) {
+        sendAction(tapback_ffi::Action{tapback_ffi::Action::kClearSearch{}});
+        return;
+    }
+    searchDebounceTimer_.start(std::max(searchDebounce_, std::chrono::milliseconds::zero()));
+}
+
+void SessionBridge::submitSearchNow() {
+    searchDebounceTimer_.stop();
+    if (closing_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const QString trimmed = search_->query().trimmed();
+    if (trimmed.isEmpty()) {
+        submittedSearchQuery_.reset();
+        search_->clearResults();
+        return;
+    }
+    submittedSearchQuery_ = trimmed;
+    search_->setSearching(true);
+    sendAction(tapback_ffi::Action{tapback_ffi::Action::kSearchMessages{
+        .query = trimmed.toStdString(),
+        .chat_id = std::nullopt,
+    }});
+}
+
+void SessionBridge::cancelSearch() {
+    searchDebounceTimer_.stop();
+    const bool shouldClearBackend = search_->searching() || submittedSearchQuery_.has_value();
+    submittedSearchQuery_.reset();
+    search_->clearResults();
+    search_->setQuery(QString());
+    if (shouldClearBackend && !closing_.load(std::memory_order_acquire)) {
+        sendAction(tapback_ffi::Action{tapback_ffi::Action::kClearSearch{}});
+    }
+}
+
+void SessionBridge::openSearchRow(int row) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const std::optional<SearchModel::RowTarget> target = search_->targetAt(row);
+    if (!target.has_value()) {
+        return;
+    }
+    if (!target->isMessage) {
+        cancelSearch();
+        clearSearchHighlight();
+        openChat(target->chatId);
+        if (!readOnly_) {
+            emit focusComposeRequested();
+        }
+        return;
+    }
+    const QString query = submittedSearchQuery_.value_or(search_->query().trimmed());
+    openSearchHit(target->chatId, target->messageId, target->at, query);
+}
+
+void SessionBridge::openSearchHit(qint64 chatId, qint64 messageId, qint64 at,
+                                  const QString &query) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const QString trimmedQuery = query.trimmed();
+    cancelSearch();
+    pendingDirectTo_.reset();
+    closingDirect_ = closingDirect_ || isDirect_;
+    pendingRecenter_.reset();
+
+    const ActiveSnapshot before = captureSnapshot();
+    activeSearchQuery_ = trimmedQuery;
+    pendingSearchJump_ = PendingSearchJump{
+        static_cast<int64_t>(chatId),
+        static_cast<int64_t>(messageId),
+        static_cast<int64_t>(at),
+        trimmedQuery,
+    };
+
+    const bool loadedInOpenChat = hasActiveChat_ && !isDirect_ && activeChatId_ == chatId &&
+                                  messages_->rowForMessageId(messageId) >= 0;
+    if (loadedInOpenChat) {
+        const int targetRow = resolvePendingSearchJump(loadingNewer_, false, hasNewer_);
+        emitSnapshotChanges(before);
+        if (targetRow >= 0) {
+            emit scrollToMessageRequested(targetRow);
+        }
+        return;
+    }
+
+    searchMatchIds_.clear();
+    currentSearchMatchIndex_ = -1;
+    messages_->setSearchHighlight({}, -1);
+    emitSnapshotChanges(before);
+    sendAction(tapback_ffi::Action{tapback_ffi::Action::kOpenChatAt{
+        .chat_id = static_cast<int64_t>(chatId),
+        .message_id = static_cast<int64_t>(messageId),
+        .at = static_cast<int64_t>(at),
+    }});
+}
+
+void SessionBridge::stepSearchMatch(bool forward) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (activeSearchQuery_.trimmed().isEmpty() || searchMatchIds_.empty()) {
+        if (currentSearchMatchIndex_ != -1) {
+            currentSearchMatchIndex_ = -1;
+            emit searchHighlightChanged();
+        }
+        return;
+    }
+    pendingRecenter_.reset();
+    const int count = static_cast<int>(searchMatchIds_.size());
+    const int prevIndex = currentSearchMatchIndex_;
+    int nextIndex = 0;
+    if (currentSearchMatchIndex_ < 0 || currentSearchMatchIndex_ >= count) {
+        nextIndex = forward ? 0 : (count - 1);
+    } else if (forward) {
+        nextIndex = (currentSearchMatchIndex_ + 1) % count;
+    } else {
+        nextIndex = (currentSearchMatchIndex_ + count - 1) % count;
+    }
+    currentSearchMatchIndex_ = nextIndex;
+    const qint64 matchId = searchMatchIds_[static_cast<size_t>(nextIndex)];
+    QSet<qint64> matchSet(searchMatchIds_.begin(), searchMatchIds_.end());
+    messages_->setSearchHighlight(matchSet, matchId);
+    if (currentSearchMatchIndex_ != prevIndex) {
+        emit searchHighlightChanged();
+    }
+    const int row = messages_->rowForMessageId(matchId);
+    if (row >= 0) {
+        emit scrollToMessageRequested(row);
+    }
+}
+
+void SessionBridge::clearSearchHighlight() {
+    pendingSearchJump_.reset();
+    pendingRecenter_.reset();
+    if (activeSearchQuery_.isEmpty() && searchMatchIds_.empty() && currentSearchMatchIndex_ == -1) {
+        return;
+    }
+    clearSearchHighlightState();
+    emit searchHighlightChanged();
+}
+
+bool SessionBridge::startDirectChat(const QString &rawTo) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::optional<std::string> validated = port_->validateDirectHandle(rawTo.toStdString());
+    if (!validated.has_value()) {
+        return false;
+    }
+    clearSearchHighlight();
+    closingDirect_ =
+        closingDirect_ || (isDirect_ && !port_->handlesMatch(directTo_.toStdString(), *validated));
+    pendingDirectTo_ = QString::fromStdString(*validated);
+    sendAction(tapback_ffi::Action{tapback_ffi::Action::kStartDirect{*validated}});
+    if (!readOnly_) {
+        emit focusComposeRequested();
+    }
+    return true;
+}
+
+void SessionBridge::closeDirectChat() {
+    if (closing_.load(std::memory_order_acquire)) {
+        return;
+    }
+    pendingDirectTo_.reset();
+    closingDirect_ = true;
+    sendAction(tapback_ffi::Action{tapback_ffi::Action::kCloseDirect{}});
+}
+
+bool SessionBridge::openNewChatRow(int row) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::optional<NewChatModel::Target> target = newChat_->targetAt(row);
+    if (!target.has_value()) {
+        return false;
+    }
+    if (target->isDirect) {
+        return startDirectChat(target->directTo);
+    }
+    clearSearchHighlight();
+    openChat(target->chatId);
+    if (!readOnly_) {
+        emit focusComposeRequested();
+    }
+    return true;
+}
+
+bool SessionBridge::stageAttachmentFile(const QString &path) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (readOnly_) {
+        setActivityText(QStringLiteral("Read-only mode"));
+        return false;
+    }
+    const auto target = activeComposeTarget();
+    if (!target) {
+        return false;
+    }
+    if (!computeCanSend()) {
+        setActivityText(linkConnected_ ? QStringLiteral("Cannot send in this chat")
+                                       : QStringLiteral("Disconnected — cannot attach"));
+        return false;
+    }
+    const AttachmentInspectResult result = port_->inspectAttachment(path.toStdString());
+    if (!result.info.has_value()) {
+        setActivityText(result.error.isEmpty() ? QStringLiteral("Couldn't attach file")
+                                               : result.error);
+        return false;
+    }
+    setStagedAttachment(*target, *result.info);
+    emit focusComposeRequested();
+    return true;
+}
+
+bool SessionBridge::stageAttachmentUrl(const QUrl &url) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (url.isLocalFile()) {
+        return stageAttachmentFile(url.toLocalFile());
+    }
+    if (!url.isEmpty()) {
+        setActivityText(QStringLiteral("Only local files can be attached"));
+    }
+    return false;
+}
+
+bool SessionBridge::stageDroppedUrls(const QList<QUrl> &urls) {
+    if (closing_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    for (const QUrl &url : urls) {
+        if (url.isLocalFile()) {
+            return stageAttachmentFile(url.toLocalFile());
+        }
+    }
+    if (!urls.isEmpty()) {
+        setActivityText(QStringLiteral("Only local files can be attached"));
+    }
+    return false;
+}
+
+bool SessionBridge::pasteClipboardImage() {
+    if (closing_.load(std::memory_order_acquire) || !computeCanSend()) {
+        return false;
+    }
+    const auto target = activeComposeTarget();
+    if (!target) {
+        return false;
+    }
+    const QImage image = clipboardReader_ ? clipboardReader_() : QImage();
+    if (image.isNull()) {
+        return false;
+    }
+    QByteArray encoded;
+    QBuffer buffer(&encoded);
+    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG") || encoded.isEmpty()) {
+        setActivityText(QStringLiteral("Couldn't encode clipboard image"));
+        return true;
+    }
+    std::vector<uint8_t> bytes(reinterpret_cast<const uint8_t *>(encoded.constData()),
+                               reinterpret_cast<const uint8_t *>(encoded.constData()) +
+                                   encoded.size());
+    const AttachmentInspectResult result = port_->saveClipboardImage(bytes, "png");
+    if (!result.info.has_value()) {
+        setActivityText(result.error.isEmpty() ? QStringLiteral("Couldn't save clipboard image")
+                                               : result.error);
+        return true;
+    }
+    setStagedAttachment(*target, *result.info);
+    emit focusComposeRequested();
+    return true;
+}
+
+void SessionBridge::clearStagedAttachment() {
+    const auto target = activeComposeTarget();
+    if (!target || stagedAttachments_.remove(*target) == 0) {
+        return;
+    }
+    emit stagedAttachmentChanged();
 }
 
 void SessionBridge::readLoop(QPointer<SessionBridge> self) {
@@ -303,9 +738,23 @@ void SessionBridge::handleEvent(tapback_ffi::Event event) {
                     emit contactsLoadingChanged();
                 }
             },
-            [](const tapback_ffi::Event::kSearchResults &) {},
-            [this](const tapback_ffi::Event::kOpenChatFailed &) {
+            [this](const tapback_ffi::Event::kSearchResults &results) {
+                handleSearchResults(results);
+            },
+            [this](const tapback_ffi::Event::kOpenChatFailed &failed) {
                 pendingDirectTo_.reset();
+                closingDirect_ = false;
+                const ActiveSnapshot before = captureSnapshot();
+                if (pendingSearchJump_.has_value() &&
+                    pendingSearchJump_->chatId == failed.chat_id) {
+                    pendingSearchJump_.reset();
+                    pendingRecenter_.reset();
+                    clearSearchHighlightState();
+                } else if (pendingRecenter_.has_value() &&
+                           pendingRecenter_->chatId == failed.chat_id) {
+                    pendingRecenter_.reset();
+                }
+                emitSnapshotChanges(before);
                 setActivityText(QStringLiteral("Couldn't open chat"));
             },
             [this](const tapback_ffi::Event::kEnded &ended) { handleEnded(ended); },
@@ -336,7 +785,10 @@ void SessionBridge::handleLink(const tapback_ffi::LinkState &link) {
 }
 
 void SessionBridge::handleChats(std::vector<tapback_ffi::ChatView> chats) {
-    chats_->setChats(std::move(chats), now());
+    const QDateTime timestamp = now();
+    chats_->setChats(std::move(chats), timestamp);
+    search_->setChats(chats_->allChats(), timestamp);
+    newChat_->setChats(chats_->allChats(), timestamp);
     updatePrefetch();
     maybeMarkSeen();
 }
@@ -359,29 +811,60 @@ void SessionBridge::handleConversation(const std::optional<tapback_ffi::Conversa
         conversationCanSend_ = false;
         attachmentNames_.clear();
         markedSeen_.reset();
+        pendingSearchJump_.reset();
+        pendingRecenter_.reset();
+        clearSearchHighlightState();
         messages_->setConversation(std::nullopt, now());
         emitSnapshotChanges(before);
         return;
     }
 
+    const bool sameChat = hasActiveChat_ && !isDirect_ && activeChatId_ == conv->chat_id;
+    const bool matchesPendingJump =
+        pendingSearchJump_.has_value() && pendingSearchJump_->chatId == conv->chat_id;
+    if (!sameChat && !matchesPendingJump) {
+        pendingSearchJump_.reset();
+        pendingRecenter_.reset();
+        clearSearchHighlightState();
+    } else if (pendingRecenter_.has_value() && pendingRecenter_->chatId != conv->chat_id) {
+        pendingRecenter_.reset();
+    }
+
     std::optional<QString> transitionedFrom;
-    if (isDirect_) {
-        transitionedFrom = directTo_;
-    } else if (pendingDirectTo_.has_value()) {
-        transitionedFrom = std::move(pendingDirectTo_);
+    if (!closingDirect_) {
+        if (isDirect_) {
+            transitionedFrom = directTo_;
+        } else if (pendingDirectTo_.has_value()) {
+            transitionedFrom = std::move(pendingDirectTo_);
+        }
     }
     pendingDirectTo_.reset();
+    closingDirect_ = false;
     isDirect_ = false;
     directTo_.clear();
 
     if (transitionedFrom.has_value()) {
         const ComposeTarget fromTarget = ComposeTarget::direct(*transitionedFrom);
+        const ComposeTarget toTarget = ComposeTarget::chat(conv->chat_id);
         if (auto it = drafts_.find(fromTarget); it != drafts_.end()) {
             QString carried = std::move(it.value());
             drafts_.erase(it);
-            const ComposeTarget toTarget = ComposeTarget::chat(conv->chat_id);
             if (!carried.isEmpty() && drafts_.value(toTarget).isEmpty()) {
                 drafts_.insert(toTarget, std::move(carried));
+            }
+        }
+        if (auto it = stagedAttachments_.find(fromTarget); it != stagedAttachments_.end()) {
+            tapback_ffi::StagedAttachmentInfo carried = std::move(it.value());
+            stagedAttachments_.erase(it);
+            if (!stagedAttachments_.contains(toTarget)) {
+                stagedAttachments_.insert(toTarget, std::move(carried));
+            }
+        }
+        const std::string fromStd = transitionedFrom->toStdString();
+        for (PendingSentAttachment &entry : pendingSentAttachments_) {
+            if (entry.target.kind == ComposeTarget::Kind::Direct &&
+                port_->handlesMatch(entry.target.directTo.toStdString(), fromStd)) {
+                entry.target = toTarget;
             }
         }
     }
@@ -401,9 +884,41 @@ void SessionBridge::handleConversation(const std::optional<tapback_ffi::Conversa
     conversationCanSend_ = conv->can_send;
 
     recordAttachmentNames(conv->messages);
+    matchLocalSentAttachments(ComposeTarget::chat(conv->chat_id), conv->messages);
     messages_->setConversation(conv, now());
+
+    int scrollRow = -1;
+    const bool hadPendingSearchJump =
+        pendingSearchJump_.has_value() && pendingSearchJump_->chatId == conv->chat_id;
+    const bool hadPendingRecenter =
+        pendingRecenter_.has_value() && pendingRecenter_->chatId == conv->chat_id;
+    if (hadPendingSearchJump) {
+        scrollRow =
+            resolvePendingSearchJump(conv->loading_newer, conv->messages.empty(), conv->has_newer);
+    } else {
+        syncSearchHighlights();
+        if (hadPendingRecenter && !conv->loading_newer) {
+            const qint64 recenterMsgId = pendingRecenter_->messageId;
+            pendingRecenter_.reset();
+            const int recenterRow = messages_->rowForMessageId(recenterMsgId);
+            if (recenterRow >= 0) {
+                scrollRow = recenterRow;
+            }
+        }
+    }
+
     emitSnapshotChanges(before);
     maybeMarkSeen();
+    if (transitionedFrom.has_value() && !readOnly_) {
+        emit focusComposeRequested();
+    }
+    if (scrollRow >= 0) {
+        emit scrollToMessageRequested(scrollRow);
+    } else if (before.hasNewer && !hasNewer_ && before.hasActiveChat && hasActiveChat_ &&
+               before.activeChatId == activeChatId_ && !pendingSearchJump_.has_value() &&
+               !hadPendingSearchJump && !hadPendingRecenter) {
+        emit scrollToBottomRequested();
+    }
 }
 
 void SessionBridge::handleDirectConversation(
@@ -414,9 +929,10 @@ void SessionBridge::handleDirectConversation(
         if (!isDirect_) {
             return;
         }
-        if (!hasActiveChat_) {
+        if (!hasActiveChat_ && !closingDirect_) {
             pendingDirectTo_ = directTo_;
         }
+        closingDirect_ = false;
         isDirect_ = false;
         directTo_.clear();
         activeTitle_.clear();
@@ -429,6 +945,11 @@ void SessionBridge::handleDirectConversation(
     }
 
     pendingDirectTo_.reset();
+    closingDirect_ = false;
+    pendingSearchJump_.reset();
+    pendingRecenter_.reset();
+    clearSearchHighlightState();
+
     hasActiveChat_ = false;
     activeChatId_ = 0;
     hasOlder_ = false;
@@ -444,6 +965,7 @@ void SessionBridge::handleDirectConversation(
     conversationCanSend_ = direct->can_send;
 
     recordAttachmentNames(direct->messages);
+    matchLocalSentAttachments(ComposeTarget::direct(directTo_), direct->messages);
     messages_->setDirectConversation(direct, now());
     emitSnapshotChanges(before);
 }
@@ -461,6 +983,16 @@ void SessionBridge::handleAttachment(const tapback_ffi::Event::kAttachment &att)
     lastAttachmentKey_ = key;
     lastAttachmentName_ = name;
     setActivityText(tapback::fmt::formatAttachmentActivity(name, att.state));
+}
+
+void SessionBridge::handleSearchResults(const tapback_ffi::Event::kSearchResults &results) {
+    const QString evQuery = QString::fromStdString(results.query);
+    if (!submittedSearchQuery_.has_value() || *submittedSearchQuery_ != evQuery) {
+        return;
+    }
+    const QString errorText =
+        results.error.has_value() ? QString::fromStdString(*results.error) : QString();
+    search_->setSearchResults(results.results, results.unsupported, errorText, now());
 }
 
 void SessionBridge::handleNotice(tapback_ffi::Notice notice) {
@@ -543,7 +1075,164 @@ void SessionBridge::recordAttachmentNames(const std::vector<tapback_ffi::Message
     }
 }
 
+void SessionBridge::recordPendingSentAttachment(const ComposeTarget &target,
+                                                const std::string &name, const std::string &path) {
+    while (pendingSentAttachments_.size() >= kMaxSentAttachmentHistory) {
+        pendingSentAttachments_.pop_front();
+    }
+    pendingSentAttachments_.push_back(PendingSentAttachment{target, name, path});
+}
+
+void SessionBridge::matchLocalSentAttachments(
+    const ComposeTarget &target, const std::vector<tapback_ffi::MessageView> &messages) {
+    for (const tapback_ffi::MessageView &msg : messages) {
+        const auto *local = std::get_if<tapback_ffi::MessageKey::kLocal>(&msg.key.get_variant());
+        if (!local || msg.attachments.empty()) {
+            continue;
+        }
+        if (sentAttachmentPaths_.contains(local->v1)) {
+            continue;
+        }
+        const std::string &firstName = msg.attachments.front().name;
+        const auto it = std::find_if(pendingSentAttachments_.begin(), pendingSentAttachments_.end(),
+                                     [&](const PendingSentAttachment &entry) {
+                                         return entry.target == target && entry.name == firstName;
+                                     });
+        if (it != pendingSentAttachments_.end()) {
+            std::string path = std::move(it->path);
+            pendingSentAttachments_.erase(it);
+            if (sentAttachmentPaths_.size() >= kMaxSentAttachmentHistory &&
+                !sentAttachmentPaths_.empty()) {
+                sentAttachmentPaths_.erase(sentAttachmentPaths_.begin());
+            }
+            sentAttachmentPaths_.insert_or_assign(local->v1, std::move(path));
+        }
+    }
+}
+
+void SessionBridge::setStagedAttachment(const ComposeTarget &target,
+                                        const tapback_ffi::StagedAttachmentInfo &info) {
+    const auto it = stagedAttachments_.constFind(target);
+    if (it != stagedAttachments_.constEnd() && stagedAttachmentEquals(*it, info)) {
+        return;
+    }
+    stagedAttachments_.insert(target, info);
+    if (activeComposeTarget() == target) {
+        emit stagedAttachmentChanged();
+    }
+}
+
+std::optional<tapback_ffi::StagedAttachmentInfo> SessionBridge::activeStagedAttachment() const {
+    const auto target = activeComposeTarget();
+    if (!target) {
+        return std::nullopt;
+    }
+    const auto it = stagedAttachments_.constFind(*target);
+    if (it == stagedAttachments_.constEnd()) {
+        return std::nullopt;
+    }
+    return *it;
+}
+
+int SessionBridge::resolvePendingSearchJump(bool loadingNewer, bool isEmpty, bool hasNewer) {
+    if (!pendingSearchJump_.has_value()) {
+        return -1;
+    }
+    activeSearchQuery_ = pendingSearchJump_->query;
+
+    const int exactRow = messages_->rowForMessageId(pendingSearchJump_->messageId);
+    if (exactRow >= 0) {
+        const int64_t chatId = pendingSearchJump_->chatId;
+        const qint64 targetId = pendingSearchJump_->messageId;
+        pendingSearchJump_.reset();
+        if (loadingNewer) {
+            // Keep target centered again once the newer-context load settles.
+            pendingRecenter_ = PendingRecenter{chatId, targetId};
+        }
+        syncSearchHighlights(targetId);
+        return exactRow;
+    }
+
+    if (loadingNewer) {
+        syncSearchHighlights();
+        return -1;
+    }
+    if (isEmpty) {
+        if (!hasNewer) {
+            pendingSearchJump_.reset();
+        }
+        syncSearchHighlights();
+        return -1;
+    }
+
+    const int64_t jumpAt = pendingSearchJump_->at;
+    pendingSearchJump_.reset();
+    syncSearchHighlights();
+    if (!searchMatchIds_.empty()) {
+        currentSearchMatchIndex_ = 0;
+        const qint64 firstId = searchMatchIds_[0];
+        QSet<qint64> matchSet(searchMatchIds_.begin(), searchMatchIds_.end());
+        messages_->setSearchHighlight(matchSet, firstId);
+        return messages_->rowForMessageId(firstId);
+    }
+    if (const std::optional<qint64> closestId = messages_->closestRowIdTo(jumpAt);
+        closestId.has_value()) {
+        return messages_->rowForMessageId(*closestId);
+    }
+    return -1;
+}
+
+void SessionBridge::syncSearchHighlights(std::optional<qint64> preferredCurrentId) {
+    if (activeSearchQuery_.trimmed().isEmpty()) {
+        searchMatchIds_.clear();
+        currentSearchMatchIndex_ = -1;
+        messages_->setSearchHighlight({}, -1);
+        return;
+    }
+
+    std::optional<qint64> targetId = preferredCurrentId;
+    if (!targetId.has_value() && currentSearchMatchIndex_ >= 0 &&
+        static_cast<size_t>(currentSearchMatchIndex_) < searchMatchIds_.size()) {
+        targetId = searchMatchIds_[static_cast<size_t>(currentSearchMatchIndex_)];
+    }
+
+    searchMatchIds_ = messages_->matchingMessageIds(activeSearchQuery_);
+    if (searchMatchIds_.empty()) {
+        currentSearchMatchIndex_ = -1;
+        messages_->setSearchHighlight({}, -1);
+        return;
+    }
+
+    if (targetId.has_value()) {
+        const auto it = std::find(searchMatchIds_.begin(), searchMatchIds_.end(), *targetId);
+        if (it != searchMatchIds_.end()) {
+            currentSearchMatchIndex_ = static_cast<int>(it - searchMatchIds_.begin());
+        } else if (preferredCurrentId.has_value()) {
+            currentSearchMatchIndex_ = -1;
+        } else if (currentSearchMatchIndex_ >= 0) {
+            currentSearchMatchIndex_ =
+                std::min(currentSearchMatchIndex_, static_cast<int>(searchMatchIds_.size()) - 1);
+        }
+    } else {
+        currentSearchMatchIndex_ = -1;
+    }
+
+    QSet<qint64> matchSet(searchMatchIds_.begin(), searchMatchIds_.end());
+    const qint64 currentId = (currentSearchMatchIndex_ >= 0)
+                                 ? searchMatchIds_[static_cast<size_t>(currentSearchMatchIndex_)]
+                                 : -1;
+    messages_->setSearchHighlight(matchSet, currentId);
+}
+
+void SessionBridge::clearSearchHighlightState() {
+    activeSearchQuery_.clear();
+    searchMatchIds_.clear();
+    currentSearchMatchIndex_ = -1;
+    messages_->setSearchHighlight({}, -1);
+}
+
 SessionBridge::ActiveSnapshot SessionBridge::captureSnapshot() const {
+    const auto staged = activeStagedAttachment();
     return ActiveSnapshot{
         .hasActiveChat = hasActiveChat_,
         .activeChatId = static_cast<qint64>(activeChatId_),
@@ -557,45 +1246,67 @@ SessionBridge::ActiveSnapshot SessionBridge::captureSnapshot() const {
         .hasNewer = hasNewer_,
         .loadingNewer = loadingNewer_,
         .draftText = draftText(),
+        .hasStagedAttachment = staged.has_value(),
+        .stagedAttachmentName = staged ? QString::fromStdString(staged->name) : QString(),
+        .stagedAttachmentSizeText =
+            staged ? tapback::fmt::formatFileSize(staged->bytes) : QString(),
+        .stagedAttachmentKind = staged ? stagedAttachmentKindString(staged->kind) : QString(),
+        .stagedAttachmentPath = staged ? QString::fromStdString(staged->path) : QString(),
+        .activeSearchQuery = activeSearchQuery_,
+        .searchMatchCount = searchMatchCount(),
+        .currentSearchMatchIndex = currentSearchMatchIndex_,
     };
 }
 
 void SessionBridge::emitSnapshotChanges(const ActiveSnapshot &before) {
-    if (hasActiveChat_ != before.hasActiveChat) {
+    const ActiveSnapshot after = captureSnapshot();
+    if (after.hasActiveChat != before.hasActiveChat) {
         emit hasActiveChatChanged();
     }
-    if (static_cast<qint64>(activeChatId_) != before.activeChatId) {
+    if (after.activeChatId != before.activeChatId) {
         emit activeChatIdChanged();
     }
-    if (activeTitle_ != before.activeTitle) {
+    if (after.activeTitle != before.activeTitle) {
         emit activeTitleChanged();
     }
-    if (activeIsGroup_ != before.activeIsGroup) {
+    if (after.activeIsGroup != before.activeIsGroup) {
         emit activeIsGroupChanged();
     }
-    if (isDirect_ != before.isDirect) {
+    if (after.isDirect != before.isDirect) {
         emit isDirectChanged();
     }
-    if (directTo_ != before.directTo) {
+    if (after.directTo != before.directTo) {
         emit directToChanged();
     }
-    if (computeCanSend() != before.canSend) {
+    if (after.canSend != before.canSend) {
         emit canSendChanged();
     }
-    if (hasOlder_ != before.hasOlder) {
+    if (after.hasOlder != before.hasOlder) {
         emit hasOlderChanged();
     }
-    if (loadingOlder_ != before.loadingOlder) {
+    if (after.loadingOlder != before.loadingOlder) {
         emit loadingOlderChanged();
     }
-    if (hasNewer_ != before.hasNewer) {
+    if (after.hasNewer != before.hasNewer) {
         emit hasNewerChanged();
     }
-    if (loadingNewer_ != before.loadingNewer) {
+    if (after.loadingNewer != before.loadingNewer) {
         emit loadingNewerChanged();
     }
-    if (draftText() != before.draftText) {
+    if (after.draftText != before.draftText) {
         emit draftTextChanged();
+    }
+    if (after.hasStagedAttachment != before.hasStagedAttachment ||
+        after.stagedAttachmentName != before.stagedAttachmentName ||
+        after.stagedAttachmentSizeText != before.stagedAttachmentSizeText ||
+        after.stagedAttachmentKind != before.stagedAttachmentKind ||
+        after.stagedAttachmentPath != before.stagedAttachmentPath) {
+        emit stagedAttachmentChanged();
+    }
+    if (after.activeSearchQuery != before.activeSearchQuery ||
+        after.searchMatchCount != before.searchMatchCount ||
+        after.currentSearchMatchIndex != before.currentSearchMatchIndex) {
+        emit searchHighlightChanged();
     }
 }
 

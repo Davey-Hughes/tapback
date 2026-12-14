@@ -58,7 +58,14 @@ Item {
     }
     readonly property color bubbleBorderColor: {
         if (root.isCurrentSearchMatch) {
-            return root.palette.highlight
+            return root.fromMe && !root.sendFailed
+                   ? root.palette.highlightedText
+                   : root.palette.highlight
+        }
+        if (root.isSearchMatch) {
+            return root.fromMe && !root.sendFailed
+                   ? Qt.alpha(root.palette.highlightedText, 0.75)
+                   : Qt.alpha(root.palette.highlight, 0.72)
         }
         if (root.fromMe && root.sendFailed) {
             return "#c44536"
@@ -77,6 +84,18 @@ Item {
 
     width: root.listWidth
     implicitHeight: outerColumn.implicitHeight + 6
+
+    Rectangle {
+        id: searchRowBackdrop
+        anchors.fill: parent
+        anchors.leftMargin: 6
+        anchors.rightMargin: 6
+        anchors.topMargin: 1
+        anchors.bottomMargin: 1
+        radius: 10
+        visible: root.isCurrentSearchMatch
+        color: Qt.alpha(root.palette.highlight, 0.14)
+    }
 
     ColumnLayout {
         id: outerColumn
@@ -135,10 +154,28 @@ Item {
             Layout.alignment: root.fromMe ? Qt.AlignRight : Qt.AlignLeft
             implicitWidth: Math.min(root.maxBubbleWidth, Math.max(36, bubbleColumn.implicitWidth + 24))
             implicitHeight: bubbleColumn.implicitHeight + 16
-            radius: 12
+            radius: 14
             color: root.bubbleBackgroundColor
             border.color: root.bubbleBorderColor
-            border.width: root.isCurrentSearchMatch ? 2 : (root.fromMe && !root.sendFailed ? 0 : 1)
+            border.width: root.isCurrentSearchMatch
+                          ? 2.5
+                          : (root.isSearchMatch
+                             ? 1.5
+                             : (root.fromMe && !root.sendFailed ? 0 : 1))
+
+            // Keep search highlights visible on outgoing bubbles whose fill is already highlight.
+            Rectangle {
+                visible: root.fromMe && !root.sendFailed
+                         && (root.isSearchMatch || root.isCurrentSearchMatch)
+                anchors.fill: parent
+                anchors.margins: -3
+                radius: 17
+                color: "transparent"
+                border.width: root.isCurrentSearchMatch ? 2 : 1.5
+                border.color: root.isCurrentSearchMatch
+                              ? root.palette.highlight
+                              : Qt.alpha(root.palette.highlight, 0.72)
+            }
 
             ColumnLayout {
                 id: bubbleColumn
@@ -264,21 +301,31 @@ Item {
                                 }
                             }
 
-                            Item {
+                            Rectangle {
                                 id: photoReadyBox
                                 visible: attDelegate.attKind === "photo"
                                          && attDelegate.previewState === "ready"
-                                implicitWidth: previewImage.width
-                                implicitHeight: previewImage.height
+                                radius: 8
+                                color: root.fromMe && !root.sendFailed
+                                       ? Qt.alpha(root.palette.highlightedText, 0.12)
+                                       : Qt.alpha(root.palette.text, 0.05)
+                                border.width: 1
+                                border.color: root.fromMe && !root.sendFailed
+                                              ? Qt.alpha(root.palette.highlightedText, 0.25)
+                                              : Qt.alpha(root.palette.text, 0.14)
+                                implicitWidth: previewImage.width + 4
+                                implicitHeight: previewImage.height + 4
 
                                 Image {
                                     id: previewImage
                                     objectName: "attachmentPreviewImage"
+                                    anchors.centerIn: parent
                                     source: photoReadyBox.visible ? attDelegate.previewUrl : ""
                                     asynchronous: true
                                     cache: false
                                     fillMode: Image.PreserveAspectFit
-                                    width: Math.min(root.maxContentWidth, Math.max(120, implicitWidth))
+                                    width: Math.min(root.maxContentWidth - 4,
+                                                    Math.max(120, implicitWidth))
                                     height: implicitWidth > 0
                                             ? Math.min(240, Math.max(80, width * (implicitHeight / implicitWidth)))
                                             : 120

@@ -64,6 +64,10 @@ public:
                                const QDateTime &now);
     void setSearchHighlight(const QSet<qint64> &matchIds, qint64 currentMatchId);
 
+    Q_INVOKABLE int rowForMessageId(qint64 messageId) const;
+    std::vector<qint64> matchingMessageIds(const QString &query) const;
+    std::optional<qint64> closestRowIdTo(qint64 epochMs) const;
+
     std::optional<tapback_ffi::MessageView> messageByLocalId(uint64_t localId) const;
 
 signals:

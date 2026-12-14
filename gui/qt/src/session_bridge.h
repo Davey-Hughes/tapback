@@ -2,23 +2,32 @@
 
 #include "chats_model.h"
 #include "messages_model.h"
+#include "new_chat_model.h"
+#include "search_model.h"
 #include "session_port.h"
 #include "tapback_ffi.hpp"
 
 #include <QDateTime>
 #include <QHash>
 #include <QHashFunctions>
+#include <QImage>
+#include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
+#include <QUrl>
 #include <QtQml/qqmlregistration.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -32,6 +41,8 @@ class SessionBridge : public QObject {
 
     Q_PROPERTY(ChatsModel *chats READ chats CONSTANT)
     Q_PROPERTY(MessagesModel *messages READ messages CONSTANT)
+    Q_PROPERTY(SearchModel *search READ search CONSTANT)
+    Q_PROPERTY(NewChatModel *newChat READ newChat CONSTANT)
     Q_PROPERTY(bool linkConnected READ linkConnected NOTIFY linkConnectedChanged)
     Q_PROPERTY(bool canReconnect READ canReconnect NOTIFY canReconnectChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
@@ -56,18 +67,39 @@ class SessionBridge : public QObject {
     Q_PROPERTY(QString draftText READ draftText WRITE setDraftText NOTIFY draftTextChanged)
     Q_PROPERTY(bool windowActive READ windowActive WRITE setWindowActive NOTIFY windowActiveChanged)
     Q_PROPERTY(bool atBottom READ atBottom WRITE setAtBottom NOTIFY atBottomChanged)
+    Q_PROPERTY(QString activeSearchQuery READ activeSearchQuery NOTIFY searchHighlightChanged)
+    Q_PROPERTY(int searchMatchCount READ searchMatchCount NOTIFY searchHighlightChanged)
+    Q_PROPERTY(
+        int currentSearchMatchIndex READ currentSearchMatchIndex NOTIFY searchHighlightChanged)
+    Q_PROPERTY(bool hasStagedAttachment READ hasStagedAttachment NOTIFY stagedAttachmentChanged)
+    Q_PROPERTY(
+        QString stagedAttachmentName READ stagedAttachmentName NOTIFY stagedAttachmentChanged)
+    Q_PROPERTY(QString stagedAttachmentSizeText READ stagedAttachmentSizeText NOTIFY
+                   stagedAttachmentChanged)
+    Q_PROPERTY(
+        QString stagedAttachmentKind READ stagedAttachmentKind NOTIFY stagedAttachmentChanged)
+    Q_PROPERTY(
+        QString stagedAttachmentPath READ stagedAttachmentPath NOTIFY stagedAttachmentChanged)
+    Q_PROPERTY(QUrl stagedAttachmentPreviewUrl READ stagedAttachmentPreviewUrl NOTIFY
+                   stagedAttachmentChanged)
 
 public:
     using Clock = std::function<QDateTime()>;
+    using ClipboardImageReader = std::function<QImage()>;
 
     explicit SessionBridge(
         std::unique_ptr<SessionPort> port, bool readOnly = false,
         WindowSettings *settings = nullptr,
-        Clock clock = [] { return QDateTime::currentDateTime(); }, QObject *parent = nullptr);
+        Clock clock = [] { return QDateTime::currentDateTime(); },
+        ClipboardImageReader clipboardReader = {},
+        std::chrono::milliseconds searchDebounce = std::chrono::milliseconds(200),
+        QObject *parent = nullptr);
     ~SessionBridge() override;
 
     ChatsModel *chats() const;
     MessagesModel *messages() const;
+    SearchModel *search() const;
+    NewChatModel *newChat() const;
     bool linkConnected() const;
     bool canReconnect() const;
     QString statusText() const;
@@ -91,6 +123,15 @@ public:
     QString draftText() const;
     bool windowActive() const;
     bool atBottom() const;
+    QString activeSearchQuery() const;
+    int searchMatchCount() const;
+    int currentSearchMatchIndex() const;
+    bool hasStagedAttachment() const;
+    QString stagedAttachmentName() const;
+    QString stagedAttachmentSizeText() const;
+    QString stagedAttachmentKind() const;
+    QString stagedAttachmentPath() const;
+    QUrl stagedAttachmentPreviewUrl() const;
 
     void setDraftText(const QString &text);
     void setWindowActive(bool active);
@@ -107,6 +148,22 @@ public:
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void setKnownContactsOnly(bool on);
     Q_INVOKABLE void quit();
+    Q_INVOKABLE void setSearchQuery(const QString &query);
+    Q_INVOKABLE void submitSearchNow();
+    Q_INVOKABLE void cancelSearch();
+    Q_INVOKABLE void openSearchRow(int row);
+    Q_INVOKABLE void openSearchHit(qint64 chatId, qint64 messageId, qint64 at,
+                                   const QString &query);
+    Q_INVOKABLE void stepSearchMatch(bool forward);
+    Q_INVOKABLE void clearSearchHighlight();
+    Q_INVOKABLE bool startDirectChat(const QString &rawTo);
+    Q_INVOKABLE void closeDirectChat();
+    Q_INVOKABLE bool openNewChatRow(int row);
+    Q_INVOKABLE bool stageAttachmentFile(const QString &path);
+    Q_INVOKABLE bool stageAttachmentUrl(const QUrl &url);
+    Q_INVOKABLE bool stageDroppedUrls(const QList<QUrl> &urls);
+    Q_INVOKABLE bool pasteClipboardImage();
+    Q_INVOKABLE void clearStagedAttachment();
 
 signals:
     void linkConnectedChanged();
@@ -131,6 +188,10 @@ signals:
     void draftTextChanged();
     void windowActiveChanged();
     void atBottomChanged();
+    void searchHighlightChanged();
+    void stagedAttachmentChanged();
+    void scrollToMessageRequested(int row);
+    void scrollToBottomRequested();
     void finished(int exitCode);
     void focusComposeRequested();
 
@@ -175,6 +236,32 @@ private:
         bool hasNewer = false;
         bool loadingNewer = false;
         QString draftText;
+        bool hasStagedAttachment = false;
+        QString stagedAttachmentName;
+        QString stagedAttachmentSizeText;
+        QString stagedAttachmentKind;
+        QString stagedAttachmentPath;
+        QString activeSearchQuery;
+        int searchMatchCount = 0;
+        int currentSearchMatchIndex = -1;
+    };
+
+    struct PendingSearchJump {
+        int64_t chatId = 0;
+        int64_t messageId = 0;
+        int64_t at = 0;
+        QString query;
+    };
+
+    struct PendingRecenter {
+        int64_t chatId = 0;
+        qint64 messageId = 0;
+    };
+
+    struct PendingSentAttachment {
+        ComposeTarget target;
+        std::string name;
+        std::string path;
     };
 
     void readLoop(QPointer<SessionBridge> self);
@@ -184,6 +271,7 @@ private:
     void handleConversation(const std::optional<tapback_ffi::ConversationView> &conv);
     void handleDirectConversation(const std::optional<tapback_ffi::DirectConversationView> &direct);
     void handleAttachment(const tapback_ffi::Event::kAttachment &att);
+    void handleSearchResults(const tapback_ffi::Event::kSearchResults &results);
     void handleNotice(tapback_ffi::Notice notice);
     void handleEnded(const tapback_ffi::Event::kEnded &ended);
 
@@ -191,6 +279,16 @@ private:
     void updatePrefetch();
     void maybeMarkSeen();
     void recordAttachmentNames(const std::vector<tapback_ffi::MessageView> &messages);
+    void recordPendingSentAttachment(const ComposeTarget &target, const std::string &name,
+                                     const std::string &path);
+    void matchLocalSentAttachments(const ComposeTarget &target,
+                                   const std::vector<tapback_ffi::MessageView> &messages);
+    void setStagedAttachment(const ComposeTarget &target,
+                             const tapback_ffi::StagedAttachmentInfo &info);
+    std::optional<tapback_ffi::StagedAttachmentInfo> activeStagedAttachment() const;
+    int resolvePendingSearchJump(bool loadingNewer, bool isEmpty, bool hasNewer);
+    void syncSearchHighlights(std::optional<qint64> preferredCurrentId = std::nullopt);
+    void clearSearchHighlightState();
 
     ActiveSnapshot captureSnapshot() const;
     void emitSnapshotChanges(const ActiveSnapshot &before);
@@ -208,9 +306,21 @@ private:
     bool readOnly_ = false;
     QPointer<WindowSettings> settings_;
     Clock clock_;
+    ClipboardImageReader clipboardReader_;
+    std::chrono::milliseconds searchDebounce_;
 
     ChatsModel *chats_ = nullptr;
     MessagesModel *messages_ = nullptr;
+    SearchModel *search_ = nullptr;
+    NewChatModel *newChat_ = nullptr;
+
+    QTimer searchDebounceTimer_;
+    std::optional<QString> submittedSearchQuery_;
+    QString activeSearchQuery_;
+    std::vector<qint64> searchMatchIds_;
+    int currentSearchMatchIndex_ = -1;
+    std::optional<PendingSearchJump> pendingSearchJump_;
+    std::optional<PendingRecenter> pendingRecenter_;
 
     bool linkConnected_ = false;
     bool canReconnect_ = false;
@@ -238,12 +348,16 @@ private:
     bool atBottom_ = false;
 
     QHash<ComposeTarget, QString> drafts_;
+    QHash<ComposeTarget, tapback_ffi::StagedAttachmentInfo> stagedAttachments_;
     std::optional<QString> pendingDirectTo_;
+    bool closingDirect_ = false;
     std::vector<int64_t> lastPrefetchIds_;
     std::optional<SeenMarker> markedSeen_;
     std::map<std::pair<int64_t, uint64_t>, QString> attachmentNames_;
     std::optional<std::pair<int64_t, uint64_t>> lastAttachmentKey_;
     QString lastAttachmentName_;
+    std::deque<PendingSentAttachment> pendingSentAttachments_;
+    std::map<uint64_t, std::string> sentAttachmentPaths_;
 
     std::atomic<bool> closing_{false};
     bool finishedEmitted_ = false;

@@ -1,9 +1,10 @@
 # tapback
 
-A terminal iMessage client, on the Mac or over SSH.
+A terminal and desktop iMessage client, on the Mac or over SSH.
 
 tapback reads and sends iMessages through [imsg](https://github.com/openclaw/imsg) on a Mac, with a
-[ratatui](https://ratatui.rs) interface. It runs in one of two modes:
+[ratatui](https://ratatui.rs) terminal client (`tapback`) and a Qt 6 desktop GUI (`tapback-qt`).
+Both share `config.toml`, `seen.toml`, and the cache directories, and run in one of two modes:
 
 - **Local.** tapback and imsg both run on the Mac.
 - **SSH.** tapback runs on another machine, such as a Linux desktop, and starts `imsg rpc` on the
@@ -189,6 +190,72 @@ every terminal.
 While mouse capture is on, most terminals still select text with Shift-drag. Set `ui.mouse = false`
 to turn capture off.
 
+## Desktop GUI (`tapback-qt`)
+
+`tapback-qt` is a native desktop client built with Qt 6 Quick and UniFFI C++ bindings over the same
+core session engine as `tapback`.
+
+### Dependencies
+
+- **Qt 6.12** (`qt6-base` and `qt6-declarative` on Linux; `qtbase` and `qtdeclarative` via Homebrew on macOS)
+- **CMake** >= 3.22, **Ninja**, and **Corrosion**
+- **Rust toolchain** matching `rust-toolchain.toml` (via `rustup`)
+- **`uniffi-bindgen-cpp`** at `v0.10.0+v0.31.0`:
+
+  ```sh
+  cargo install uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0 --locked
+  ```
+
+### Build and install from source
+
+On Linux:
+
+```sh
+cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build
+```
+
+On macOS with Homebrew, pass `-DCMAKE_PREFIX_PATH="$(brew --prefix)"` when configuring:
+
+```sh
+cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+cmake --build build
+cmake --install build
+```
+
+### Run
+
+```sh
+tapback-qt
+```
+
+`tapback-qt` accepts the same `--host`, `--local`, `--read-only`, and `--log` flags as `tapback`
+(plus `--help` and `--version`), and reads the same `config.toml`. Inline photo previews are always
+enabled regardless of `[photos].inline` (which only gates terminal protocol probing in `tapback`),
+while still honoring `[photos].prefetch_max_mb`.
+
+Window size, placement, maximized state, sidebar width, font size, and the known-contacts filter are
+saved in `tapback-qt.conf` (`$XDG_CONFIG_HOME/tapback/tapback-qt.conf`, or native macOS `QSettings`
+defaults when `XDG_CONFIG_HOME` is unset).
+
+### Shortcuts and features
+
+| Shortcut / action | Does |
+|---|---|
+| `Ctrl+F`, `Ctrl+K` | Open unified Search to filter chats and search message history. |
+| `F3`, `Shift+F3` | Jump to next or previous search match. |
+| `Esc` | Clear active search highlights (or close an open dialog). |
+| `Ctrl+T`, `Ctrl+N` | Open New Chat to jump to or start a 1:1 conversation (`Up`/`Down`, `Ctrl+P`/`Ctrl+N` navigate dialog results). |
+| `Ctrl+O` | Open the Attach File dialog when the open chat can send. |
+| Drag and drop | Drop a file onto the conversation pane to stage it as an attachment. |
+| `Ctrl+V` | Paste an image from the system clipboard and stage it in compose (or paste text normally). |
+| `Enter`, `Shift+Enter` | Send the draft and any staged attachment (`Enter`), or insert a newline (`Shift+Enter`). |
+| `Ctrl+R` | Reconnect now when disconnected. |
+| `Ctrl+=` (`Ctrl++`), `Ctrl+-`, `Ctrl+0` | Zoom text in, zoom out, or reset to the default font size. |
+| `F1` | Open the Keyboard Shortcuts dialog. |
+| `Ctrl+Q` | Quit. |
+
 ## Inline photos
 
 Supported terminals draw photo attachments inline under their caption line (`[photo name · 2.1 MB]`),
@@ -264,6 +331,7 @@ the compose line is disabled, so nothing queues for later.
 | What | Where |
 |---|---|
 | Config | `$XDG_CONFIG_HOME/tapback/config.toml`, default `~/.config/tapback/config.toml` |
+| Desktop GUI settings | `$XDG_CONFIG_HOME/tapback/tapback-qt.conf`, default `~/.config/tapback/tapback-qt.conf` (or native macOS `QSettings` defaults when `XDG_CONFIG_HOME` is unset) |
 | Attachment copies (SSH mode) | `$XDG_CACHE_HOME/tapback/attachments`, default `~/.cache/tapback/attachments` |
 | Inline photo previews | `$XDG_CACHE_HOME/tapback/previews`, default `~/.cache/tapback/previews` |
 | Clipboard screenshots | `$XDG_CACHE_HOME/tapback/clipboard`, default `~/.cache/tapback/clipboard` |
@@ -279,12 +347,20 @@ time to reclaim space.
 
 ## Development
 
-`scripts/check-all.sh` runs the checks of the forge's CI job locally: the shell scripts' syntax,
-formatting, clippy with warnings as errors, the tests, the docs, and the tests of the
-commit-message script when node is installed. Run it before opening a pull request. The tests run
+`scripts/check-all.sh` runs the checks of the forge's Rust and script CI jobs locally: the shell
+scripts' syntax, formatting, clippy with warnings as errors, the tests, the docs, and the tests of
+the commit-message script when node is installed. Run it before opening a pull request. The tests run
 under [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov), and the check fails when they
 reach too few of the lines. So the script needs llvm-tools (`rustup component add llvm-tools`) and
 the cargo-llvm-cov version CI installs, and stops first, naming it, when either is missing.
+
+`scripts/check-gui.sh` runs the checks of the forge's `gui` CI job locally: `clang-format` on C++
+under `gui/qt/`, `all_qmllint`, a Debug build with `TAPBACK_COVERAGE=ON` and generated C++ bindings,
+the offscreen CTest suite (launching `tapback-fake-imsg`), the `gcovr` line-coverage floor over
+`gui/qt/src/` (excluding `main.cpp`), and a Release build of every target. It requires CMake, Ninja,
+`clang-format`, Corrosion, Qt 6.12 (Quick, Test, `qmllint`), `gcovr` matching your compiler's
+`gcov`, and `uniffi-bindgen-cpp` at `v0.10.0+v0.31.0`. Run both `scripts/check-all.sh` and
+`scripts/check-gui.sh` before opening a pull request that touches `gui/` or Rust code.
 
 ## License
 

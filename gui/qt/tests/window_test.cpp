@@ -1,5 +1,6 @@
 #include "chats_model.h"
 #include "ffi_session_port.h"
+#include "formatters.h"
 #include "messages_model.h"
 #include "offscreen_main.h"
 #include "session_bridge.h"
@@ -7,11 +8,15 @@
 #include "tapback_ffi.hpp"
 #include "window_settings.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
+#include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -78,6 +83,23 @@ public:
             closed_ = true;
         }
         cv_.notify_all();
+    }
+
+    AttachmentInspectResult inspectAttachment(const std::string &) override {
+        return {std::nullopt, QStringLiteral("attachment inspection unavailable")};
+    }
+
+    AttachmentInspectResult saveClipboardImage(const std::vector<uint8_t> &,
+                                               const std::string &) override {
+        return {std::nullopt, QStringLiteral("clipboard image unavailable")};
+    }
+
+    bool handlesMatch(const std::string &a, const std::string &b) const override {
+        return tapback_ffi::handles_match(a, b);
+    }
+
+    std::optional<std::string> validateDirectHandle(const std::string &raw) const override {
+        return tapback_ffi::validate_direct_handle(raw);
     }
 
 private:
@@ -228,16 +250,54 @@ int topVisibleIndex(QQuickItem *listView) {
     return idx;
 }
 
-bool writeScrollScript(const QString &baseScriptPath, const QString &outScriptPath) {
-    QFile baseFile(baseScriptPath);
-    if (!baseFile.open(QIODevice::ReadOnly)) {
+bool readJsonObject(const QString &path, QJsonObject *out) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
         return false;
     }
-    QJsonDocument doc = QJsonDocument::fromJson(baseFile.readAll());
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
     if (!doc.isObject()) {
         return false;
     }
-    QJsonObject root = doc.object();
+    *out = doc.object();
+    return true;
+}
+
+bool writeJsonObject(const QString &path, const QJsonObject &root) {
+    QFile outFile(path);
+    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    return outFile.write(bytes) == bytes.size();
+}
+
+class ScopedFakeImsgEnv {
+public:
+    Q_DISABLE_COPY_MOVE(ScopedFakeImsgEnv)
+
+    explicit ScopedFakeImsgEnv(const QString &scriptPath)
+        : saved_(qgetenv("TAPBACK_FAKE_IMSG_SCRIPT")) {
+        qputenv("TAPBACK_FAKE_IMSG_SCRIPT", scriptPath.toUtf8());
+    }
+
+    ~ScopedFakeImsgEnv() {
+        if (saved_.isEmpty()) {
+            qunsetenv("TAPBACK_FAKE_IMSG_SCRIPT");
+        } else {
+            qputenv("TAPBACK_FAKE_IMSG_SCRIPT", saved_);
+        }
+    }
+
+private:
+    QByteArray saved_;
+};
+
+bool writeScrollScript(const QString &baseScriptPath, const QString &outScriptPath) {
+    QJsonObject root;
+    if (!readJsonObject(baseScriptPath, &root)) {
+        return false;
+    }
     QJsonObject replies = root.value(QStringLiteral("replies")).toObject();
     QJsonObject chatsList = replies.value(QStringLiteral("chats.list")).toObject();
     QJsonArray chats = chatsList.value(QStringLiteral("chats")).toArray();
@@ -313,12 +373,179 @@ bool writeScrollScript(const QString &baseScriptPath, const QString &outScriptPa
     once.insert(QStringLiteral("messages.history"), historyQueue);
     root.insert(QStringLiteral("once"), once);
 
-    QFile outFile(outScriptPath);
-    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    return writeJsonObject(outScriptPath, root);
+}
+
+bool writeSearchJumpScript(const QString &baseScriptPath, const QString &outScriptPath) {
+    QJsonObject root;
+    if (!readJsonObject(baseScriptPath, &root)) {
         return false;
     }
-    outFile.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    return true;
+
+    QJsonObject replies = root.value(QStringLiteral("replies")).toObject();
+    QJsonObject status = replies.value(QStringLiteral("status")).toObject();
+    QJsonArray methods = status.value(QStringLiteral("methods")).toArray();
+    methods.append(QStringLiteral("messages.after"));
+    status.insert(QStringLiteral("methods"), methods);
+    replies.insert(QStringLiteral("status"), status);
+
+    QJsonObject hit10{
+        {QStringLiteral("id"), 10},
+        {QStringLiteral("chat_id"), 1},
+        {QStringLiteral("guid"), QStringLiteral("MSG-A010")},
+        {QStringLiteral("sender"), QStringLiteral("+15555550100")},
+        {QStringLiteral("is_from_me"), true},
+        {QStringLiteral("is_read"), true},
+        {QStringLiteral("text"), QStringLiteral("Archived message 10")},
+        {QStringLiteral("created_at"), QStringLiteral("2026-12-07T12:09:00.000Z")},
+        {QStringLiteral("attachments"), QJsonArray{}},
+        {QStringLiteral("reactions"), QJsonArray{}},
+    };
+    QJsonObject hit14{
+        {QStringLiteral("id"), 14},
+        {QStringLiteral("chat_id"), 1},
+        {QStringLiteral("guid"), QStringLiteral("MSG-A014")},
+        {QStringLiteral("sender"), QStringLiteral("+15555550100")},
+        {QStringLiteral("is_from_me"), true},
+        {QStringLiteral("is_read"), true},
+        {QStringLiteral("text"), QStringLiteral("Archived message 14")},
+        {QStringLiteral("created_at"), QStringLiteral("2026-12-07T12:13:00.000Z")},
+        {QStringLiteral("attachments"), QJsonArray{}},
+        {QStringLiteral("reactions"), QJsonArray{}},
+    };
+    replies.insert(QStringLiteral("messages.search"),
+                   QJsonObject{{QStringLiteral("messages"), QJsonArray{hit10, hit14}}});
+
+    // Keep has_more true so OpenChatAt's forward context probe leaves hasNewer active until
+    // Jump to latest runs.
+    QJsonObject afterMsg21{
+        {QStringLiteral("id"), 21},
+        {QStringLiteral("chat_id"), 1},
+        {QStringLiteral("guid"), QStringLiteral("MSG-A021")},
+        {QStringLiteral("sender"), QStringLiteral("+15555550101")},
+        {QStringLiteral("sender_name"), QStringLiteral("Alex Example")},
+        {QStringLiteral("is_from_me"), false},
+        {QStringLiteral("is_read"), true},
+        {QStringLiteral("text"), QStringLiteral("Archived message 21")},
+        {QStringLiteral("created_at"), QStringLiteral("2026-12-07T12:20:00.000Z")},
+        {QStringLiteral("attachments"), QJsonArray{}},
+        {QStringLiteral("reactions"), QJsonArray{}},
+    };
+    replies.insert(QStringLiteral("messages.after"),
+                   QJsonObject{
+                       {QStringLiteral("messages"), QJsonArray{afterMsg21}},
+                       {QStringLiteral("next_rowid"), 21},
+                       {QStringLiteral("has_more"), true},
+                   });
+
+    root.insert(QStringLiteral("replies"), replies);
+    return writeJsonObject(outScriptPath, root);
+}
+
+bool writeDirectChatScript(const QString &baseScriptPath, const QString &outScriptPath) {
+    QJsonObject root;
+    if (!readJsonObject(baseScriptPath, &root)) {
+        return false;
+    }
+
+    QJsonObject replies = root.value(QStringLiteral("replies")).toObject();
+    QJsonObject initialChatsList = replies.value(QStringLiteral("chats.list")).toObject();
+    QJsonArray existingChats = initialChatsList.value(QStringLiteral("chats")).toArray();
+
+    QJsonObject newChatMeta{
+        {QStringLiteral("id"), 42},
+        {QStringLiteral("guid"), QStringLiteral("iMessage;-;+15555550199")},
+        {QStringLiteral("name"), QStringLiteral("+15555550199")},
+        {QStringLiteral("identifier"), QStringLiteral("+15555550199")},
+        {QStringLiteral("service"), QStringLiteral("iMessage")},
+        {QStringLiteral("last_message_at"), QStringLiteral("2026-12-09T12:40:00.000Z")},
+        {QStringLiteral("is_group"), false},
+        {QStringLiteral("participants"), QJsonArray{QStringLiteral("+15555550199")}},
+    };
+    QJsonObject newChatRow = newChatMeta;
+    newChatRow.insert(QStringLiteral("unread_count"), 0);
+
+    QJsonArray refreshedChats{newChatRow};
+    for (const QJsonValue &chat : existingChats) {
+        refreshedChats.append(chat);
+    }
+
+    QJsonObject once = root.value(QStringLiteral("once")).toObject();
+    once.insert(QStringLiteral("chats.list"),
+                QJsonArray{QJsonObject{{QStringLiteral("result"), initialChatsList}}});
+    // Answer any chat 42 messages.history load with the newly sent message rather than chat 1's
+    // archived fixture.
+    once.insert(QStringLiteral("messages.history"), QJsonArray{});
+
+    QJsonObject sentMsg{
+        {QStringLiteral("id"), 950},
+        {QStringLiteral("chat_id"), 42},
+        {QStringLiteral("guid"), QStringLiteral("MSG-0950")},
+        {QStringLiteral("sender"), QStringLiteral("+15555550100")},
+        {QStringLiteral("is_from_me"), true},
+        {QStringLiteral("is_read"), true},
+        {QStringLiteral("text"), QStringLiteral("Hello new contact")},
+        {QStringLiteral("created_at"), QStringLiteral("2026-12-09T12:40:00.000Z")},
+        {QStringLiteral("attachments"), QJsonArray{}},
+        {QStringLiteral("reactions"), QJsonArray{}},
+    };
+    QJsonObject notifyMsg = sentMsg;
+    notifyMsg.insert(QStringLiteral("text"), QStringLiteral("$LAST_TEXT"));
+
+    once.insert(
+        QStringLiteral("send"),
+        QJsonArray{QJsonObject{
+            {QStringLiteral("result"),
+             QJsonObject{
+                 {QStringLiteral("ok"), true},
+                 {QStringLiteral("id"), 950},
+                 {QStringLiteral("guid"), QStringLiteral("MSG-0950")},
+                 {QStringLiteral("chat_guid"), QStringLiteral("iMessage;-;+15555550199")},
+             }},
+            {QStringLiteral("notify"), QJsonArray{QJsonObject{
+                                           {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                           {QStringLiteral("method"), QStringLiteral("message")},
+                                           {QStringLiteral("params"),
+                                            QJsonObject{
+                                                {QStringLiteral("subscription"), 1},
+                                                {QStringLiteral("message"), notifyMsg},
+                                            }},
+                                       }}},
+        }});
+
+    replies.insert(QStringLiteral("chats.list"),
+                   QJsonObject{{QStringLiteral("chats"), refreshedChats}});
+    replies.insert(QStringLiteral("chats.get"), newChatMeta);
+    replies.insert(QStringLiteral("messages.history"),
+                   QJsonObject{{QStringLiteral("messages"), QJsonArray{sentMsg}}});
+
+    root.insert(QStringLiteral("replies"), replies);
+    root.insert(QStringLiteral("once"), once);
+    return writeJsonObject(outScriptPath, root);
+}
+
+bool writeAttachmentRetryScript(const QString &baseScriptPath, const QString &outScriptPath) {
+    QJsonObject root;
+    if (!readJsonObject(baseScriptPath, &root)) {
+        return false;
+    }
+
+    QJsonObject once = root.value(QStringLiteral("once")).toObject();
+    once.insert(QStringLiteral("send"),
+                QJsonArray{QJsonObject{
+                    {QStringLiteral("error"),
+                     QJsonObject{
+                         {QStringLiteral("code"), -32001},
+                         {QStringLiteral("message"), QStringLiteral("Send failed")},
+                         {QStringLiteral("data"),
+                          QJsonObject{
+                              {QStringLiteral("retry_safe"), true},
+                              {QStringLiteral("disposition"), QStringLiteral("not_started")},
+                          }},
+                     }},
+                }});
+    root.insert(QStringLiteral("once"), once);
+    return writeJsonObject(outScriptPath, root);
 }
 
 } // namespace
@@ -351,10 +578,28 @@ private slots:
         QVERIFY(unread1->isVisible());
         QVERIFY(!unread2->isVisible());
 
-        // Toggling "Known" drops the unknown handle (chat 3).
+        // Toggling "Known" drops the unknown handle (chat 3) and stays synced when toggled via
+        // bridge or Action after a manual click.
         QQuickItem *knownButton = findItem(session.window, QStringLiteral("knownFilterButton"));
+        QObject *knownAction =
+            session.window->findChild<QObject *>(QStringLiteral("knownContactsAction"));
+        QVERIFY(knownButton != nullptr && knownAction != nullptr);
         clickItem(session.window, knownButton);
         QTRY_VERIFY(session.bridge->knownContactsOnly());
+        QVERIFY(knownButton->property("checked").toBool());
+        QVERIFY(knownAction->property("checked").toBool());
+        QTRY_COMPARE(session.bridge->chats()->count(), 2);
+        QCOMPARE(session.bridge->chats()->rowForChatId(3), -1);
+
+        session.bridge->setKnownContactsOnly(false);
+        QTRY_VERIFY(!session.bridge->knownContactsOnly());
+        QTRY_VERIFY(!knownButton->property("checked").toBool());
+        QTRY_VERIFY(!knownAction->property("checked").toBool());
+        QTRY_COMPARE(session.bridge->chats()->count(), 3);
+
+        QVERIFY(QMetaObject::invokeMethod(knownAction, "trigger"));
+        QTRY_VERIFY(session.bridge->knownContactsOnly());
+        QTRY_VERIFY(knownButton->property("checked").toBool());
         QTRY_COMPARE(session.bridge->chats()->count(), 2);
         QCOMPARE(session.bridge->chats()->rowForChatId(3), -1);
 
@@ -458,16 +703,7 @@ private slots:
         const QString baseScript = qEnvironmentVariable("TAPBACK_FAKE_IMSG_SCRIPT");
         const QString scrollScript = scriptDir.filePath(QStringLiteral("scroll_session.json"));
         QVERIFY(writeScrollScript(baseScript, scrollScript));
-
-        const QByteArray savedScript = qgetenv("TAPBACK_FAKE_IMSG_SCRIPT");
-        const auto restoreEnv = qScopeGuard([&] {
-            if (savedScript.isEmpty()) {
-                qunsetenv("TAPBACK_FAKE_IMSG_SCRIPT");
-            } else {
-                qputenv("TAPBACK_FAKE_IMSG_SCRIPT", savedScript);
-            }
-        });
-        qputenv("TAPBACK_FAKE_IMSG_SCRIPT", scrollScript.toUtf8());
+        ScopedFakeImsgEnv env(scrollScript);
 
         WindowSession session;
         QVERIFY(session.open(localOptions()));
@@ -897,6 +1133,583 @@ private slots:
                                 .arg(anchoredY)
                                 .arg(listView->property("contentY").toReal())));
         QCOMPARE(topVisibleIndex(listView), anchoredTopIdx);
+    }
+
+    void sidebarFilterAndUnifiedSearchJump() {
+        QTemporaryDir scriptDir;
+        QVERIFY(scriptDir.isValid());
+        const QString baseScript = qEnvironmentVariable("TAPBACK_FAKE_IMSG_SCRIPT");
+        const QString searchScript = scriptDir.filePath(QStringLiteral("search_jump.json"));
+        QVERIFY(writeSearchJumpScript(baseScript, searchScript));
+        ScopedFakeImsgEnv env(searchScript);
+
+        WindowSession session;
+        QVERIFY(session.open(localOptions()));
+        // Open chat 1 first so its 50 live-tail messages claim once.messages.history before
+        // sidebar filtering changes prefetch targets.
+        QVERIFY(openFirstChatAndWait(session, 50, 3));
+
+        QQuickItem *chatListView = findItem(session.window, QStringLiteral("chatListView"));
+        QQuickItem *chatFilterField = findItem(session.window, QStringLiteral("chatFilterField"));
+        QVERIFY(chatListView != nullptr && chatFilterField != nullptr);
+        QCOMPARE(chatListView->property("count").toInt(), 3);
+
+        clickItem(session.window, chatFilterField);
+        QTRY_VERIFY(chatFilterField->property("activeFocus").toBool());
+        typeText(session.window, QStringLiteral("Weekend"));
+        QTRY_COMPARE(session.bridge->chats()->count(), 1);
+        QCOMPARE(chatListView->property("count").toInt(), 1);
+        QTRY_VERIFY(findItem(session.window, QStringLiteral("chatRow_2")) != nullptr);
+
+        QQuickItem *clearFilterBtn =
+            findItem(session.window, QStringLiteral("clearChatFilterButton"));
+        QVERIFY(clearFilterBtn != nullptr);
+        QTRY_VERIFY(clearFilterBtn->isVisible());
+        clickItem(session.window, clearFilterBtn);
+        QTRY_COMPARE(session.bridge->chats()->count(), 3);
+        QCOMPARE(chatListView->property("count").toInt(), 3);
+        QCOMPARE(chatFilterField->property("text").toString(), QString());
+
+        QTest::keyClick(session.window, Qt::Key_F, Qt::ControlModifier);
+        QObject *searchDialog =
+            session.window->findChild<QObject *>(QStringLiteral("searchDialog"));
+        QVERIFY(searchDialog != nullptr);
+        QTRY_VERIFY(searchDialog->property("opened").toBool());
+
+        QQuickItem *searchQueryField = findItem(session.window, QStringLiteral("searchQueryField"));
+        QQuickItem *searchResultsView =
+            findItem(session.window, QStringLiteral("searchResultsView"));
+        QVERIFY(searchQueryField != nullptr && searchResultsView != nullptr);
+        QTRY_VERIFY(searchQueryField->property("activeFocus").toBool());
+
+        typeText(session.window, QStringLiteral("archived"));
+        QTRY_COMPARE(session.bridge->search()->messageHitCount(), 2);
+        QCOMPARE(searchResultsView->property("count").toInt(), 2);
+
+        QQuickItem *hitRow0 = nullptr;
+        QTRY_VERIFY((hitRow0 = findItem(session.window, QStringLiteral("searchResultRow_0"))) !=
+                    nullptr);
+        clickItem(session.window, hitRow0);
+        QTRY_VERIFY(!searchDialog->property("opened").toBool());
+
+        QTRY_VERIFY(session.bridge->hasActiveChat());
+        QCOMPARE(session.bridge->activeChatId(), qint64(1));
+        QTRY_VERIFY(session.bridge->hasNewer());
+        QTRY_VERIFY(!session.bridge->loadingNewer());
+        QTRY_COMPARE(session.bridge->messages()->count(), 21);
+        QCOMPARE(session.bridge->activeSearchQuery(), QStringLiteral("archived"));
+        QCOMPARE(session.bridge->searchMatchCount(), 21);
+        QCOMPARE(session.bridge->currentSearchMatchIndex(), 9);
+
+        QQuickItem *searchMatchBar = findItem(session.window, QStringLiteral("searchMatchBar"));
+        QQuickItem *searchMatchLabel = findItem(session.window, QStringLiteral("searchMatchLabel"));
+        QQuickItem *jumpBanner = findItem(session.window, QStringLiteral("jumpToLatestBanner"));
+        QQuickItem *listView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(searchMatchBar != nullptr && searchMatchLabel != nullptr && jumpBanner != nullptr &&
+                listView != nullptr);
+        QTRY_VERIFY(searchMatchBar->isVisible() && searchMatchBar->height() > 0.0);
+        QTRY_VERIFY(jumpBanner->isVisible() && jumpBanner->height() > 0.0);
+        QCOMPARE(searchMatchLabel->property("text").toString(),
+                 QStringLiteral("Search: \"archived\" · 10/21"));
+
+        QTRY_VERIFY(!session.bridge->atBottom());
+        QTRY_VERIFY(!listView->property("atYEnd").toBool());
+        QQuickItem *hitBubble = nullptr;
+        QTRY_VERIFY((hitBubble = findItem(session.window,
+                                          QStringLiteral("messageBubble_row_10"))) != nullptr);
+        QTRY_VERIFY([&] {
+            const qreal contentY = listView->property("contentY").toReal();
+            const qreal viewH = listView->height();
+            return hitBubble->y() + hitBubble->height() > contentY &&
+                   hitBubble->y() < contentY + viewH;
+        }());
+        QTest::qWait(50);
+        QVERIFY(!session.bridge->atBottom());
+        QVERIFY(!listView->property("atYEnd").toBool());
+
+        QQuickItem *nextMatchBtn = findItem(session.window, QStringLiteral("nextMatchButton"));
+        QQuickItem *prevMatchBtn = findItem(session.window, QStringLiteral("prevMatchButton"));
+        QVERIFY(nextMatchBtn != nullptr && prevMatchBtn != nullptr);
+        clickItem(session.window, nextMatchBtn);
+        QTRY_COMPARE(session.bridge->currentSearchMatchIndex(), 10);
+        QCOMPARE(searchMatchLabel->property("text").toString(),
+                 QStringLiteral("Search: \"archived\" · 11/21"));
+
+        clickItem(session.window, prevMatchBtn);
+        QTRY_COMPARE(session.bridge->currentSearchMatchIndex(), 9);
+        QCOMPARE(searchMatchLabel->property("text").toString(),
+                 QStringLiteral("Search: \"archived\" · 10/21"));
+        hitBubble = findItem(session.window, QStringLiteral("messageBubble_row_10"));
+        QVERIFY(hitBubble != nullptr);
+        QTRY_VERIFY(hitBubble->property("isCurrentSearchMatch").toBool());
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(session.bridge->activeSearchQuery().isEmpty());
+        QCOMPARE(session.bridge->searchMatchCount(), 0);
+        QTRY_VERIFY(!hitBubble->property("isCurrentSearchMatch").toBool());
+        QTRY_VERIFY(!searchMatchBar->isVisible());
+        QVERIFY(jumpBanner->isVisible());
+
+        QQuickItem *jumpLatestBtn = findItem(session.window, QStringLiteral("jumpToLatestButton"));
+        QVERIFY(jumpLatestBtn != nullptr);
+        clickItem(session.window, jumpLatestBtn);
+        QTRY_VERIFY(!session.bridge->hasNewer());
+        QTRY_COMPARE(session.bridge->messages()->count(), 50);
+        QTRY_VERIFY(session.bridge->atBottom());
+        QTRY_VERIFY(listView->property("atYEnd").toBool());
+        QTRY_VERIFY(!jumpBanner->isVisible());
+    }
+
+    void newChatDialogVirtualDirectChatAndTransition() {
+        QTemporaryDir scriptDir;
+        QVERIFY(scriptDir.isValid());
+        const QString baseScript = qEnvironmentVariable("TAPBACK_FAKE_IMSG_SCRIPT");
+        const QString directScript = scriptDir.filePath(QStringLiteral("direct_chat.json"));
+        QVERIFY(writeDirectChatScript(baseScript, directScript));
+        ScopedFakeImsgEnv env(directScript);
+
+        {
+            WindowSession session;
+            QVERIFY(session.open(localOptions()));
+            QTRY_VERIFY(session.bridge->linkConnected());
+            QTRY_COMPARE(session.bridge->chats()->count(), 3);
+
+            QTest::keyClick(session.window, Qt::Key_T, Qt::ControlModifier);
+            QObject *newChatDialog =
+                session.window->findChild<QObject *>(QStringLiteral("newChatDialog"));
+            QVERIFY(newChatDialog != nullptr);
+            QTRY_VERIFY(newChatDialog->property("opened").toBool());
+
+            QQuickItem *newChatInput = findItem(session.window, QStringLiteral("newChatInput"));
+            QQuickItem *errorLabel = findItem(session.window, QStringLiteral("newChatErrorLabel"));
+            QVERIFY(newChatInput != nullptr && errorLabel != nullptr);
+            QTRY_VERIFY(newChatInput->property("activeFocus").toBool());
+
+            typeText(session.window, QStringLiteral("invalid-contact"));
+            QTest::keyClick(session.window, Qt::Key_Return);
+            QTRY_VERIFY(errorLabel->isVisible());
+            QCOMPARE(errorLabel->property("text").toString(),
+                     QStringLiteral("Enter a phone number or email address"));
+
+            QQuickItem *clearBtn = findItem(session.window, QStringLiteral("clearNewChatButton"));
+            QVERIFY(clearBtn != nullptr);
+            clickItem(session.window, clearBtn);
+            QTRY_VERIFY(!errorLabel->isVisible());
+
+            typeText(session.window, QStringLiteral("+15555550199"));
+            QTRY_COMPARE(session.bridge->newChat()->count(), 1);
+            QCOMPARE(
+                session.bridge->newChat()->index(0, 0).data(NewChatModel::TitleRole).toString(),
+                QStringLiteral("Start new chat with +15555550199"));
+
+            QQuickItem *directRow = nullptr;
+            QTRY_VERIFY((directRow = findItem(session.window, QStringLiteral("newChatRow_0"))) !=
+                        nullptr);
+            clickItem(session.window, directRow);
+            QTRY_VERIFY(!newChatDialog->property("opened").toBool());
+
+            QTRY_VERIFY(session.bridge->isDirect());
+            QVERIFY(!session.bridge->hasActiveChat());
+            QCOMPARE(session.bridge->directTo(), QStringLiteral("+15555550199"));
+
+            QQuickItem *directBadge = findItem(session.window, QStringLiteral("directChatBadge"));
+            QQuickItem *directEmpty =
+                findItem(session.window, QStringLiteral("directEmptyPlaceholder"));
+            QQuickItem *emptyPlaceholder =
+                findItem(session.window, QStringLiteral("emptyChatPlaceholder"));
+            QQuickItem *closeDirectBtn =
+                findItem(session.window, QStringLiteral("closeDirectButton"));
+            QVERIFY(directBadge != nullptr && directEmpty != nullptr &&
+                    emptyPlaceholder != nullptr && closeDirectBtn != nullptr);
+            QTRY_VERIFY(directBadge->isVisible());
+            QTRY_VERIFY(directEmpty->isVisible());
+
+            clickItem(session.window, closeDirectBtn);
+            QTRY_VERIFY(!session.bridge->isDirect());
+            QVERIFY(!session.bridge->hasActiveChat());
+            QTRY_VERIFY(!directBadge->isVisible());
+            QTRY_VERIFY(!directEmpty->isVisible());
+            QTRY_VERIFY(emptyPlaceholder->isVisible());
+
+            QTest::keyClick(session.window, Qt::Key_T, Qt::ControlModifier);
+            QTRY_VERIFY(newChatDialog->property("opened").toBool());
+            QTRY_VERIFY(newChatInput->property("activeFocus").toBool());
+            typeText(session.window, QStringLiteral("+15555550199"));
+            QTRY_COMPARE(session.bridge->newChat()->count(), 1);
+            QTest::keyClick(session.window, Qt::Key_Return);
+            QTRY_VERIFY(!newChatDialog->property("opened").toBool());
+            QTRY_VERIFY(session.bridge->isDirect());
+            QTRY_VERIFY(directBadge->isVisible());
+            QTRY_VERIFY(directEmpty->isVisible());
+
+            QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
+            QVERIFY(composeArea != nullptr);
+            QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+            typeText(session.window, QStringLiteral("Hello new contact"));
+            QTest::keyClick(session.window, Qt::Key_Return);
+
+            QTRY_VERIFY(session.bridge->hasActiveChat());
+            QVERIFY(!session.bridge->isDirect());
+            QCOMPARE(session.bridge->activeChatId(), qint64(42));
+            QTRY_VERIFY(!directBadge->isVisible());
+            QTRY_VERIFY(!directEmpty->isVisible());
+            QTRY_VERIFY(findItem(session.window, QStringLiteral("chatRow_42")) != nullptr);
+            QTRY_COMPARE(session.bridge->messages()->count(), 1);
+            QQuickItem *sentBubble = nullptr;
+            QTRY_VERIFY((sentBubble = findItem(
+                             session.window, QStringLiteral("messageBubble_row_950"))) != nullptr);
+            QQuickItem *body950 = findItem(sentBubble, QStringLiteral("bodyTextEdit"));
+            QVERIFY(body950 != nullptr);
+            QCOMPARE(body950->property("text").toString(), QStringLiteral("Hello new contact"));
+        }
+
+        // Verify ComposeBar preserves an in-progress follow-up draft across the Direct(None) ->
+        // Conversation transition deterministically.
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession stubSession;
+        QVERIFY(stubSession.openPort(std::move(port)));
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550199",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(stubSession.bridge->isDirect());
+
+        QQuickItem *composeArea = findItem(stubSession.window, QStringLiteral("composeTextArea"));
+        QVERIFY(composeArea != nullptr);
+        clickItem(stubSession.window, composeArea);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+        typeText(stubSession.window, QStringLiteral("follow-up draft"));
+        QCOMPARE(stubSession.bridge->draftText(), QStringLiteral("follow-up draft"));
+
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        QTRY_VERIFY(!stubSession.bridge->isDirect());
+        QTRY_VERIFY(!composeArea->property("activeFocus").toBool());
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 42,
+                .title = "+15555550199",
+                .is_group = false,
+                .messages = {},
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(stubSession.bridge->hasActiveChat());
+        QVERIFY(!stubSession.bridge->isDirect());
+        QCOMPARE(stubSession.bridge->activeChatId(), qint64(42));
+        QTRY_COMPARE(stubSession.bridge->draftText(), QStringLiteral("follow-up draft"));
+        QTRY_COMPARE(composeArea->property("text").toString(), QStringLiteral("follow-up draft"));
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+    }
+
+    void attachmentsChipClipboardPasteDropAndRetry() {
+        QTemporaryDir scriptDir;
+        QVERIFY(scriptDir.isValid());
+        const QString baseScript = qEnvironmentVariable("TAPBACK_FAKE_IMSG_SCRIPT");
+        const QString retryScript = scriptDir.filePath(QStringLiteral("attachment_retry.json"));
+        QVERIFY(writeAttachmentRetryScript(baseScript, retryScript));
+        ScopedFakeImsgEnv env(retryScript);
+
+        const QString cacheHome = qEnvironmentVariable("XDG_CACHE_HOME");
+        QVERIFY(!cacheHome.isEmpty());
+
+        QImage sampleImg(16, 16, QImage::Format_ARGB32);
+        sampleImg.fill(Qt::blue);
+        const QString samplePngPath = scriptDir.filePath(QStringLiteral("sample.png"));
+        QVERIFY(sampleImg.save(samplePngPath, "PNG"));
+
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        QVERIFY(clipboard != nullptr);
+        clipboard->clear();
+        const auto clearClipboard = qScopeGuard([clipboard] { clipboard->clear(); });
+
+        WindowSession session;
+        QVERIFY(session.open(localOptions()));
+        QVERIFY(openFirstChatAndWait(session, 50));
+        QTRY_VERIFY(session.bridge->canSend());
+
+        QQuickItem *stagedChip = findItem(session.window, QStringLiteral("stagedAttachmentChip"));
+        QQuickItem *stagedLabel = findItem(session.window, QStringLiteral("stagedAttachmentLabel"));
+        QQuickItem *clearAttBtn =
+            findItem(session.window, QStringLiteral("clearStagedAttachmentButton"));
+        QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
+        QVERIFY(stagedChip != nullptr && stagedLabel != nullptr && clearAttBtn != nullptr &&
+                composeArea != nullptr);
+
+        QVERIFY(session.bridge->stageAttachmentUrl(QUrl::fromLocalFile(samplePngPath)));
+        QTRY_VERIFY(stagedChip->isVisible() && stagedChip->height() > 0.0);
+        QTRY_VERIFY(clearAttBtn->isVisible() && clearAttBtn->x() > 0.0 &&
+                    clearAttBtn->mapToScene(QPointF(0.0, clearAttBtn->height())).y() <
+                        composeArea->mapToScene(QPointF(0.0, 0.0)).y());
+        const QString expectedSize =
+            tapback::fmt::formatFileSize(static_cast<uint64_t>(QFileInfo(samplePngPath).size()));
+        QCOMPARE(stagedLabel->property("text").toString(),
+                 QStringLiteral("sample.png · %1").arg(expectedSize));
+
+        clickItem(session.window, clearAttBtn);
+        QTRY_VERIFY(!session.bridge->hasStagedAttachment());
+        QTRY_VERIFY(!stagedChip->isVisible());
+
+        clipboard->setImage(sampleImg);
+        clickItem(session.window, composeArea);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+        QTest::keyClick(session.window, Qt::Key_V, Qt::ControlModifier);
+
+        QTRY_VERIFY(session.bridge->hasStagedAttachment());
+        QTRY_VERIFY(stagedChip->isVisible());
+        const QString clipboardName = session.bridge->stagedAttachmentName();
+        QVERIFY(clipboardName.startsWith(QStringLiteral("clipboard-")));
+        QVERIFY(clipboardName.endsWith(QStringLiteral(".png")));
+        QVERIFY(stagedLabel->property("text").toString().contains(clipboardName));
+        QVERIFY(QFileInfo(session.bridge->stagedAttachmentPath())
+                    .canonicalFilePath()
+                    .startsWith(QFileInfo(cacheHome).canonicalFilePath()));
+
+        clipboard->clear();
+        clipboard->setText(QStringLiteral("pasted caption"));
+        QTest::keyClick(session.window, Qt::Key_V, Qt::ControlModifier);
+        QTRY_COMPARE(session.bridge->draftText(), QStringLiteral("pasted caption"));
+        QCOMPARE(composeArea->property("text").toString(), QStringLiteral("pasted caption"));
+        QCOMPARE(session.bridge->stagedAttachmentName(), clipboardName);
+
+        QVERIFY(!session.bridge->stageDroppedUrls(
+            {QUrl(QStringLiteral("https://example.com/file.png"))}));
+        QCOMPARE(session.bridge->activityText(),
+                 QStringLiteral("Only local files can be attached"));
+        QCOMPARE(session.bridge->stagedAttachmentName(), clipboardName);
+
+        QVERIFY(session.bridge->stageDroppedUrls({QUrl::fromLocalFile(samplePngPath)}));
+        QTRY_COMPARE(session.bridge->stagedAttachmentName(), QStringLiteral("sample.png"));
+        QCOMPARE(stagedLabel->property("text").toString(),
+                 QStringLiteral("sample.png · %1").arg(expectedSize));
+
+        QTest::keyClick(session.window, Qt::Key_Return);
+        QTRY_COMPARE(session.bridge->messages()->count(), 51);
+        QTRY_VERIFY(!session.bridge->hasStagedAttachment());
+        QTRY_VERIFY(!stagedChip->isVisible());
+        QVERIFY(composeArea->property("text").toString().isEmpty());
+
+        const QModelIndex failedIdx = session.bridge->messages()->index(50, 0);
+        QTRY_VERIFY(failedIdx.data(MessagesModel::MessageKeyKindRole).toBool() &&
+                    failedIdx.data(MessagesModel::CanRetryRole).toBool() &&
+                    failedIdx.data(MessagesModel::SendFailedRole).toBool());
+        const qint64 localId = failedIdx.data(MessagesModel::MessageIdRole).toLongLong();
+
+        QQuickItem *failedBubble = nullptr;
+        QQuickItem *retryBtn = nullptr;
+        QTRY_VERIFY((failedBubble = findItem(
+                         session.window, QStringLiteral("messageBubble_local_%1").arg(localId))) !=
+                        nullptr &&
+                    (retryBtn = findItem(failedBubble, QStringLiteral("retryButton"))) != nullptr);
+        QTRY_VERIFY(retryBtn->isVisible());
+        QTRY_VERIFY(session.bridge->atBottom());
+        QTRY_VERIFY(retryBtn->mapToScene(QPointF(0.0, retryBtn->height())).y() <=
+                    session.window->height());
+        clickItem(session.window, retryBtn);
+
+        QTRY_VERIFY(session.bridge->hasStagedAttachment());
+        QCOMPARE(session.bridge->stagedAttachmentName(), QStringLiteral("sample.png"));
+        QTRY_VERIFY(stagedChip->isVisible());
+        QCOMPARE(stagedLabel->property("text").toString(),
+                 QStringLiteral("sample.png · %1").arg(expectedSize));
+        QCOMPARE(session.bridge->draftText(), QStringLiteral("pasted caption"));
+        QCOMPARE(composeArea->property("text").toString(), QStringLiteral("pasted caption"));
+    }
+
+    void menuBarFontZoomAndShortcutsDialog() {
+        WindowSession session;
+        QVERIFY(session.open(localOptions()));
+        QTRY_VERIFY(session.bridge->linkConnected());
+
+        QQuickItem *menuBar = findItem(session.window, QStringLiteral("mainMenuBar"));
+        QVERIFY(menuBar != nullptr);
+        QCOMPARE(menuBar->property("count").toInt(), 5);
+
+        const struct {
+            const char *objectName;
+            const char *title;
+        } expectedMenus[] = {
+            {"fileMenu", "File"}, {"editMenu", "Edit"}, {"viewMenu", "View"},
+            {"chatMenu", "Chat"}, {"helpMenu", "Help"},
+        };
+        for (const auto &spec : expectedMenus) {
+            QObject *menu =
+                session.window->findChild<QObject *>(QString::fromLatin1(spec.objectName));
+            QVERIFY(menu != nullptr);
+            QCOMPARE(menu->property("title").toString(), QString::fromLatin1(spec.title));
+        }
+
+        const qreal initialSize = session.settings->windowTextSize();
+        QVERIFY(initialSize >= 8.0 && initialSize <= 24.0);
+
+        QTest::keyClick(session.window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_COMPARE(session.settings->windowTextSize(), initialSize + 1.0);
+        QCOMPARE(session.window->property("font").value<QFont>().pointSizeF(), initialSize + 1.0);
+
+        QTest::keyClick(session.window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_COMPARE(session.settings->windowTextSize(), initialSize + 2.0);
+
+        QTest::keyClick(session.window, Qt::Key_Minus, Qt::ControlModifier);
+        QTRY_COMPARE(session.settings->windowTextSize(), initialSize + 1.0);
+
+        QTest::keyClick(session.window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(session.settings->windowTextSize(), initialSize);
+
+        QQuickItem *chatFilterField = findItem(session.window, QStringLiteral("chatFilterField"));
+        QQuickItem *clearFilterBtn =
+            findItem(session.window, QStringLiteral("clearChatFilterButton"));
+        QVERIFY(chatFilterField != nullptr && clearFilterBtn != nullptr);
+        clickItem(session.window, chatFilterField);
+        typeText(session.window, QStringLiteral("a"));
+        QTRY_VERIFY(clearFilterBtn->isVisible());
+        const qreal baseClearHeight = clearFilterBtn->height();
+        QVERIFY(baseClearHeight >= 22.0);
+
+        session.settings->setWindowTextSize(24);
+        QTRY_COMPARE(session.window->property("font").value<QFont>().pointSizeF(), 24.0);
+        QTRY_VERIFY(clearFilterBtn->height() > baseClearHeight);
+        QCOMPARE(clearFilterBtn->width(), clearFilterBtn->height());
+        QTRY_VERIFY(clearFilterBtn->height() <= chatFilterField->height() + 0.5);
+
+        QTest::keyClick(session.window, Qt::Key_0, Qt::ControlModifier);
+        QTRY_COMPARE(session.settings->windowTextSize(), initialSize);
+
+        QTest::keyClick(session.window, Qt::Key_F1);
+        QObject *shortcutsDialog =
+            session.window->findChild<QObject *>(QStringLiteral("shortcutsDialog"));
+        QVERIFY(shortcutsDialog != nullptr);
+        QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+        QVERIFY(shortcutsDialog->property("visible").toBool());
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(!shortcutsDialog->property("opened").toBool());
+        QVERIFY(!shortcutsDialog->property("visible").toBool());
+    }
+
+    void historicalPrependAndIncrementalLiveTailScroll() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        const qint64 baseMs = 1797076800000LL;
+        auto makeMsg = [baseMs](int id, bool fromMe, const std::string &text) {
+            return tapback_ffi::MessageView{
+                .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{id}},
+                .from_me = fromMe,
+                .sender = fromMe ? std::nullopt : std::optional<std::string>{"Alex Example"},
+                .body = tapback_ffi::Body{tapback_ffi::Body::kText{text}},
+                .at = baseMs + static_cast<int64_t>(id) * 60000,
+                .edited = false,
+                .reply = std::nullopt,
+                .reactions = {},
+                .attachments = {},
+                .send_state = std::nullopt,
+                .delivery = std::nullopt,
+            };
+        };
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+
+        // Short historical window (atYEnd == true, has_newer == true).
+        std::vector<tapback_ffi::MessageView> page1{
+            makeMsg(10, false, "Older anchor 10"),
+            makeMsg(11, true, "Older anchor 11"),
+        };
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = page1,
+                .has_older = true,
+                .loading_older = false,
+                .has_newer = true,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+        QTRY_COMPARE(session.bridge->messages()->count(), 2);
+        QVERIFY(session.bridge->hasNewer());
+
+        QQuickItem *pane = findItem(session.window, QStringLiteral("conversationPane"));
+        QQuickItem *listView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(pane != nullptr && listView != nullptr);
+
+        // Prepending older messages while atYEnd && hasNewer must keep stickToBottom == false.
+        std::vector<tapback_ffi::MessageView> prepended{
+            makeMsg(9, false, "Older anchor 9"),
+            makeMsg(10, false, "Older anchor 10"),
+            makeMsg(11, true, "Older anchor 11"),
+        };
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = prepended,
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = true,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+        QTRY_COMPARE(session.bridge->messages()->count(), 3);
+        QTRY_VERIFY(!pane->property("stickToBottom").toBool());
+
+        // Incremental (prefixLen > 0) update transitioning hasNewer true -> false scrolls to
+        // bottom.
+        std::vector<tapback_ffi::MessageView> liveTail = prepended;
+        for (int id = 12; id <= 60; ++id) {
+            liveTail.push_back(makeMsg(id, (id % 2) == 0, "Message " + std::to_string(id)));
+        }
+        QSignalSpy modelResetSpy(session.bridge->messages(), &QAbstractItemModel::modelReset);
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = liveTail,
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+        QTRY_COMPARE(session.bridge->messages()->count(), 52);
+        QVERIFY(!session.bridge->hasNewer());
+        QCOMPARE(modelResetSpy.count(), 0);
+        QTRY_VERIFY(pane->property("stickToBottom").toBool());
+        QTRY_VERIFY(listView->property("contentHeight").toReal() >
+                    listView->property("height").toReal());
+        QTRY_VERIFY(listView->property("atYEnd").toBool());
+        QTRY_VERIFY(session.bridge->atBottom());
+        QTest::qWait(50);
+
+        // Scroll up so stickToBottom clears, then sendCurrentDraft() restores stickToBottom and
+        // scrolls back to the bottom.
+        const QPointF viewCenter =
+            listView->mapToScene(QPointF(listView->width() / 2.0, listView->height() / 2.0));
+        QWheelEvent wheelUp(viewCenter, session.window->mapToGlobal(viewCenter), QPoint(0, 0),
+                            QPoint(0, 240), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &wheelUp);
+        QTRY_VERIFY(!session.bridge->atBottom());
+        QVERIFY(!pane->property("stickToBottom").toBool());
+
+        session.bridge->setDraftText(QStringLiteral("Back to bottom"));
+        session.bridge->sendCurrentDraft();
+        QTRY_VERIFY(pane->property("stickToBottom").toBool());
+        QTRY_VERIFY(listView->property("atYEnd").toBool());
+        QTRY_VERIFY(session.bridge->atBottom());
     }
 };
 

@@ -169,6 +169,10 @@ qt_add_qml_module(tapback_window
         src/chats_model.cpp
         src/messages_model.h
         src/messages_model.cpp
+        src/search_model.h
+        src/search_model.cpp
+        src/new_chat_model.h
+        src/new_chat_model.cpp
         src/session_port.h
         src/ffi_session_port.h
         src/ffi_session_port.cpp
@@ -180,6 +184,9 @@ qt_add_qml_module(tapback_window
         qml/ConversationPane.qml
         qml/MessageBubble.qml
         qml/ComposeBar.qml
+        qml/SearchDialog.qml
+        qml/NewChatDialog.qml
+        qml/ShortcutsDialog.qml
 )
 target_include_directories(tapback_window PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(tapback_window PUBLIC tapback_bindings Qt6::Quick)
@@ -258,6 +265,24 @@ target_link_libraries(messages_model_test PRIVATE tapback_window Qt6::Test)
 tapback_warnings(messages_model_test)
 add_test(NAME messages_model_test COMMAND messages_model_test)
 set_tests_properties(messages_model_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DISPLAY=;WAYLAND_DISPLAY="
+    TIMEOUT 60
+)
+
+qt_add_executable(search_model_test tests/search_model_test.cpp)
+target_link_libraries(search_model_test PRIVATE tapback_window Qt6::Test)
+tapback_warnings(search_model_test)
+add_test(NAME search_model_test COMMAND search_model_test)
+set_tests_properties(search_model_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DISPLAY=;WAYLAND_DISPLAY="
+    TIMEOUT 60
+)
+
+qt_add_executable(new_chat_model_test tests/new_chat_model_test.cpp)
+target_link_libraries(new_chat_model_test PRIVATE tapback_window Qt6::Test)
+tapback_warnings(new_chat_model_test)
+add_test(NAME new_chat_model_test COMMAND new_chat_model_test)
+set_tests_properties(new_chat_model_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DISPLAY=;WAYLAND_DISPLAY="
     TIMEOUT 60
 )

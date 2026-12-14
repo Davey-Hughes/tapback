@@ -239,6 +239,79 @@ void MessagesModel::setSearchHighlight(const QSet<qint64> &matchIds, qint64 curr
     emitChangedRuns(0, count(), previousRows, {IsSearchMatchRole, IsCurrentSearchMatchRole});
 }
 
+int MessagesModel::rowForMessageId(qint64 messageId) const {
+    for (size_t i = 0; i < rows_.size(); ++i) {
+        if (!rows_[i].isLocal && rows_[i].messageId == messageId) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::vector<qint64> MessagesModel::matchingMessageIds(const QString &query) const {
+    const QString needle = query.trimmed();
+    if (needle.isEmpty()) {
+        return {};
+    }
+    std::vector<qint64> matches;
+    for (const tapback_ffi::MessageView &msg : messages_) {
+        const auto *rowKey = std::get_if<tapback_ffi::MessageKey::kRow>(&msg.key.get_variant());
+        if (rowKey == nullptr) {
+            continue;
+        }
+        const auto *textBody = std::get_if<tapback_ffi::Body::kText>(&msg.body.get_variant());
+        if (textBody == nullptr) {
+            continue;
+        }
+        if (QString::fromStdString(textBody->v1).contains(needle, Qt::CaseInsensitive)) {
+            matches.push_back(rowKey->v1);
+            continue;
+        }
+        if (isGroup_ && !msg.from_me && msg.sender.has_value() &&
+            QString::fromStdString(*msg.sender).contains(needle, Qt::CaseInsensitive)) {
+            matches.push_back(rowKey->v1);
+            continue;
+        }
+        if (msg.reply.has_value()) {
+            if (const auto *quote =
+                    std::get_if<tapback_ffi::ReplyView::kQuote>(&msg.reply->get_variant());
+                quote != nullptr &&
+                QString::fromStdString(quote->v1).contains(needle, Qt::CaseInsensitive)) {
+                matches.push_back(rowKey->v1);
+                continue;
+            }
+        }
+        const bool attachmentMatch = std::any_of(
+            msg.attachments.begin(), msg.attachments.end(),
+            [&needle](const tapback_ffi::AttachmentView &att) {
+                return QString::fromStdString(att.name).contains(needle, Qt::CaseInsensitive);
+            });
+        if (attachmentMatch) {
+            matches.push_back(rowKey->v1);
+        }
+    }
+    return matches;
+}
+
+std::optional<qint64> MessagesModel::closestRowIdTo(qint64 epochMs) const {
+    std::optional<qint64> bestId;
+    uint64_t bestDist = 0;
+    for (const tapback_ffi::MessageView &msg : messages_) {
+        const auto *rowKey = std::get_if<tapback_ffi::MessageKey::kRow>(&msg.key.get_variant());
+        if (rowKey == nullptr) {
+            continue;
+        }
+        const uint64_t dist =
+            (msg.at >= epochMs) ? (static_cast<uint64_t>(msg.at) - static_cast<uint64_t>(epochMs))
+                                : (static_cast<uint64_t>(epochMs) - static_cast<uint64_t>(msg.at));
+        if (!bestId.has_value() || dist < bestDist) {
+            bestDist = dist;
+            bestId = static_cast<qint64>(rowKey->v1);
+        }
+    }
+    return bestId;
+}
+
 std::optional<tapback_ffi::MessageView> MessagesModel::messageByLocalId(uint64_t localId) const {
     for (const tapback_ffi::MessageView &msg : messages_) {
         if (const auto *local =

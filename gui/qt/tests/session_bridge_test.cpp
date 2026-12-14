@@ -4,20 +4,29 @@
 #include "session_port.h"
 #include "window_settings.h"
 
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDate>
 #include <QDateTime>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QList>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTime>
 #include <QTimeZone>
+#include <QUrl>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -135,6 +144,81 @@ public:
         cv_.notify_all();
     }
 
+    using InspectAttachmentFn = std::function<AttachmentInspectResult(const std::string &)>;
+    using SaveClipboardImageFn =
+        std::function<AttachmentInspectResult(const std::vector<uint8_t> &, const std::string &)>;
+    using HandlesMatchFn = std::function<bool(const std::string &, const std::string &)>;
+    using ValidateDirectHandleFn = std::function<std::optional<std::string>(const std::string &)>;
+
+    void setInspectAttachmentHandler(InspectAttachmentFn fn) {
+        std::lock_guard lock(mutex_);
+        inspectAttachmentFn_ = std::move(fn);
+    }
+
+    void setSaveClipboardImageHandler(SaveClipboardImageFn fn) {
+        std::lock_guard lock(mutex_);
+        saveClipboardImageFn_ = std::move(fn);
+    }
+
+    void setHandlesMatchHandler(HandlesMatchFn fn) {
+        std::lock_guard lock(mutex_);
+        handlesMatchFn_ = std::move(fn);
+    }
+
+    void setValidateDirectHandleHandler(ValidateDirectHandleFn fn) {
+        std::lock_guard lock(mutex_);
+        validateDirectHandleFn_ = std::move(fn);
+    }
+
+    AttachmentInspectResult inspectAttachment(const std::string &path) override {
+        InspectAttachmentFn fn;
+        {
+            std::lock_guard lock(mutex_);
+            fn = inspectAttachmentFn_;
+        }
+        if (fn) {
+            return fn(path);
+        }
+        return {std::nullopt, QStringLiteral("attachment inspection not configured")};
+    }
+
+    AttachmentInspectResult saveClipboardImage(const std::vector<uint8_t> &bytes,
+                                               const std::string &ext) override {
+        SaveClipboardImageFn fn;
+        {
+            std::lock_guard lock(mutex_);
+            fn = saveClipboardImageFn_;
+        }
+        if (fn) {
+            return fn(bytes, ext);
+        }
+        return {std::nullopt, QStringLiteral("clipboard save not configured")};
+    }
+
+    bool handlesMatch(const std::string &a, const std::string &b) const override {
+        HandlesMatchFn fn;
+        {
+            std::lock_guard lock(mutex_);
+            fn = handlesMatchFn_;
+        }
+        if (fn) {
+            return fn(a, b);
+        }
+        return tapback_ffi::handles_match(a, b);
+    }
+
+    std::optional<std::string> validateDirectHandle(const std::string &raw) const override {
+        ValidateDirectHandleFn fn;
+        {
+            std::lock_guard lock(mutex_);
+            fn = validateDirectHandleFn_;
+        }
+        if (fn) {
+            return fn(raw);
+        }
+        return tapback_ffi::validate_direct_handle(raw);
+    }
+
     bool isClosed() const {
         std::lock_guard lock(mutex_);
         return closed_;
@@ -179,6 +263,10 @@ private:
     std::vector<tapback_ffi::Action> sent_;
     bool closed_ = false;
     int closeCount_ = 0;
+    InspectAttachmentFn inspectAttachmentFn_;
+    SaveClipboardImageFn saveClipboardImageFn_;
+    HandlesMatchFn handlesMatchFn_;
+    ValidateDirectHandleFn validateDirectHandleFn_;
 };
 
 std::vector<std::vector<int64_t>> prefetchPayloads(const FakeSessionPort &port) {
@@ -222,6 +310,64 @@ std::vector<int64_t> openChatPayloads(const FakeSessionPort &port) {
             }
             return std::nullopt;
         });
+}
+
+std::vector<tapback_ffi::Action::kOpenChatAt> openChatAtPayloads(const FakeSessionPort &port) {
+    return port.collectActions<tapback_ffi::Action::kOpenChatAt>(
+        [](const tapback_ffi::Action &action) -> std::optional<tapback_ffi::Action::kOpenChatAt> {
+            if (const auto *o =
+                    std::get_if<tapback_ffi::Action::kOpenChatAt>(&action.get_variant())) {
+                return *o;
+            }
+            return std::nullopt;
+        });
+}
+
+std::vector<tapback_ffi::Action::kSearchMessages>
+searchMessagesPayloads(const FakeSessionPort &port) {
+    return port.collectActions<tapback_ffi::Action::kSearchMessages>(
+        [](const tapback_ffi::Action &action)
+            -> std::optional<tapback_ffi::Action::kSearchMessages> {
+            if (const auto *s =
+                    std::get_if<tapback_ffi::Action::kSearchMessages>(&action.get_variant())) {
+                return *s;
+            }
+            return std::nullopt;
+        });
+}
+
+std::vector<std::string> startDirectPayloads(const FakeSessionPort &port) {
+    return port.collectActions<std::string>(
+        [](const tapback_ffi::Action &action) -> std::optional<std::string> {
+            if (const auto *s =
+                    std::get_if<tapback_ffi::Action::kStartDirect>(&action.get_variant())) {
+                return s->to;
+            }
+            return std::nullopt;
+        });
+}
+
+std::vector<tapback_ffi::Action::kSendAttachment>
+sendAttachmentPayloads(const FakeSessionPort &port) {
+    return port.collectActions<tapback_ffi::Action::kSendAttachment>(
+        [](const tapback_ffi::Action &action)
+            -> std::optional<tapback_ffi::Action::kSendAttachment> {
+            if (const auto *s =
+                    std::get_if<tapback_ffi::Action::kSendAttachment>(&action.get_variant())) {
+                return *s;
+            }
+            return std::nullopt;
+        });
+}
+
+tapback_ffi::MessageView
+makeTimedMessage(tapback_ffi::MessageKey key, bool fromMe, const std::string &text, int64_t atMs,
+                 std::optional<tapback_ffi::SendState> sendState = std::nullopt,
+                 std::vector<tapback_ffi::AttachmentView> attachments = {}) {
+    tapback_ffi::MessageView msg =
+        makeMessage(std::move(key), fromMe, text, sendState, std::move(attachments));
+    msg.at = atMs;
+    return msg;
 }
 
 } // namespace
@@ -558,7 +704,10 @@ private slots:
         QVERIFY(bridge.isDirect());
         QCOMPARE(bridge.draftText(), QStringLiteral("follow-up"));
 
-        // DirectConversation(None) followed by Conversation(Some(3)) carries over the draft.
+        QSignalSpy focusSpy(&bridge, &SessionBridge::focusComposeRequested);
+
+        // DirectConversation(None) followed by Conversation(Some(3)) carries over the draft and
+        // requests compose focus restoration.
         rawPort->pushEvent(
             tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
         rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
@@ -568,8 +717,10 @@ private slots:
         QVERIFY(!bridge.isDirect());
         QCOMPARE(bridge.activeChatId(), qint64(3));
         QCOMPARE(bridge.draftText(), QStringLiteral("follow-up"));
+        QCOMPARE(focusSpy.count(), 1);
 
-        // DirectConversation(Some) -> Conversation(Some) directly also carries over the draft.
+        // DirectConversation(Some) -> Conversation(Some) directly also carries over the draft and
+        // requests compose focus restoration.
         rawPort->pushEvent(tapback_ffi::Event{
             tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
                 .to = "+15555550188",
@@ -585,6 +736,7 @@ private slots:
         QTRY_VERIFY(bridge.hasActiveChat());
         QCOMPARE(bridge.activeChatId(), qint64(4));
         QCOMPARE(bridge.draftText(), QStringLiteral("direct without none"));
+        QCOMPARE(focusSpy.count(), 2);
 
         bridge.loadOlder();
         bridge.loadNewer();
@@ -779,6 +931,1209 @@ private slots:
             auto port = std::make_unique<FakeSessionPort>();
             SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
         }
+    }
+
+    void ffiSessionPortHelpersForwardToRust() {
+        auto ffiSession = tapback_ffi::Session::open(tapback_ffi::OpenOptions{
+            .host = std::string("example.com"),
+            .local = true,
+            .read_only = false,
+            .log_path = std::nullopt,
+        });
+        FfiSessionPort port(std::move(ffiSession));
+
+        QVERIFY(port.handlesMatch("+1 (555) 555-0101", "+15555550101"));
+        QVERIFY(!port.handlesMatch("alex@example.com", "sam@example.com"));
+
+        QCOMPARE(port.validateDirectHandle("  +15555550101 "),
+                 std::optional<std::string>{"+15555550101"});
+        QVERIFY(!port.validateDirectHandle("not-a-handle").has_value());
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString tempFilePath = tempDir.filePath(QStringLiteral("sample.png"));
+        {
+            QFile file(tempFilePath);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write("\x89PNG\r\n\x1a\n", 8), qint64(8));
+        }
+
+        const AttachmentInspectResult validInspect =
+            port.inspectAttachment(tempFilePath.toStdString());
+        QVERIFY(validInspect.info.has_value());
+        QVERIFY(validInspect.error.isEmpty());
+        QCOMPARE(validInspect.info->name, std::string("sample.png"));
+        QCOMPARE(validInspect.info->bytes, uint64_t(8));
+        QCOMPARE(validInspect.info->kind, tapback_ffi::AttachmentKind::kPhoto);
+
+        const AttachmentInspectResult missingInspect =
+            port.inspectAttachment(tempDir.filePath(QStringLiteral("missing.png")).toStdString());
+        QVERIFY(!missingInspect.info.has_value());
+        QVERIFY(!missingInspect.error.isEmpty());
+
+        const AttachmentInspectResult emptyClipboard = port.saveClipboardImage({}, "png");
+        QVERIFY(!emptyClipboard.info.has_value());
+        QVERIFY(!emptyClipboard.error.isEmpty());
+
+        const QByteArray prevCacheHome = qgetenv("XDG_CACHE_HOME");
+        const bool hadPrevCacheHome = qEnvironmentVariableIsSet("XDG_CACHE_HOME");
+        const auto restoreCacheHome = qScopeGuard([&] {
+            if (hadPrevCacheHome) {
+                qputenv("XDG_CACHE_HOME", prevCacheHome);
+            } else {
+                qunsetenv("XDG_CACHE_HOME");
+            }
+        });
+        qputenv("XDG_CACHE_HOME", tempDir.path().toUtf8());
+
+        const AttachmentInspectResult savedClipboard =
+            port.saveClipboardImage({0x89, 0x50, 0x4E, 0x47}, "png");
+        QVERIFY(savedClipboard.info.has_value());
+        QVERIFY(savedClipboard.error.isEmpty());
+        QVERIFY(QFile::exists(QString::fromStdString(savedClipboard.info->path)));
+        QCOMPARE(savedClipboard.info->bytes, uint64_t(4));
+        QCOMPARE(savedClipboard.info->kind, tapback_ffi::AttachmentKind::kPhoto);
+    }
+
+    void unifiedSearchDebounceStaleAndCancel() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        SessionBridge bridge(
+            std::move(port), false, nullptr, fixedClock, [] { return QImage(); },
+            std::chrono::milliseconds(40));
+
+        QVERIFY(bridge.search() != nullptr);
+        QVERIFY(bridge.newChat() != nullptr);
+        QCOMPARE(bridge.activeSearchQuery(), QString());
+        QCOMPARE(bridge.searchMatchCount(), 0);
+        QCOMPARE(bridge.currentSearchMatchIndex(), -1);
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{
+            makeChat(1, "Alex Example", false, false, true, 1000),
+            makeChat(2, "Lunch club", false, false, true, 900),
+        }}});
+        QTRY_COMPARE(bridge.search()->count(), 2);
+
+        // Typing "lu" then "lunch" within debounce window dispatches only "lunch".
+        bridge.setSearchQuery(QStringLiteral("lu"));
+        QCOMPARE(bridge.search()->query(), QStringLiteral("lu"));
+        QCOMPARE(bridge.search()->chatMatchCount(), 1);
+        QVERIFY(!bridge.search()->searching());
+
+        bridge.setSearchQuery(QStringLiteral("lunch"));
+        QCOMPARE(bridge.search()->query(), QStringLiteral("lunch"));
+        QTRY_COMPARE(searchMessagesPayloads(*rawPort).size(), size_t(1));
+        QCOMPARE(searchMessagesPayloads(*rawPort)[0].query, std::string("lunch"));
+        QVERIFY(!searchMessagesPayloads(*rawPort)[0].chat_id.has_value());
+        QVERIFY(bridge.search()->searching());
+
+        // Whitespace-only edit that keeps trimmed query unchanged does not restart or clear.
+        bridge.setSearchQuery(QStringLiteral("lunch "));
+        QTest::qWait(60);
+        QCOMPARE(searchMessagesPayloads(*rawPort).size(), size_t(1));
+        QVERIFY(bridge.search()->searching());
+
+        // Stale results for "lu" are ignored.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "lu",
+            .results = {tapback_ffi::SearchHitView{
+                .chat_id = 1,
+                .chat_title = "Alex Example",
+                .message_id = 10,
+                .sender = std::nullopt,
+                .from_me = true,
+                .text = "stale lu hit",
+                .at = utcMs(2026, 12, 12, 12, 0),
+            }},
+            .unsupported = false,
+            .error = std::nullopt,
+        }});
+        QTest::qWait(20);
+        QVERIFY(bridge.search()->searching());
+        QCOMPARE(bridge.search()->messageHitCount(), 0);
+
+        // Matching results for "lunch" populate SearchModel.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "lunch",
+            .results =
+                {
+                    tapback_ffi::SearchHitView{
+                        .chat_id = 1,
+                        .chat_title = "Alex Example",
+                        .message_id = 20,
+                        .sender = std::string("Alex Example"),
+                        .from_me = false,
+                        .text = "Lunch today?",
+                        .at = utcMs(2026, 12, 12, 13, 0),
+                    },
+                    tapback_ffi::SearchHitView{
+                        .chat_id = 2,
+                        .chat_title = "Lunch club",
+                        .message_id = 30,
+                        .sender = std::nullopt,
+                        .from_me = true,
+                        .text = "Lunch spot",
+                        .at = utcMs(2026, 12, 12, 13, 30),
+                    },
+                },
+            .unsupported = false,
+            .error = std::nullopt,
+        }});
+        QTRY_VERIFY(!bridge.search()->searching());
+        QCOMPARE(bridge.search()->messageHitCount(), 2);
+        QCOMPARE(bridge.search()->chatMatchCount(), 1);
+        QVERIFY(!bridge.search()->unsupported());
+        QCOMPARE(bridge.search()->errorText(), QString());
+
+        // Unsupported and error states propagate cleanly via submitSearchNow().
+        bridge.setSearchQuery(QStringLiteral("old"));
+        bridge.submitSearchNow();
+        QCOMPARE(searchMessagesPayloads(*rawPort).size(), size_t(2));
+        QCOMPARE(searchMessagesPayloads(*rawPort)[1].query, std::string("old"));
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "old",
+            .results = {},
+            .unsupported = true,
+            .error = std::nullopt,
+        }});
+        QTRY_VERIFY(bridge.search()->unsupported());
+        QVERIFY(!bridge.search()->searching());
+        QCOMPARE(bridge.search()->errorText(), QString());
+
+        bridge.setSearchQuery(QStringLiteral("err"));
+        bridge.submitSearchNow();
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "err",
+            .results = {},
+            .unsupported = false,
+            .error = std::string("search failed"),
+        }});
+        QTRY_COMPARE(bridge.search()->errorText(), QStringLiteral("search failed"));
+        QVERIFY(!bridge.search()->unsupported());
+        QVERIFY(!bridge.search()->searching());
+
+        // cancelSearch() clears query/results, emits ClearSearch, and drops later stale events.
+        bridge.cancelSearch();
+        QCOMPARE(bridge.search()->query(), QString());
+        QCOMPARE(bridge.search()->messageHitCount(), 0);
+        QCOMPARE(bridge.search()->errorText(), QString());
+        QCOMPARE(rawPort->countActions<tapback_ffi::Action::kClearSearch>(), 1);
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "err",
+            .results = {tapback_ffi::SearchHitView{
+                .chat_id = 1,
+                .chat_title = "Alex Example",
+                .message_id = 99,
+                .sender = std::nullopt,
+                .from_me = true,
+                .text = "late err hit",
+                .at = utcMs(2026, 12, 12, 14, 0),
+            }},
+            .unsupported = false,
+            .error = std::nullopt,
+        }});
+        QTest::qWait(20);
+        QCOMPARE(bridge.search()->messageHitCount(), 0);
+
+        // Clearing query to empty stops debounce, clears results, and emits ClearSearch.
+        bridge.setSearchQuery(QStringLiteral("abc"));
+        bridge.setSearchQuery(QStringLiteral("   "));
+        QTest::qWait(60);
+        QCOMPARE(searchMessagesPayloads(*rawPort).size(), size_t(3));
+        QCOMPARE(rawPort->countActions<tapback_ffi::Action::kClearSearch>(), 2);
+
+        // openSearchRow on a chat row opens the chat and focuses compose; invalid row is no-op.
+        QSignalSpy focusSpy(&bridge, &SessionBridge::focusComposeRequested);
+        bridge.setSearchQuery(QStringLiteral("lunch"));
+        bridge.openSearchRow(-1);
+        bridge.openSearchRow(99);
+        bridge.openSearchRow(0);
+        QCOMPARE(openChatPayloads(*rawPort), (std::vector<int64_t>{2}));
+        QCOMPARE(focusSpy.count(), 1);
+        QCOMPARE(bridge.search()->query(), QString());
+    }
+
+    void openSearchHitJumpsHighlightsStepsAndClears() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        SessionBridge bridge(
+            std::move(port), false, nullptr, fixedClock, [] { return QImage(); },
+            std::chrono::milliseconds(20));
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{
+            makeChat(1, "Alex Example", false, false, true, 1000),
+            makeChat(2, "Lunch club", false, true, true, 900),
+        }}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                              "hello", utcMs(2026, 12, 12, 10, 0))})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+
+        // Activate a message hit from SearchModel (chat 2, message 50).
+        bridge.setSearchQuery(QStringLiteral("lunch"));
+        bridge.submitSearchNow();
+        const qint64 t50 = utcMs(2026, 12, 12, 12, 0);
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "lunch",
+            .results = {tapback_ffi::SearchHitView{
+                .chat_id = 2,
+                .chat_title = "Lunch club",
+                .message_id = 50,
+                .sender = std::string("Sam Example"),
+                .from_me = false,
+                .text = "lunch at noon",
+                .at = t50,
+            }},
+            .unsupported = false,
+            .error = std::nullopt,
+        }});
+        QTRY_COMPARE(bridge.search()->messageHitCount(), 1);
+
+        QSignalSpy scrollSpy(&bridge, &SessionBridge::scrollToMessageRequested);
+        QSignalSpy highlightSpy(&bridge, &SessionBridge::searchHighlightChanged);
+
+        // Row 0 is chat "Lunch club", row 1 is message hit 50.
+        bridge.openSearchRow(1);
+        QCOMPARE(openChatAtPayloads(*rawPort).size(), size_t(1));
+        QCOMPARE(openChatAtPayloads(*rawPort)[0].chat_id, int64_t(2));
+        QCOMPARE(openChatAtPayloads(*rawPort)[0].message_id, int64_t(50));
+        QCOMPARE(openChatAtPayloads(*rawPort)[0].at, t50);
+        QCOMPARE(bridge.activeSearchQuery(), QStringLiteral("lunch"));
+
+        // Anchored page arrives with loading_newer = true.
+        tapback_ffi::ConversationView initialAnchored = makeConversation(
+            2, "Lunch club", true,
+            {
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{40}}, false,
+                                 "early lunch", utcMs(2026, 12, 12, 11, 0)),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{50}}, false,
+                                 "lunch at noon", t50),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{60}}, true,
+                                 "lunch dessert", utcMs(2026, 12, 12, 12, 30)),
+            },
+            true, true, true);
+        initialAnchored.loading_newer = true;
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{initialAnchored}});
+
+        QTRY_COMPARE(scrollSpy.count(), 1);
+        QCOMPARE(scrollSpy.at(0).at(0).toInt(), 1);
+        QCOMPARE(bridge.activeChatId(), qint64(2));
+        QVERIFY(bridge.hasNewer());
+        QCOMPARE(bridge.activeSearchQuery(), QStringLiteral("lunch"));
+        QCOMPARE(bridge.searchMatchCount(), 3);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 1);
+        QVERIFY(bridge.messages()->index(0, 0).data(MessagesModel::IsSearchMatchRole).toBool());
+        QVERIFY(
+            !bridge.messages()->index(0, 0).data(MessagesModel::IsCurrentSearchMatchRole).toBool());
+        QVERIFY(bridge.messages()->index(1, 0).data(MessagesModel::IsSearchMatchRole).toBool());
+        QVERIFY(
+            bridge.messages()->index(1, 0).data(MessagesModel::IsCurrentSearchMatchRole).toBool());
+        QVERIFY(bridge.messages()->index(2, 0).data(MessagesModel::IsSearchMatchRole).toBool());
+
+        // Newer context page finishes (loading_newer = false) and shifts message 50 to row 2.
+        tapback_ffi::ConversationView settledAnchored = makeConversation(
+            2, "Lunch club", true,
+            {
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{30}}, false,
+                                 "lunch prep", utcMs(2026, 12, 12, 10, 30)),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{40}}, false,
+                                 "early lunch", utcMs(2026, 12, 12, 11, 0)),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{50}}, false,
+                                 "lunch at noon", t50),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{60}}, true,
+                                 "lunch dessert", utcMs(2026, 12, 12, 12, 30)),
+            },
+            true, true, true);
+        settledAnchored.loading_newer = false;
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{settledAnchored}});
+
+        QTRY_COMPARE(scrollSpy.count(), 2);
+        QCOMPARE(scrollSpy.at(1).at(0).toInt(), 2);
+        QCOMPARE(bridge.searchMatchCount(), 4);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 2);
+
+        // Step forward -> wraps around, step backward -> wraps around.
+        bridge.stepSearchMatch(true);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 3);
+        QCOMPARE(scrollSpy.count(), 3);
+        QCOMPARE(scrollSpy.at(2).at(0).toInt(), 3);
+
+        bridge.stepSearchMatch(true);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 0);
+        QCOMPARE(scrollSpy.count(), 4);
+        QCOMPARE(scrollSpy.at(3).at(0).toInt(), 0);
+
+        bridge.stepSearchMatch(false);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 3);
+        QCOMPARE(scrollSpy.count(), 5);
+        QCOMPARE(scrollSpy.at(4).at(0).toInt(), 3);
+        QVERIFY(
+            bridge.messages()->index(3, 0).data(MessagesModel::IsCurrentSearchMatchRole).toBool());
+
+        // Opening a hit already loaded in the active chat jumps immediately without OpenChatAt.
+        bridge.openSearchHit(2, 40, utcMs(2026, 12, 12, 11, 0), QStringLiteral("lunch"));
+        QCOMPARE(openChatAtPayloads(*rawPort).size(), size_t(1));
+        QCOMPARE(bridge.currentSearchMatchIndex(), 1);
+        QCOMPARE(scrollSpy.count(), 6);
+        QCOMPARE(scrollSpy.at(5).at(0).toInt(), 1);
+
+        // Missing target falls back to first matching message once !loading_newer.
+        bridge.openSearchHit(1, 999, utcMs(2026, 12, 12, 14, 0), QStringLiteral("lunch"));
+        QCOMPARE(openChatAtPayloads(*rawPort).size(), size_t(2));
+        tapback_ffi::ConversationView chat1Loading = makeConversation(
+            1, "Alex Example", false,
+            {makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                              "unrelated", utcMs(2026, 12, 12, 10, 0))},
+            false, true, true);
+        chat1Loading.loading_newer = true;
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{chat1Loading}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+        QCOMPARE(scrollSpy.count(), 6);
+
+        tapback_ffi::ConversationView chat1Loaded = makeConversation(
+            1, "Alex Example", false,
+            {
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                                 "unrelated", utcMs(2026, 12, 12, 10, 0)),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{20}}, true,
+                                 "lunch fallback", utcMs(2026, 12, 12, 14, 5)),
+            },
+            false, false, true);
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{chat1Loaded}});
+        QTRY_COMPARE(scrollSpy.count(), 7);
+        QCOMPARE(scrollSpy.at(6).at(0).toInt(), 1);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 0);
+
+        // Missing target with no matching text falls back to closest timestamp row.
+        bridge.openSearchHit(1, 998, utcMs(2026, 12, 12, 10, 1), QStringLiteral("absent"));
+        QCOMPARE(openChatAtPayloads(*rawPort).size(), size_t(3));
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{chat1Loaded}});
+        QTRY_COMPARE(scrollSpy.count(), 8);
+        QCOMPARE(scrollSpy.at(7).at(0).toInt(), 0);
+        QCOMPARE(bridge.searchMatchCount(), 0);
+        QCOMPARE(bridge.currentSearchMatchIndex(), -1);
+        bridge.stepSearchMatch(true);
+        QCOMPARE(bridge.currentSearchMatchIndex(), -1);
+
+        // Same-chat update preserves highlights & clamps index; switching chats clears highlights.
+        bridge.openSearchHit(1, 20, utcMs(2026, 12, 12, 14, 5), QStringLiteral("lunch"));
+        QCOMPARE(bridge.searchMatchCount(), 1);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 0);
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{30}}, true,
+                              "new lunch", utcMs(2026, 12, 12, 14, 10))})}});
+        QTRY_COMPARE(bridge.messages()->count(), 1);
+        QCOMPARE(bridge.activeSearchQuery(), QStringLiteral("lunch"));
+        QCOMPARE(bridge.searchMatchCount(), 1);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 0);
+
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(2, "Lunch club", true, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(2));
+        QCOMPARE(bridge.activeSearchQuery(), QString());
+        QCOMPARE(bridge.searchMatchCount(), 0);
+        QCOMPARE(bridge.currentSearchMatchIndex(), -1);
+
+        // Empty non-loading conversation clears pendingSearchJump cleanly.
+        bridge.openSearchHit(1, 997, t50, QStringLiteral("lunch"));
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+        QCOMPARE(bridge.searchMatchCount(), 0);
+
+        // clearSearchHighlight clears active query, counts, and MessagesModel roles.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{chat1Loaded}});
+        QTRY_COMPARE(bridge.messages()->count(), 2);
+        bridge.openSearchHit(1, 20, utcMs(2026, 12, 12, 14, 5), QStringLiteral("lunch"));
+        QCOMPARE(bridge.searchMatchCount(), 1);
+        QCOMPARE(bridge.currentSearchMatchIndex(), 0);
+        highlightSpy.clear();
+        bridge.clearSearchHighlight();
+        QCOMPARE(highlightSpy.count(), 1);
+        QCOMPARE(bridge.activeSearchQuery(), QString());
+        QCOMPARE(bridge.searchMatchCount(), 0);
+        QCOMPARE(bridge.currentSearchMatchIndex(), -1);
+        QVERIFY(!bridge.messages()->index(1, 0).data(MessagesModel::IsSearchMatchRole).toBool());
+
+        // Failed OpenChatAt clears active search highlight on the previous chat.
+        bridge.openSearchHit(99, 500, t50, QStringLiteral("lunch"));
+        QCOMPARE(bridge.activeSearchQuery(), QStringLiteral("lunch"));
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kOpenChatFailed{.chat_id = 99}});
+        QTRY_COMPARE(bridge.activeSearchQuery(), QString());
+        QCOMPARE(bridge.searchMatchCount(), 0);
+        QCOMPARE(bridge.currentSearchMatchIndex(), -1);
+    }
+
+    void newChatStartCloseAndDirectTransitionCarriesAttachments() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString pic1Path = tempDir.filePath(QStringLiteral("pic1.png"));
+        const QString doc2Path = tempDir.filePath(QStringLiteral("doc2.pdf"));
+        rawPort->setInspectAttachmentHandler(
+            [&](const std::string &path) -> AttachmentInspectResult {
+                if (path == pic1Path.toStdString()) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "pic1.png",
+                                .bytes = 1024,
+                                .kind = tapback_ffi::AttachmentKind::kPhoto,
+                            },
+                            QString()};
+                }
+                if (path == doc2Path.toStdString()) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "doc2.pdf",
+                                .bytes = 4096,
+                                .kind = tapback_ffi::AttachmentKind::kFile,
+                            },
+                            QString()};
+                }
+                return {std::nullopt, QStringLiteral("file not found")};
+            });
+
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{
+            makeChat(1, "Alex Example", false, false, true, 1000),
+            makeChat(2, "Weekend plans", false, true, true, 900),
+        }}});
+        QTRY_COMPARE(bridge.newChat()->count(), 1);
+
+        // Invalid direct handle returns false and emits no action.
+        QVERIFY(!bridge.startDirectChat(QStringLiteral("not a handle")));
+        QVERIFY(startDirectPayloads(*rawPort).empty());
+        QVERIFY(!bridge.openNewChatRow(-1));
+        QVERIFY(!bridge.openNewChatRow(5));
+
+        // Valid handle via openNewChatRow emits StartDirect; existing row emits OpenChat.
+        QSignalSpy focusSpy(&bridge, &SessionBridge::focusComposeRequested);
+        bridge.newChat()->setQuery(QStringLiteral(" +15555550199 "));
+        QCOMPARE(bridge.newChat()->count(), 1);
+        QVERIFY(bridge.openNewChatRow(0));
+        QCOMPARE(startDirectPayloads(*rawPort), (std::vector<std::string>{"+15555550199"}));
+        QCOMPARE(focusSpy.count(), 1);
+
+        bridge.newChat()->setQuery(QStringLiteral("Alex"));
+        QCOMPARE(bridge.newChat()->count(), 1);
+        QVERIFY(bridge.openNewChatRow(0));
+        QCOMPARE(openChatPayloads(*rawPort), (std::vector<int64_t>{1}));
+        QCOMPARE(focusSpy.count(), 2);
+
+        // Direct start/close actions.
+        QVERIFY(bridge.startDirectChat(QStringLiteral(" +15555550199 ")));
+        QCOMPARE(startDirectPayloads(*rawPort),
+                 (std::vector<std::string>{"+15555550199", "+15555550199"}));
+        bridge.closeDirectChat();
+        QCOMPARE(rawPort->countActions<tapback_ffi::Action::kCloseDirect>(), 1);
+
+        // Direct compose: send attachment + stage follow-up draft & attachment -> transition to
+        // chat 42.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550199",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+
+        QVERIFY(bridge.stageAttachmentFile(pic1Path));
+        bridge.setDraftText(QStringLiteral("first caption"));
+        bridge.sendCurrentDraft();
+        QCOMPARE(sendAttachmentPayloads(*rawPort).size(), size_t(1));
+        QCOMPARE(sendAttachmentPayloads(*rawPort)[0].path, pic1Path.toStdString());
+        QCOMPARE(sendAttachmentPayloads(*rawPort)[0].text,
+                 std::optional<std::string>{"first caption"});
+
+        QVERIFY(bridge.stageAttachmentFile(doc2Path));
+        bridge.setDraftText(QStringLiteral("follow-up draft"));
+
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            42, "+15555550199", false,
+            {makeMessage(
+                tapback_ffi::MessageKey{tapback_ffi::MessageKey::kLocal{77}}, true, "first caption",
+                tapback_ffi::SendState::kNotSent,
+                {tapback_ffi::AttachmentView{
+                    .kind = tapback_ffi::AttachmentKind::kPhoto,
+                    .name = "pic1.png",
+                    .bytes = 1024,
+                    .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+                }})},
+            false, false, true)}});
+
+        QTRY_VERIFY(bridge.hasActiveChat());
+        QVERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.activeChatId(), qint64(42));
+        QCOMPARE(bridge.draftText(), QStringLiteral("follow-up draft"));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("doc2.pdf"));
+
+        // Remapped pending sent attachment lets retryFailedMessage(77) re-stage pic1.png.
+        bridge.clearStagedAttachment();
+        bridge.setDraftText(QString());
+        QVERIFY(!bridge.hasStagedAttachment());
+        bridge.retryFailedMessage(77);
+        QCOMPARE(bridge.draftText(), QStringLiteral("first caption"));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("pic1.png"));
+        QCOMPARE(bridge.stagedAttachmentPath(), pic1Path);
+
+        // Abandoned direct chat (a): closeDirectChat() while isDirect_ == true does not leak
+        // draft or staged attachment into the next opened real chat.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550177",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+        QVERIFY(bridge.stageAttachmentFile(doc2Path));
+        bridge.setDraftText(QStringLiteral("abandoned close draft"));
+        bridge.closeDirectChat();
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+        QVERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.draftText(), QString());
+        QVERIFY(!bridge.hasStagedAttachment());
+
+        // Abandoned direct chat (b1): openChat(1) from active direct chat followed by
+        // DirectConversation(None) -> Conversation(Some(1)) does not leak draft/attachment.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550177",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+        QCOMPARE(bridge.draftText(), QStringLiteral("abandoned close draft"));
+        QVERIFY(bridge.hasStagedAttachment());
+        bridge.openChat(1);
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+        QVERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.draftText(), QString());
+        QVERIFY(!bridge.hasStagedAttachment());
+
+        // Abandoned direct chat (b2): openSearchHit() from active direct chat does not leak.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550177",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+        bridge.openSearchHit(2, 50, utcMs(2026, 12, 12, 12, 0), QStringLiteral("lunch"));
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(2, "Weekend plans", true, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(2));
+        QVERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.draftText(), QString());
+        QVERIFY(!bridge.hasStagedAttachment());
+
+        // Abandoned direct chat (b3): openChat(1) when Conversation arrives before
+        // DirectConversation(None) also does not leak.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550177",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+        bridge.openChat(1);
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+        QVERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.draftText(), QString());
+        QVERIFY(!bridge.hasStagedAttachment());
+
+        // Abandoned direct chat (b4): startDirectChat() switching to another handle/chat does not
+        // leak previous direct chat's draft or attachment.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550177",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+        QVERIFY(bridge.startDirectChat(QStringLiteral("+15555550101")));
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+        QVERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.draftText(), QString());
+        QVERIFY(!bridge.hasStagedAttachment());
+
+        // Subsequent legitimate direct chat send -> DirectConversation(None) ->
+        // Conversation(Some(43)) STILL carries over follow-up draft, attachment, and sent history.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550188",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+        QVERIFY(bridge.stageAttachmentFile(pic1Path));
+        bridge.setDraftText(QStringLiteral("second caption"));
+        bridge.sendCurrentDraft();
+        QVERIFY(bridge.stageAttachmentFile(doc2Path));
+        bridge.setDraftText(QStringLiteral("carried after non-leak"));
+
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            43, "+15555550188", false,
+            {makeMessage(
+                tapback_ffi::MessageKey{tapback_ffi::MessageKey::kLocal{78}}, true,
+                "second caption", tapback_ffi::SendState::kNotSent,
+                {tapback_ffi::AttachmentView{
+                    .kind = tapback_ffi::AttachmentKind::kPhoto,
+                    .name = "pic1.png",
+                    .bytes = 1024,
+                    .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+                }})},
+            false, false, true)}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(43));
+        QVERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.draftText(), QStringLiteral("carried after non-leak"));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("doc2.pdf"));
+        bridge.clearStagedAttachment();
+        bridge.setDraftText(QString());
+        bridge.retryFailedMessage(78);
+        QCOMPARE(bridge.draftText(), QStringLiteral("second caption"));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("pic1.png"));
+    }
+
+    void stageAttachmentFileUrlDropAndClipboard() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString photoPath = tempDir.filePath(QStringLiteral("photo.png"));
+        const QString docPath = tempDir.filePath(QStringLiteral("notes.txt"));
+        const QString clipPath = tempDir.filePath(QStringLiteral("clipboard-1.png"));
+
+        rawPort->setInspectAttachmentHandler(
+            [&](const std::string &path) -> AttachmentInspectResult {
+                if (path == photoPath.toStdString()) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "photo.png",
+                                .bytes = 2048,
+                                .kind = tapback_ffi::AttachmentKind::kPhoto,
+                            },
+                            QString()};
+                }
+                if (path == docPath.toStdString()) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "notes.txt",
+                                .bytes = 512,
+                                .kind = tapback_ffi::AttachmentKind::kFile,
+                            },
+                            QString()};
+                }
+                return {std::nullopt, QStringLiteral("missing file")};
+            });
+
+        std::vector<uint8_t> capturedBytes;
+        std::string capturedExt;
+        bool failClipboardSave = false;
+        rawPort->setSaveClipboardImageHandler(
+            [&](const std::vector<uint8_t> &bytes,
+                const std::string &ext) -> AttachmentInspectResult {
+                capturedBytes = bytes;
+                capturedExt = ext;
+                if (failClipboardSave) {
+                    return {std::nullopt, QStringLiteral("clipboard write failed")};
+                }
+                return {tapback_ffi::StagedAttachmentInfo{
+                            .path = clipPath.toStdString(),
+                            .name = "clipboard-1.png",
+                            .bytes = bytes.size(),
+                            .kind = tapback_ffi::AttachmentKind::kPhoto,
+                        },
+                        QString()};
+            });
+
+        QImage clipboardImage;
+        int clipboardReadCount = 0;
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock,
+                             [&clipboardImage, &clipboardReadCount] {
+                                 ++clipboardReadCount;
+                                 return clipboardImage;
+                             });
+
+        // Disconnected refuses staging and does not touch the clipboard reader.
+        QVERIFY(!bridge.stageAttachmentFile(photoPath));
+        QVERIFY(!bridge.pasteClipboardImage());
+        QCOMPARE(clipboardReadCount, 0);
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_VERIFY(bridge.canSend());
+
+        QSignalSpy stagedSpy(&bridge, &SessionBridge::stagedAttachmentChanged);
+        QSignalSpy focusSpy(&bridge, &SessionBridge::focusComposeRequested);
+
+        // Stage photo via file path.
+        QVERIFY(bridge.stageAttachmentFile(photoPath));
+        QCOMPARE(stagedSpy.count(), 1);
+        QCOMPARE(focusSpy.count(), 1);
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("photo.png"));
+        QCOMPARE(bridge.stagedAttachmentSizeText(), QStringLiteral("2 KB"));
+        QCOMPARE(bridge.stagedAttachmentKind(), QStringLiteral("photo"));
+        QCOMPARE(bridge.stagedAttachmentPath(), photoPath);
+        QCOMPARE(bridge.stagedAttachmentPreviewUrl(), QUrl::fromLocalFile(photoPath));
+
+        // Stage generic file via file:// URL clears preview URL.
+        QVERIFY(bridge.stageAttachmentUrl(QUrl::fromLocalFile(docPath)));
+        QCOMPARE(stagedSpy.count(), 2);
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("notes.txt"));
+        QCOMPARE(bridge.stagedAttachmentSizeText(), QStringLiteral("512 B"));
+        QCOMPARE(bridge.stagedAttachmentKind(), QStringLiteral("file"));
+        QCOMPARE(bridge.stagedAttachmentPreviewUrl(), QUrl());
+
+        // Invalid path / non-local URL reports error and preserves existing staged file.
+        QVERIFY(!bridge.stageAttachmentFile(tempDir.filePath(QStringLiteral("absent.png"))));
+        QCOMPARE(bridge.activityText(), QStringLiteral("missing file"));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("notes.txt"));
+
+        QVERIFY(!bridge.stageAttachmentUrl(QUrl(QStringLiteral("https://example.com/file.png"))));
+        QCOMPARE(bridge.activityText(), QStringLiteral("Only local files can be attached"));
+        QVERIFY(!bridge.stageDroppedUrls({QUrl(QStringLiteral("https://example.com/file.png"))}));
+        QCOMPARE(bridge.activityText(), QStringLiteral("Only local files can be attached"));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("notes.txt"));
+
+        // Drop containing non-local followed by local picks the first local file.
+        QVERIFY(bridge.stageDroppedUrls({
+            QUrl(QStringLiteral("https://example.com/file.png")),
+            QUrl::fromLocalFile(photoPath),
+        }));
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("photo.png"));
+
+        // Per-chat isolation and clearStagedAttachment().
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(2, "Sam Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(2));
+        QVERIFY(!bridge.hasStagedAttachment());
+        QVERIFY(bridge.stageAttachmentFile(docPath));
+        QVERIFY(bridge.hasStagedAttachment());
+        bridge.clearStagedAttachment();
+        QVERIFY(!bridge.hasStagedAttachment());
+
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(1));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("photo.png"));
+
+        // Clipboard image: null image returns false for text paste fallthrough.
+        QVERIFY(!bridge.pasteClipboardImage());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("photo.png"));
+
+        // Valid QImage encodes PNG and stages via saveClipboardImage.
+        QImage synthetic(4, 4, QImage::Format_RGBA8888);
+        synthetic.fill(Qt::red);
+        clipboardImage = synthetic;
+        QVERIFY(bridge.pasteClipboardImage());
+        QCOMPARE(capturedExt, std::string("png"));
+        QVERIFY(capturedBytes.size() >= 8);
+        QCOMPARE(capturedBytes[0], uint8_t(0x89));
+        QCOMPARE(capturedBytes[1], uint8_t(0x50));
+        QCOMPARE(capturedBytes[2], uint8_t(0x4E));
+        QCOMPARE(capturedBytes[3], uint8_t(0x47));
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("clipboard-1.png"));
+        QCOMPARE(bridge.stagedAttachmentKind(), QStringLiteral("photo"));
+
+        // Clipboard save failure sets activityText, preserves prior attachment, and returns true.
+        failClipboardSave = true;
+        QVERIFY(bridge.pasteClipboardImage());
+        QCOMPARE(bridge.activityText(), QStringLiteral("clipboard write failed"));
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("clipboard-1.png"));
+
+        // Disconnecting prevents clipboard paste (before reading clipboard) and file staging.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kLink{tapback_ffi::LinkState{tapback_ffi::LinkState::kFailed{
+                tapback_ffi::FailReason{tapback_ffi::FailReason::kSshNotFound{}}}}}});
+        QTRY_VERIFY(!bridge.canSend());
+        const int readsBeforeDisconnect = clipboardReadCount;
+        QVERIFY(!bridge.pasteClipboardImage());
+        QCOMPARE(clipboardReadCount, readsBeforeDisconnect);
+        QVERIFY(!bridge.stageAttachmentFile(photoPath));
+        QCOMPARE(bridge.activityText(), QStringLiteral("Disconnected — cannot attach"));
+
+        // Non-writable conversation refuses attachment staging when connected.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
+            makeConversation(3, "Blocked", false, {}, false, false, false)}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(3));
+        QVERIFY(!bridge.stageAttachmentFile(photoPath));
+        QCOMPARE(bridge.activityText(), QStringLiteral("Cannot send in this chat"));
+
+        // Closing prevents non-local URL activity updates and clipboard reads.
+        bridge.quit();
+        QVERIFY(
+            !bridge.stageAttachmentUrl(QUrl(QStringLiteral("https://example.com/after-quit.png"))));
+        QCOMPARE(bridge.activityText(), QStringLiteral("Cannot send in this chat"));
+        QVERIFY(!bridge.pasteClipboardImage());
+        QCOMPARE(clipboardReadCount, readsBeforeDisconnect);
+
+        // Read-only session rejects attachment staging.
+        auto roPort = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawRoPort = roPort.get();
+        SessionBridge roBridge(std::move(roPort), true, nullptr, fixedClock);
+        rawRoPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawRoPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_VERIFY(roBridge.hasActiveChat());
+        QVERIFY(!roBridge.stageAttachmentFile(photoPath));
+        QVERIFY(!roBridge.activityText().isEmpty());
+    }
+
+    void sendAttachmentAndRetryFailedAttachment() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString photoPath = tempDir.filePath(QStringLiteral("photo.png"));
+        const QString docPath = tempDir.filePath(QStringLiteral("doc.pdf"));
+        bool docExists = true;
+
+        rawPort->setInspectAttachmentHandler(
+            [&](const std::string &path) -> AttachmentInspectResult {
+                if (path == photoPath.toStdString()) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "photo.png",
+                                .bytes = 1500,
+                                .kind = tapback_ffi::AttachmentKind::kPhoto,
+                            },
+                            QString()};
+                }
+                if (path == docPath.toStdString() && docExists) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "doc.pdf",
+                                .bytes = 3200,
+                                .kind = tapback_ffi::AttachmentKind::kFile,
+                            },
+                            QString()};
+                }
+                const QString qPath = QString::fromStdString(path);
+                if (qPath.startsWith(tempDir.filePath(QStringLiteral("batch-")))) {
+                    const std::string name = QFileInfo(qPath).fileName().toStdString();
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = name,
+                                .bytes = 1500,
+                                .kind = tapback_ffi::AttachmentKind::kPhoto,
+                            },
+                            QString()};
+                }
+                return {std::nullopt, QStringLiteral("no such file")};
+            });
+
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_VERIFY(bridge.canSend());
+
+        // Attachment-only send (whitespace draft turns into std::nullopt caption).
+        QVERIFY(bridge.stageAttachmentFile(photoPath));
+        bridge.setDraftText(QStringLiteral("   "));
+        bridge.sendCurrentDraft();
+        QVERIFY(!bridge.hasStagedAttachment());
+        QCOMPARE(bridge.draftText(), QString());
+
+        // Caption + attachment send.
+        QVERIFY(bridge.stageAttachmentFile(docPath));
+        bridge.setDraftText(QStringLiteral("please review"));
+        bridge.sendCurrentDraft();
+        QVERIFY(!bridge.hasStagedAttachment());
+        QCOMPARE(bridge.draftText(), QString());
+
+        const auto sent = sendAttachmentPayloads(*rawPort);
+        QCOMPARE(sent.size(), size_t(2));
+        QCOMPARE(sent[0].path, photoPath.toStdString());
+        QVERIFY(!sent[0].text.has_value());
+        QCOMPARE(sent[1].path, docPath.toStdString());
+        QCOMPARE(sent[1].text, std::optional<std::string>{"please review"});
+
+        // Echo failed Local rows.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {
+                makeMessage(
+                    tapback_ffi::MessageKey{tapback_ffi::MessageKey::kLocal{10}}, true, "",
+                    tapback_ffi::SendState::kNotSent,
+                    {tapback_ffi::AttachmentView{
+                        .kind = tapback_ffi::AttachmentKind::kPhoto,
+                        .name = "photo.png",
+                        .bytes = 1500,
+                        .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+                    }}),
+                makeMessage(
+                    tapback_ffi::MessageKey{tapback_ffi::MessageKey::kLocal{11}}, true,
+                    "please review", tapback_ffi::SendState::kMaybeSent,
+                    {tapback_ffi::AttachmentView{
+                        .kind = tapback_ffi::AttachmentKind::kFile,
+                        .name = "doc.pdf",
+                        .bytes = 3200,
+                        .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+                    }}),
+            })}});
+        QTRY_COMPARE(bridge.messages()->count(), 2);
+
+        QSignalSpy focusSpy(&bridge, &SessionBridge::focusComposeRequested);
+
+        // Attachment-only failed send still re-stages the file.
+        bridge.retryFailedMessage(10);
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("photo.png"));
+        QCOMPARE(bridge.draftText(), QString());
+        QCOMPARE(focusSpy.count(), 1);
+
+        // Caption + attachment failed send restores both caption and staged file.
+        bridge.clearStagedAttachment();
+        bridge.retryFailedMessage(11);
+        QCOMPARE(bridge.draftText(), QStringLiteral("please review"));
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("doc.pdf"));
+        QCOMPARE(focusSpy.count(), 2);
+
+        // Missing local file on retry reports error in activityText while still restoring caption.
+        bridge.clearStagedAttachment();
+        bridge.setDraftText(QString());
+        docExists = false;
+        bridge.retryFailedMessage(11);
+        QCOMPARE(bridge.draftText(), QStringLiteral("please review"));
+        QVERIFY(!bridge.hasStagedAttachment());
+        QVERIFY(bridge.activityText().contains(QStringLiteral("no such file")));
+        QCOMPARE(focusSpy.count(), 3);
+
+        // History cap (64): sending > 64 attachments evicts oldest pending & stored entries.
+        bridge.setDraftText(QString());
+        std::vector<tapback_ffi::MessageView> echoedBatch;
+        echoedBatch.push_back(makeMessage(
+            tapback_ffi::MessageKey{tapback_ffi::MessageKey::kLocal{10}}, true, "",
+            tapback_ffi::SendState::kNotSent,
+            {tapback_ffi::AttachmentView{
+                .kind = tapback_ffi::AttachmentKind::kPhoto,
+                .name = "photo.png",
+                .bytes = 1500,
+                .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+            }}));
+        for (int i = 0; i < 65; ++i) {
+            const QString batchName = QStringLiteral("batch-%1.png").arg(i);
+            const QString batchPath = tempDir.filePath(batchName);
+            QVERIFY(bridge.stageAttachmentFile(batchPath));
+            bridge.sendCurrentDraft();
+            echoedBatch.push_back(makeMessage(
+                tapback_ffi::MessageKey{
+                    tapback_ffi::MessageKey::kLocal{static_cast<uint64_t>(100 + i)}},
+                true, "", tapback_ffi::SendState::kNotSent,
+                {tapback_ffi::AttachmentView{
+                    .kind = tapback_ffi::AttachmentKind::kPhoto,
+                    .name = batchName.toStdString(),
+                    .bytes = 1500,
+                    .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+                }}));
+        }
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
+            makeConversation(1, "Alex Example", false, std::move(echoedBatch))}});
+        QTRY_COMPARE(bridge.messages()->count(), 66);
+
+        // Local 100 was evicted from pendingSentAttachments_; local 10 was evicted from
+        // sentAttachmentPaths_; local 164 (batch-64.png) is retained.
+        bridge.retryFailedMessage(100);
+        QVERIFY(!bridge.hasStagedAttachment());
+        bridge.retryFailedMessage(10);
+        QVERIFY(!bridge.hasStagedAttachment());
+        bridge.retryFailedMessage(164);
+        QVERIFY(bridge.hasStagedAttachment());
+        QCOMPARE(bridge.stagedAttachmentName(), QStringLiteral("batch-64.png"));
+    }
+
+    void scrollToBottomSignalsOnSendAndLiveTailTransition() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString photoPath = tempDir.filePath(QStringLiteral("pic.png"));
+        rawPort->setInspectAttachmentHandler(
+            [&](const std::string &path) -> AttachmentInspectResult {
+                if (path == photoPath.toStdString()) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "pic.png",
+                                .bytes = 512,
+                                .kind = tapback_ffi::AttachmentKind::kPhoto,
+                            },
+                            QString()};
+                }
+                return {std::nullopt, QStringLiteral("missing")};
+            });
+
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
+        QSignalSpy bottomSpy(&bridge, &SessionBridge::scrollToBottomRequested);
+        QSignalSpy messageSpy(&bridge, &SessionBridge::scrollToMessageRequested);
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_VERIFY(bridge.canSend());
+        QCOMPARE(bottomSpy.count(), 0);
+
+        // Whitespace draft does not send or request bottom scroll.
+        bridge.setDraftText(QStringLiteral("   "));
+        bridge.sendCurrentDraft();
+        QCOMPARE(bottomSpy.count(), 0);
+
+        // Sending text and sending an attachment both request scrolling to the bottom.
+        bridge.setDraftText(QStringLiteral("hello"));
+        bridge.sendCurrentDraft();
+        QCOMPARE(bottomSpy.count(), 1);
+
+        QVERIFY(bridge.stageAttachmentFile(photoPath));
+        bridge.sendCurrentDraft();
+        QCOMPARE(bottomSpy.count(), 2);
+
+        // Viewing older history (hasNewer = true): sending while anchored still requests scroll to
+        // bottom immediately, and transitioning hasNewer true -> false on the same chat emits
+        // scrollToBottomRequested once.
+        const qint64 t1 = utcMs(2026, 12, 12, 10, 0);
+        const qint64 t2 = utcMs(2026, 12, 12, 11, 0);
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                              "archived hit", t1)},
+            true, true, true)}});
+        QTRY_VERIFY(bridge.hasNewer());
+        QCOMPARE(bottomSpy.count(), 2);
+
+        bridge.setDraftText(QStringLiteral("back to live tail"));
+        bridge.sendCurrentDraft();
+        QCOMPARE(bottomSpy.count(), 3);
+
+        // Incremental same-chat update that keeps hasNewer = true does not re-emit.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{9}}, false,
+                                 "older context", t1 - 60000),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                                 "archived hit", t1),
+            },
+            true, true, true)}});
+        QTRY_COMPARE(bridge.messages()->count(), 2);
+        QVERIFY(bridge.hasNewer());
+        QCOMPARE(bottomSpy.count(), 3);
+
+        // Transitioning hasNewer true -> false on the same chat (e.g. jumpToLatest / reopen)
+        // emits scrollToBottomRequested.
+        bridge.jumpToLatest();
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{9}}, false,
+                                 "older context", t1 - 60000),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                                 "archived hit", t1),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{50}}, true,
+                                 "back to live tail", t2),
+            },
+            false, false, true)}});
+        QTRY_VERIFY(!bridge.hasNewer());
+        QCOMPARE(bottomSpy.count(), 4);
+
+        // Subsequent live-tail update with hasNewer staying false does not re-emit.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{9}}, false,
+                                 "older context", t1 - 60000),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                                 "archived hit", t1),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{50}}, true,
+                                 "back to live tail", t2),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{51}}, false,
+                                 "live reply", t2 + 60000),
+            },
+            false, false, true)}});
+        QTRY_COMPARE(bridge.messages()->count(), 4);
+        QCOMPARE(bottomSpy.count(), 4);
+
+        // Same-chat search jump settling with hasNewer true -> false emits
+        // scrollToMessageRequested, never scrollToBottomRequested.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                              "archived hit", t1)},
+            true, true, true)}});
+        QTRY_VERIFY(bridge.hasNewer());
+        bridge.openSearchHit(1, 50, t2, QStringLiteral("tail"));
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                                 "archived hit", t1),
+                makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{50}}, true,
+                                 "back to live tail", t2),
+            },
+            false, false, true)}});
+        QTRY_VERIFY(!bridge.hasNewer());
+        QCOMPARE(messageSpy.count(), 1);
+        QCOMPARE(messageSpy.at(0).at(0).toInt(), 1);
+        QCOMPARE(bottomSpy.count(), 4);
+
+        // Switching to another chat while hasNewer = true does not emit scrollToBottomRequested.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            1, "Alex Example", false,
+            {makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}}, false,
+                              "archived hit", t1)},
+            true, true, true)}});
+        QTRY_VERIFY(bridge.hasNewer());
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(2, "Weekend plans", true, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(2));
+        QCOMPARE(bottomSpy.count(), 4);
     }
 };
 

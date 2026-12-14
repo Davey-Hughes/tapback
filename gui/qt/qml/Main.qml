@@ -20,6 +20,11 @@ ApplicationWindow {
            : qsTr("Tapback")
     font.pointSize: settings.windowTextSize
 
+    readonly property bool modalDialogOpen: searchDialog.opened
+                                          || newChatDialog.opened
+                                          || shortcutsDialog.opened
+                                          || fatalErrorDialog.opened
+
     function syncFatalDialog(): void {
         if (root.bridge.fatalError !== "" && !fatalErrorDialog.opened) {
             fatalErrorDialog.open()
@@ -44,6 +49,10 @@ ApplicationWindow {
         function onFatalErrorChanged(): void {
             root.syncFatalDialog()
         }
+
+        function onKnownContactsOnlyChanged(): void {
+            knownContactsAction.checked = root.bridge.knownContactsOnly
+        }
     }
 
     Connections {
@@ -54,15 +63,283 @@ ApplicationWindow {
         }
     }
 
+    Action {
+        id: newChatAction
+        objectName: "newChatAction"
+        text: qsTr("New Chat")
+        shortcut: "Ctrl+T"
+        enabled: !root.modalDialogOpen
+        onTriggered: newChatDialog.openNewChat()
+    }
+
+    Action {
+        id: attachFileAction
+        objectName: "attachFileAction"
+        text: qsTr("Attach File")
+        shortcut: "Ctrl+O"
+        enabled: !root.modalDialogOpen
+                 && (root.bridge.hasActiveChat || root.bridge.isDirect)
+                 && root.bridge.canSend
+                 && !root.bridge.readOnly
+        onTriggered: conversationPane.openAttachDialog()
+    }
+
+    Action {
+        id: reconnectAction
+        objectName: "reconnectAction"
+        text: qsTr("Reconnect")
+        shortcut: "Ctrl+R"
+        enabled: root.bridge.canReconnect && !fatalErrorDialog.opened
+        onTriggered: root.bridge.reconnect()
+    }
+
+    Action {
+        id: quitAction
+        objectName: "quitAction"
+        text: qsTr("Quit")
+        shortcut: "Ctrl+Q"
+        onTriggered: root.bridge.quit()
+    }
+
+    Action {
+        id: findAction
+        objectName: "findAction"
+        text: qsTr("Find")
+        shortcut: "Ctrl+F"
+        enabled: !root.modalDialogOpen
+        onTriggered: searchDialog.openSearch()
+    }
+
+    Action {
+        id: findNextAction
+        objectName: "findNextAction"
+        text: qsTr("Find Next")
+        shortcut: "F3"
+        enabled: !root.modalDialogOpen
+                 && (root.bridge.hasActiveChat || root.bridge.isDirect)
+                 && root.bridge.activeSearchQuery !== ""
+                 && root.bridge.searchMatchCount > 0
+        onTriggered: root.bridge.stepSearchMatch(true)
+    }
+
+    Action {
+        id: findPrevAction
+        objectName: "findPrevAction"
+        text: qsTr("Find Previous")
+        shortcut: "Shift+F3"
+        enabled: !root.modalDialogOpen
+                 && (root.bridge.hasActiveChat || root.bridge.isDirect)
+                 && root.bridge.activeSearchQuery !== ""
+                 && root.bridge.searchMatchCount > 0
+        onTriggered: root.bridge.stepSearchMatch(false)
+    }
+
+    Action {
+        id: clearSearchAction
+        objectName: "clearSearchAction"
+        text: qsTr("Clear Search Highlights")
+        enabled: root.bridge.activeSearchQuery !== ""
+        onTriggered: root.bridge.clearSearchHighlight()
+    }
+
+    Action {
+        id: knownContactsAction
+        objectName: "knownContactsAction"
+        text: qsTr("Known Contacts Only")
+        checkable: true
+        checked: root.bridge.knownContactsOnly
+        onTriggered: root.bridge.setKnownContactsOnly(knownContactsAction.checked)
+    }
+
+    Action {
+        id: zoomInAction
+        objectName: "zoomInAction"
+        text: qsTr("Zoom In")
+        shortcut: "Ctrl+="
+        enabled: root.settings.windowTextSize < 24
+        onTriggered: root.settings.setWindowTextSize(root.settings.windowTextSize + 1)
+    }
+
+    Action {
+        id: zoomOutAction
+        objectName: "zoomOutAction"
+        text: qsTr("Zoom Out")
+        shortcut: "Ctrl+-"
+        enabled: root.settings.windowTextSize > 8
+        onTriggered: root.settings.setWindowTextSize(root.settings.windowTextSize - 1)
+    }
+
+    Action {
+        id: resetZoomAction
+        objectName: "resetZoomAction"
+        text: qsTr("Reset Zoom")
+        shortcut: "Ctrl+0"
+        onTriggered: root.settings.resetWindowTextSize()
+    }
+
+    Action {
+        id: jumpToLatestAction
+        objectName: "jumpToLatestAction"
+        text: qsTr("Jump to Latest")
+        enabled: !root.modalDialogOpen
+                 && root.bridge.hasActiveChat
+                 && !root.bridge.isDirect
+                 && root.bridge.hasNewer
+        onTriggered: {
+            conversationPane.stickToBottom = true
+            conversationPane.pendingBottomScroll = true
+            root.bridge.jumpToLatest()
+        }
+    }
+
+    Action {
+        id: closeDirectAction
+        objectName: "closeDirectAction"
+        text: qsTr("Close Direct Chat")
+        enabled: !root.modalDialogOpen && root.bridge.isDirect
+        onTriggered: root.bridge.closeDirectChat()
+    }
+
+    Action {
+        id: shortcutsAction
+        objectName: "shortcutsAction"
+        text: qsTr("Keyboard Shortcuts")
+        shortcut: "F1"
+        enabled: !root.modalDialogOpen
+        onTriggered: shortcutsDialog.open()
+    }
+
+    // Secondary aliases only; primary sequences live on the Action objects above.
     Shortcut {
-        sequence: "Ctrl+R"
-        enabled: root.bridge.canReconnect
-        onActivated: root.bridge.reconnect()
+        id: findAliasShortcut
+        sequence: "Ctrl+K"
+        enabled: findAction.enabled
+        onActivated: findAction.trigger()
     }
 
     Shortcut {
-        sequence: "Ctrl+Q"
-        onActivated: root.bridge.quit()
+        id: newChatAliasShortcut
+        sequence: "Ctrl+N"
+        enabled: newChatAction.enabled
+        onActivated: newChatAction.trigger()
+    }
+
+    Shortcut {
+        id: zoomInAliasShortcut
+        sequence: "Ctrl++"
+        enabled: zoomInAction.enabled
+        onActivated: zoomInAction.trigger()
+    }
+
+    Shortcut {
+        id: clearSearchShortcut
+        sequence: "Esc"
+        enabled: !root.modalDialogOpen && root.bridge.activeSearchQuery !== ""
+        onActivated: root.bridge.clearSearchHighlight()
+    }
+
+    menuBar: MenuBar {
+        id: mainMenuBar
+        objectName: "mainMenuBar"
+
+        Menu {
+            id: fileMenu
+            objectName: "fileMenu"
+            title: qsTr("File")
+
+            MenuItem {
+                objectName: "newChatMenuItem"
+                action: newChatAction
+            }
+            MenuItem {
+                objectName: "attachFileMenuItem"
+                action: attachFileAction
+            }
+            MenuSeparator {}
+            MenuItem {
+                objectName: "reconnectMenuItem"
+                action: reconnectAction
+            }
+            MenuSeparator {}
+            MenuItem {
+                objectName: "quitMenuItem"
+                action: quitAction
+            }
+        }
+
+        Menu {
+            id: editMenu
+            objectName: "editMenu"
+            title: qsTr("Edit")
+
+            MenuItem {
+                objectName: "findMenuItem"
+                action: findAction
+            }
+            MenuItem {
+                objectName: "findNextMenuItem"
+                action: findNextAction
+            }
+            MenuItem {
+                objectName: "findPrevMenuItem"
+                action: findPrevAction
+            }
+            MenuSeparator {}
+            MenuItem {
+                objectName: "clearSearchMenuItem"
+                action: clearSearchAction
+            }
+        }
+
+        Menu {
+            id: viewMenu
+            objectName: "viewMenu"
+            title: qsTr("View")
+
+            MenuItem {
+                objectName: "knownContactsMenuItem"
+                action: knownContactsAction
+            }
+            MenuSeparator {}
+            MenuItem {
+                objectName: "zoomInMenuItem"
+                action: zoomInAction
+            }
+            MenuItem {
+                objectName: "zoomOutMenuItem"
+                action: zoomOutAction
+            }
+            MenuItem {
+                objectName: "resetZoomMenuItem"
+                action: resetZoomAction
+            }
+        }
+
+        Menu {
+            id: chatMenu
+            objectName: "chatMenu"
+            title: qsTr("Chat")
+
+            MenuItem {
+                objectName: "jumpToLatestMenuItem"
+                action: jumpToLatestAction
+            }
+            MenuItem {
+                objectName: "closeDirectMenuItem"
+                action: closeDirectAction
+            }
+        }
+
+        Menu {
+            id: helpMenu
+            objectName: "helpMenu"
+            title: qsTr("Help")
+
+            MenuItem {
+                objectName: "shortcutsMenuItem"
+                action: shortcutsAction
+            }
+        }
     }
 
     SplitView {
@@ -70,6 +347,22 @@ ApplicationWindow {
         objectName: "mainSplitView"
         anchors.fill: parent
         orientation: Qt.Horizontal
+
+        handle: Item {
+            id: splitHandle
+            implicitWidth: 5
+            implicitHeight: 5
+
+            Rectangle {
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 1
+                color: splitHandle.SplitHandle.hovered || splitHandle.SplitHandle.pressed
+                       ? root.palette.highlight
+                       : Qt.alpha(root.palette.text, 0.14)
+            }
+        }
 
         onResizingChanged: {
             if (!resizing && chatListPane.width > 0) {
@@ -84,6 +377,8 @@ ApplicationWindow {
             SplitView.minimumWidth: 180
             SplitView.maximumWidth: 520
             SplitView.preferredWidth: root.settings.sidebarWidth
+            onOpenSearchRequested: searchDialog.openSearch()
+            onOpenNewChatRequested: newChatDialog.openNewChat()
         }
 
         ConversationPane {
@@ -92,6 +387,7 @@ ApplicationWindow {
             bridge: root.bridge
             SplitView.fillWidth: true
             SplitView.minimumWidth: 360
+            onOpenSearchRequested: searchDialog.openSearch()
         }
     }
 
@@ -187,6 +483,20 @@ ApplicationWindow {
                 Layout.maximumWidth: Math.min(320, implicitWidth)
             }
         }
+    }
+
+    SearchDialog {
+        id: searchDialog
+        bridge: root.bridge
+    }
+
+    NewChatDialog {
+        id: newChatDialog
+        bridge: root.bridge
+    }
+
+    ShortcutsDialog {
+        id: shortcutsDialog
     }
 
     Dialog {
