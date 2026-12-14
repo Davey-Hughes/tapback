@@ -1601,8 +1601,8 @@ private slots:
         WindowSession session;
         QVERIFY(session.openPort(std::move(port)));
 
-        const qint64 baseMs = 1797076800000LL;
-        auto makeMsg = [baseMs](int id, bool fromMe, const std::string &text) {
+        constexpr qint64 baseMs = 1797076800000LL;
+        auto makeMsg = [](int id, bool fromMe, const std::string &text) {
             return tapback_ffi::MessageView{
                 .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{id}},
                 .from_me = fromMe,
