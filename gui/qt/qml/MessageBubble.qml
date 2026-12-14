@@ -83,7 +83,7 @@ Item {
     }
 
     width: root.listWidth
-    implicitHeight: outerColumn.implicitHeight + 6
+    implicitHeight: outerColumn.implicitHeight + outerColumn.anchors.topMargin + 4
 
     Rectangle {
         id: searchRowBackdrop

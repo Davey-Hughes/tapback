@@ -844,10 +844,14 @@ private slots:
                          session.window, QStringLiteral("messageBubble_local_%1").arg(localId))) !=
                         nullptr &&
                     (retryBtn = findItem(failedBubble, QStringLiteral("retryButton"))) != nullptr);
+        QQuickItem *listView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(listView != nullptr);
         QTRY_VERIFY(retryBtn->isVisible());
         QTRY_VERIFY(session.bridge->atBottom());
-        QTRY_VERIFY(retryBtn->mapToScene(QPointF(0.0, retryBtn->height())).y() <=
-                    session.window->height());
+        QTRY_VERIFY(retryBtn->mapToScene(QPointF(0.0, 0.0)).y() >=
+                        listView->mapToScene(QPointF(0.0, 0.0)).y() &&
+                    retryBtn->mapToScene(QPointF(0.0, retryBtn->height())).y() <=
+                        listView->mapToScene(QPointF(0.0, listView->height())).y() + 0.5);
 
         // 3. Type "new draft", click Edit / Retry, and verify draft appends without auto-sending.
         clickItem(session.window, composeArea);
@@ -1510,10 +1514,14 @@ private slots:
                          session.window, QStringLiteral("messageBubble_local_%1").arg(localId))) !=
                         nullptr &&
                     (retryBtn = findItem(failedBubble, QStringLiteral("retryButton"))) != nullptr);
+        QQuickItem *listView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(listView != nullptr);
         QTRY_VERIFY(retryBtn->isVisible());
         QTRY_VERIFY(session.bridge->atBottom());
-        QTRY_VERIFY(retryBtn->mapToScene(QPointF(0.0, retryBtn->height())).y() <=
-                    session.window->height());
+        QTRY_VERIFY(retryBtn->mapToScene(QPointF(0.0, 0.0)).y() >=
+                        listView->mapToScene(QPointF(0.0, 0.0)).y() &&
+                    retryBtn->mapToScene(QPointF(0.0, retryBtn->height())).y() <=
+                        listView->mapToScene(QPointF(0.0, listView->height())).y() + 0.5);
         clickItem(session.window, retryBtn);
 
         QTRY_VERIFY(session.bridge->hasStagedAttachment());

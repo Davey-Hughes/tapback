@@ -104,6 +104,7 @@ Dialog {
             id: newChatInput
             objectName: "newChatInput"
             Layout.fillWidth: true
+            Layout.minimumHeight: clearNewChatButton.height
             placeholderText: qsTr("Name, phone number, or email…")
             selectByMouse: true
             rightPadding: clearNewChatButton.visible ? clearNewChatButton.width + 10 : 8

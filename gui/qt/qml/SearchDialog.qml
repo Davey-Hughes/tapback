@@ -114,6 +114,7 @@ Dialog {
             id: searchQueryField
             objectName: "searchQueryField"
             Layout.fillWidth: true
+            Layout.minimumHeight: clearSearchQueryButton.height
             placeholderText: qsTr("Search chats or messages…")
             selectByMouse: true
             rightPadding: clearSearchQueryButton.visible ? clearSearchQueryButton.width + 10 : 8

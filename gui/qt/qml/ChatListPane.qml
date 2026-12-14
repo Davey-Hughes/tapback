@@ -93,7 +93,7 @@ Rectangle {
         Rectangle {
             id: filterBar
             Layout.fillWidth: true
-            implicitHeight: chatFilterField.implicitHeight + 12
+            implicitHeight: Math.max(chatFilterField.implicitHeight, clearChatFilterButton.height) + 12
             color: root.palette.window
 
             TextField {
