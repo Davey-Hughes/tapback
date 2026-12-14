@@ -12,15 +12,21 @@ tapback reads and sends iMessages through [imsg](https://github.com/openclaw/ims
 
 ## Install
 
-1. **crates.io:**
+1. **Homebrew (macOS and Linux):**
+
+   ```sh
+   brew install davey-hughes/tap/tapback
+   ```
+
+2. **crates.io:**
 
    ```sh
    cargo install tapback
    ```
 
-2. **Prebuilt binaries:** Download the archive for Linux (`x86_64`, `aarch64`) or macOS (`aarch64`, `x86_64`) from [GitHub Releases](https://github.com/Davey-Hughes/tapback/releases), verify it against `SHA256SUMS`, and place `tapback` on your `PATH`.
+3. **Prebuilt binaries:** Download the archive for Linux (`x86_64`, `aarch64`) or macOS (`aarch64`, `x86_64`) from [GitHub Releases](https://github.com/Davey-Hughes/tapback/releases), verify it against `SHA256SUMS`, and place `tapback` on your `PATH`.
 
-3. **From source:** Clone the repository and run:
+4. **From source:** Clone the repository and run:
 
    ```sh
    cargo install --locked --path tui
