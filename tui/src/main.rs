@@ -2779,6 +2779,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
+        let expected_clipboard_dir = std::fs::canonicalize(dir.path()).unwrap().join("clipboard");
         let reader = Arc::new(FakeClipboard {
             results: Mutex::new(VecDeque::from([
                 Ok(ClipboardImage {
@@ -2797,7 +2798,7 @@ mod tests {
                 target: ComposeTarget::Chat(1),
                 result: Ok(staged),
             } => {
-                assert!(staged.path.starts_with(dir.path().join("clipboard")));
+                assert!(staged.path.starts_with(&expected_clipboard_dir));
                 assert_eq!(staged.bytes, 17);
             }
             _ => panic!("expected Ok clipboard read for chat 1"),

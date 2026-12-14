@@ -4930,6 +4930,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let photo_path = dir.path().join("shot.png");
         std::fs::write(&photo_path, b"synthetic png").unwrap();
+        let canonical_photo = std::fs::canonicalize(&photo_path).unwrap();
 
         let mut app = connected();
         app.on_session(SessionEvent::DirectConversation(Some(
@@ -4977,7 +4978,7 @@ mod tests {
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             [Action::SendAttachment {
-                path: photo_path.clone(),
+                path: canonical_photo.clone(),
                 text: Some("first hello".to_owned()),
             }]
         );
@@ -4994,7 +4995,7 @@ mod tests {
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             [Action::SendAttachment {
-                path: photo_path,
+                path: canonical_photo,
                 text: None,
             }]
         );
@@ -5008,6 +5009,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("clip.png");
         std::fs::write(&file, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
 
         let mut app = connected();
         app.on_session(SessionEvent::DirectConversation(Some(
@@ -5026,7 +5028,7 @@ mod tests {
         assert_eq!(
             actions,
             [Action::SendAttachment {
-                path: file.clone(),
+                path: canonical.clone(),
                 text: Some("retry me".to_owned()),
             }]
         );
@@ -5060,7 +5062,7 @@ mod tests {
         let restaged = app
             .active_staged_attachment()
             .expect("re-staged direct attachment");
-        assert_eq!(restaged.path, file);
+        assert_eq!(restaged.path, canonical);
         assert_eq!(restaged.name, "clip.png");
     }
 
@@ -5071,6 +5073,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("followup.pdf");
         std::fs::write(&file, b"synthetic pdf").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
 
         let mut app = connected();
         app.on_session(SessionEvent::DirectConversation(Some(
@@ -5096,7 +5099,7 @@ mod tests {
         let carried = app
             .active_staged_attachment()
             .expect("staged attachment carried into real chat");
-        assert_eq!(carried.path, file);
+        assert_eq!(carried.path, canonical);
         assert_eq!(carried.name, "followup.pdf");
     }
 
@@ -5154,6 +5157,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("later.png");
         std::fs::write(&file, b"synthetic png").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
         app.staged_attachments.insert(
             ComposeTarget::Direct("+15555550199".to_owned()),
             StagedAttachment {
@@ -5190,7 +5194,7 @@ mod tests {
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(
             app.active_staged_attachment().map(|s| s.path.as_path()),
-            Some(file.as_path())
+            Some(canonical.as_path())
         );
     }
 }
