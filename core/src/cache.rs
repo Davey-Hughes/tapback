@@ -1,6 +1,6 @@
 //! Cache pruning and access-time tracking for downloaded attachments and previews.
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -122,9 +122,22 @@ pub fn prune(cache_dir: &Path, config: &CacheConfig, now: SystemTime) -> PruneRe
     report
 }
 
+/// Sets `path`'s modified time to `time`.
+///
+/// # Errors
+/// Fails when `path` cannot be opened for writing or its modified timestamp cannot be updated.
+pub fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
+    // Open with write permission (without creating or truncating): Windows `SetFileTime` rejects
+    // read-only handles from `File::open` with `ERROR_ACCESS_DENIED`.
+    OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(time)
+}
+
 /// Updates `path`'s modified time to `SystemTime::now()`, ignoring any error.
 pub fn touch(path: &Path) {
-    let _ = File::open(path).and_then(|file| file.set_modified(SystemTime::now()));
+    let _ = set_modified(path, SystemTime::now());
 }
 
 /// Returns `true` only when `path` itself is a real directory (not a symlink).
@@ -198,7 +211,7 @@ fn is_part_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
+    use std::fs;
     use std::path::Path;
     use std::time::{Duration, SystemTime};
 
@@ -211,7 +224,7 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, vec![b'x'; size]).unwrap();
-        File::open(path).unwrap().set_modified(mtime).unwrap();
+        set_modified(path, mtime).unwrap();
     }
 
     #[test]
@@ -359,6 +372,7 @@ mod tests {
 
         touch(&older);
         touch(&cache.join("does-not-exist.jpg"));
+        assert!(set_modified(&cache.join("does-not-exist.jpg"), base).is_err());
 
         let now = SystemTime::now();
         let config = CacheConfig {

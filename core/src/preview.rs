@@ -1,14 +1,14 @@
 //! Converting image attachments into cached JPEG previews for inline display.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::attach::{
-    NAME_MAX, PART_SUFFIX_MAX, check_exit, copy_from, create_private, fitted_with_suffix,
-    last_line, plain_name, put_in_place, unique_part_path,
+    WINDOWS_MAX_PATH, cache_name, check_exit, copy_from, create_private, file_room,
+    fitted_with_suffix, last_line, put_in_place, unique_part_path,
 };
 use crate::imsg::child::{CommandSpawner, sh_quote, ssh_command};
 
@@ -85,10 +85,26 @@ fn run_quiet(command: &mut Command) -> io::Result<()> {
 /// `<cache_dir>/previews/<guid>-<index>.jpg`.
 #[must_use]
 pub fn preview_cache_path(cache_dir: &Path, message_guid: &str, index: usize) -> PathBuf {
-    let guid = plain_name(message_guid, "message");
+    preview_cache_path_with_budget(
+        cache_dir,
+        message_guid,
+        index,
+        cfg!(windows).then_some(WINDOWS_MAX_PATH),
+    )
+}
+
+pub(crate) fn preview_cache_path_with_budget(
+    cache_dir: &Path,
+    message_guid: &str,
+    index: usize,
+    max_path: Option<usize>,
+) -> PathBuf {
+    let guid = cache_name(message_guid, "message");
     let suffix = format!("-{index}.jpg");
-    let file_name = fitted_with_suffix(&guid, &suffix, NAME_MAX - PART_SUFFIX_MAX);
-    cache_dir.join("previews").join(file_name)
+    let parent = cache_dir.join("previews");
+    let room = file_room(&parent, max_path);
+    let file_name = fitted_with_suffix(&guid, &suffix, room);
+    parent.join(file_name)
 }
 
 /// The ssh command line that converts `remote` to a JPEG preview on `host` and streams it to
@@ -155,7 +171,9 @@ pub(crate) fn preview_into(
     let part = unique_part_path(dest);
     let outcome = (|| {
         converter.convert(source, &part)?;
-        let file = File::open(&part)?;
+        // Windows FlushFileBuffers (`sync_all`) requires write access, and `fs::rename` fails if
+        // the file handle is still open.
+        let file = OpenOptions::new().read(true).write(true).open(&part)?;
         if file.metadata()?.len() == 0 {
             return Err(io::Error::other(
                 "preview conversion produced an empty file",
@@ -163,6 +181,7 @@ pub(crate) fn preview_into(
         }
         // On disk before the rename, so a crash cannot leave a short file that looks whole.
         file.sync_all()?;
+        drop(file);
         put_in_place(&part, dest)
     })();
     // Always remove our unique part file after a failure, empty output, or lost race.
@@ -221,6 +240,43 @@ mod tests {
             );
             assert!(name.ends_with(suffix), "{name}");
         }
+    }
+
+    #[test]
+    fn preview_cache_path_sanitizes_windows_chars_and_respects_budget() {
+        let cache = Path::new("/synthetic/cache");
+        assert_eq!(
+            preview_cache_path(cache, "p:0/MSG-0003", 0),
+            Path::new("/synthetic/cache/previews/p0MSG-0003-0.jpg")
+        );
+        assert_eq!(
+            preview_cache_path(cache, "CON", 1),
+            Path::new("/synthetic/cache/previews/_CON-1.jpg")
+        );
+
+        let win_cache = Path::new("/Users/example/AppData/Local/tapback/cache");
+        let long_guid = "é".repeat(150);
+        let p0 = preview_cache_path_with_budget(win_cache, &long_guid, 0, Some(259));
+        let p1 = preview_cache_path_with_budget(win_cache, &long_guid, 1, Some(259));
+        assert_ne!(p0, p1);
+        for (dest, suffix) in [(&p0, "-0.jpg"), (&p1, "-1.jpg")] {
+            let part_len = unique_part_path(dest).to_string_lossy().len();
+            assert!(part_len <= 259, "part length {part_len} > 259: {dest:?}");
+            let name = dest.file_name().unwrap().to_str().unwrap();
+            assert!(name.ends_with(suffix), "{name}");
+            assert!(!name.ends_with([' ', '.']), "{name}");
+        }
+
+        let ultra_deep = PathBuf::from(format!("/{}", "d".repeat(260)));
+        let dest_ultra = preview_cache_path_with_budget(&ultra_deep, "a...b", 0, Some(259));
+        let ultra_name = dest_ultra.file_name().unwrap().to_str().unwrap();
+        assert_ne!(ultra_name, "");
+        assert!(!ultra_name.ends_with([' ', '.']), "{ultra_name}");
+
+        let dest_blank = preview_cache_path_with_budget(&ultra_deep, "  a", 0, Some(259));
+        let blank_name = dest_blank.file_name().unwrap().to_str().unwrap();
+        assert_ne!(blank_name, "");
+        assert!(!blank_name.ends_with([' ', '.']), "{blank_name}");
     }
 
     #[cfg(unix)]
@@ -343,16 +399,39 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn shell_cmd(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(windows)]
+    fn shell_cmd(script: &str) -> Command {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        command
+    }
+
     #[test]
     fn run_quiet_reports_stderr_on_failure() {
-        run_quiet(Command::new("sh").args(["-c", "echo ignored stdout"])).unwrap();
-        let err = run_quiet(Command::new("sh").args([
-            "-c",
-            "echo 'first line' >&2; echo 'sips: cannot open' >&2; echo >&2; exit 1",
-        ]))
-        .unwrap_err();
+        #[cfg(unix)]
+        let mut ok_cmd = shell_cmd("echo ignored stdout");
+        #[cfg(windows)]
+        let mut ok_cmd = shell_cmd("[Console]::WriteLine('ignored stdout')");
+        run_quiet(&mut ok_cmd).unwrap();
+
+        #[cfg(unix)]
+        let mut fail_cmd =
+            shell_cmd("echo 'first line' >&2; echo 'sips: cannot open' >&2; echo >&2; exit 1");
+        #[cfg(windows)]
+        let mut fail_cmd = shell_cmd(
+            "[Console]::Error.WriteLine('first line'); [Console]::Error.WriteLine('sips: cannot open'); [Console]::Error.WriteLine(''); exit 1",
+        );
+        let err = run_quiet(&mut fail_cmd).unwrap_err();
         assert_eq!(err.to_string(), "sips: cannot open (exit 1)");
-        let err = run_quiet(Command::new("sh").args(["-c", "exit 2"])).unwrap_err();
+
+        let err = run_quiet(&mut shell_cmd("exit 2")).unwrap_err();
         assert_eq!(err.to_string(), "exit 2");
     }
 

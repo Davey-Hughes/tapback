@@ -157,10 +157,63 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
 
-    fn sh(script: &str) -> CommandSpawner {
+    #[cfg(unix)]
+    fn shell_cmd(script: &str) -> CommandSpawner {
         CommandSpawner {
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), script.to_owned()],
+        }
+    }
+
+    #[cfg(windows)]
+    fn shell_cmd(script: &str) -> CommandSpawner {
+        CommandSpawner {
+            program: "powershell.exe".to_owned(),
+            args: vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                script.to_owned(),
+            ],
+        }
+    }
+
+    fn exit_cmd(code: i32) -> CommandSpawner {
+        shell_cmd(&format!("exit {code}"))
+    }
+
+    fn wait_stdin_cmd() -> CommandSpawner {
+        #[cfg(unix)]
+        {
+            shell_cmd("read l; exit 0")
+        }
+        #[cfg(windows)]
+        {
+            shell_cmd("[void][Console]::In.ReadLine(); exit 0")
+        }
+    }
+
+    fn sleep_cmd() -> CommandSpawner {
+        #[cfg(unix)]
+        {
+            shell_cmd("sleep 30")
+        }
+        #[cfg(windows)]
+        {
+            shell_cmd("Start-Sleep -Seconds 30")
+        }
+    }
+
+    fn echo_line_cmd() -> CommandSpawner {
+        #[cfg(unix)]
+        {
+            shell_cmd(r#"read l; echo "$l""#)
+        }
+        #[cfg(windows)]
+        {
+            shell_cmd(
+                "$l = [Console]::In.ReadLine(); [Console]::Write($l + [char]10); [Console]::Out.Flush()",
+            )
         }
     }
 
@@ -199,18 +252,18 @@ mod tests {
     #[test]
     fn command_spawner_reports_exit_codes() {
         for code in [127, 255] {
-            let mut io = sh(&format!("exit {code}")).spawn().unwrap();
+            let mut io = exit_cmd(code).spawn().unwrap();
             assert_eq!(io.process.wait().unwrap(), ExitKind::Code(code));
         }
     }
 
     #[test]
     fn command_spawner_try_wait_does_not_block() {
-        let mut io = sh("read l; exit 0").spawn().unwrap();
+        let mut io = wait_stdin_cmd().spawn().unwrap();
         assert_eq!(io.process.try_wait().unwrap(), None);
         drop(io.stdin);
         let mut exit = None;
-        for _ in 0..200 {
+        for _ in 0..400 {
             exit = io.process.try_wait().unwrap();
             if exit.is_some() {
                 break;
@@ -222,14 +275,21 @@ mod tests {
 
     #[test]
     fn command_spawner_reports_signal() {
-        let mut io = sh("sleep 30").spawn().unwrap();
+        let mut io = sleep_cmd().spawn().unwrap();
         io.process.kill();
-        assert_eq!(io.process.wait().unwrap(), ExitKind::Signal);
+        let exit = io.process.wait().unwrap();
+        #[cfg(unix)]
+        assert_eq!(exit, ExitKind::Signal);
+        #[cfg(windows)]
+        assert!(
+            matches!(exit, ExitKind::Code(c) if c != 0),
+            "expected non-zero exit after kill, got {exit:?}"
+        );
     }
 
     #[test]
     fn command_spawner_pipes_lines() {
-        let mut io = sh(r#"read l; echo "$l""#).spawn().unwrap();
+        let mut io = echo_line_cmd().spawn().unwrap();
         io.stdin.write_all(b"hello\n").unwrap();
         io.stdin.flush().unwrap();
         let mut line = String::new();

@@ -966,12 +966,26 @@ mod tests {
 
     #[test]
     fn runs_over_a_real_child_process() {
-        // sh stands in for ssh over real pipes: it answers the link's first request, id 1, then
-        // exits as ssh does when the connection drops.
-        let script = r#"read l; echo '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'; exit 255"#;
+        // Child shell stands in for ssh over real pipes: it answers the link's first request, id
+        // 1, then exits as ssh does when the connection drops.
+        #[cfg(unix)]
         let spawner = CommandSpawner {
             program: "sh".to_owned(),
-            args: vec!["-c".to_owned(), script.to_owned()],
+            args: vec![
+                "-c".to_owned(),
+                r#"read l; echo '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'; exit 255"#
+                    .to_owned(),
+            ],
+        };
+        #[cfg(windows)]
+        let spawner = CommandSpawner {
+            program: "powershell.exe".to_owned(),
+            args: vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                "[void][Console]::In.ReadLine(); [Console]::Write(('{~jsonrpc~:~2.0~,~id~:1,~result~:{~ok~:true}}' -replace '~',[char]34) + [char]10); [Console]::Out.Flush(); exit 255".to_owned(),
+            ],
         };
         let (mut link, events) = start_with(&spawner, None);
         link.request("status", None, 1).unwrap();

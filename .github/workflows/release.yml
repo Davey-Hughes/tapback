@@ -1,7 +1,7 @@
 name: Release
 
-# crates.io OIDC trusted publishing, GitHub Releases, and macOS/ARM runners live on GitHub, which
-# receives release tags from the forge via the push mirror.
+# crates.io OIDC trusted publishing, GitHub Releases, and macOS/Windows/ARM runners live on GitHub,
+# which receives release tags from the forge via the push mirror.
 on:
   push:
     tags:
@@ -107,12 +107,20 @@ jobs:
           # Linux binaries target musl so they run statically without coupling to a host glibc.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
+            archive: tar.gz
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+            archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
+            archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-latest
+            archive: tar.gz
+          # Windows binaries link the MSVC CRT statically so tapback.exe needs no redistributable DLLs.
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -120,19 +128,49 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
-      - run: rustup target add "$TARGET"
-      - run: cargo build --locked --release -p tapback --target "$TARGET"
-      - name: Stage release archive
+      - name: Add target and build release binary (Unix)
+        if: matrix.archive == 'tar.gz'
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release -p tapback --target "$TARGET"
+      - name: Stage release archive (Unix)
+        if: matrix.archive == 'tar.gz'
         run: |
           stage="tapback-${GITHUB_REF_NAME}-${TARGET}"
           mkdir -p "dist/${stage}"
           cp "target/${TARGET}/release/tapback" LICENSE README.md "dist/${stage}/"
           # COPYFILE_DISABLE=1 keeps macOS bsdtar from embedding AppleDouble (._*) sidecars.
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
+      - name: Add target and build release binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup target add $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -p tapback --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "tapback-$($env:GITHUB_REF_NAME)-$($env:TARGET)"
+          $stageDir = Join-Path 'dist' $stage
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath "target/$($env:TARGET)/release/tapback.exe", 'LICENSE', 'README.md' -Destination $stageDir
+          # Windows built-in bsdtar writes forward-slash zip entries compatible with Linux and macOS unzip.
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          & $tar -C dist -a -cf "dist/$stage.zip" $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $tar -tf "dist/$stage.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
           name: tapback-${{ matrix.target }}
-          path: dist/tapback-*.tar.gz
+          path: dist/tapback-*.${{ matrix.archive }}
           if-no-files-found: error
 
   publish-crates:
@@ -215,7 +253,7 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS
         run: |
-          (cd dist && sha256sum tapback-*.tar.gz > SHA256SUMS)
+          (cd dist && export LC_ALL=C && sha256sum tapback-*.tar.gz tapback-*.zip > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Create or update GitHub Release
         env:
@@ -228,8 +266,8 @@ jobs:
             prerelease_flag=(--prerelease)
           fi
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/tapback-*.tar.gz dist/SHA256SUMS --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/tapback-*.tar.gz dist/tapback-*.zip dist/SHA256SUMS --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/tapback-*.tar.gz dist/SHA256SUMS \
+            gh release create "$GITHUB_REF_NAME" dist/tapback-*.tar.gz dist/tapback-*.zip dist/SHA256SUMS \
               --title "$GITHUB_REF_NAME" --generate-notes "${prerelease_flag[@]}"
           fi

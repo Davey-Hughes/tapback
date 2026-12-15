@@ -7,9 +7,9 @@ tapback reads and sends iMessages through [imsg](https://github.com/openclaw/ims
 Both share `config.toml`, `seen.toml`, and the cache directories, and run in one of two modes:
 
 - **Local.** tapback and imsg both run on the Mac.
-- **SSH.** tapback runs on another machine, such as a Linux desktop, and starts `imsg rpc` on the
-  Mac over SSH. Only imsg runs on the Mac. Drawing, key handling, attachment viewing and files all
-  stay on the machine you type on, so the interface responds at local speed.
+- **SSH.** tapback runs on another machine, such as a Linux or Windows desktop, and starts `imsg rpc`
+  on the Mac over SSH. Only imsg runs on the Mac. Drawing, key handling, attachment viewing and files
+  all stay on the machine you type on, so the interface responds at local speed.
 
 ## Install
 
@@ -19,13 +19,13 @@ Both share `config.toml`, `seen.toml`, and the cache directories, and run in one
    brew install davey-hughes/tap/tapback
    ```
 
-2. **crates.io:**
+2. **crates.io (macOS, Linux, and Windows):**
 
    ```sh
    cargo install tapback
    ```
 
-3. **Prebuilt binaries:** Download the archive for Linux (`x86_64`, `aarch64`) or macOS (`aarch64`, `x86_64`) from [GitHub Releases](https://github.com/Davey-Hughes/tapback/releases), verify it against `SHA256SUMS`, and place `tapback` on your `PATH`.
+3. **Prebuilt binaries:** Download the `.tar.gz` archive for Linux (`x86_64`, `aarch64`) or macOS (`aarch64`, `x86_64`), or the `.zip` archive for Windows (`x86_64`), from [GitHub Releases](https://github.com/Davey-Hughes/tapback/releases), verify it against `SHA256SUMS`, and place `tapback` (`tapback.exe` on Windows) on your `PATH`.
 
 4. **From source:** Clone the repository and run:
 
@@ -44,9 +44,11 @@ Both share `config.toml`, `seen.toml`, and the cache directories, and run in one
 3. Allow Automation (controlling Messages) when macOS asks. Sending needs it; reading does not.
 
 For SSH mode, tapback runs `ssh` with `BatchMode`, so it never asks for a password. Use key or agent
-authentication. Aliases from `~/.ssh/config`, `user@host`, and `ssh://[user@]host[:port]` (for
-custom ports) all work as the host. Homebrew's bin directory is not on `PATH` for commands run over
-ssh, so `imsg_path` defaults to the absolute `/opt/homebrew/bin/imsg`.
+authentication. Aliases from `~/.ssh/config` (`%USERPROFILE%\.ssh\config` on Windows), `user@host`,
+and `ssh://[user@]host[:port]` (for custom ports) all work as the host. On Windows, tapback uses
+built-in OpenSSH with `%USERPROFILE%\.ssh\config` and **OpenSSH Authentication Agent** or key
+authentication. Homebrew's bin directory is not on `PATH` for commands run over ssh, so `imsg_path`
+defaults to the absolute `/opt/homebrew/bin/imsg`.
 
 ## Run
 
@@ -59,8 +61,9 @@ With no config file, a Mac runs imsg locally, and any other system exits with a 
 
 ### Config file
 
-`$XDG_CONFIG_HOME/tapback/config.toml`, which is `~/.config/tapback/config.toml` by default, on macOS
-too. A missing file is the default config. An unknown key is an error.
+`~/.config/tapback/config.toml` on Unix (`$XDG_CONFIG_HOME/tapback/config.toml` when set, on macOS
+too), or `%APPDATA%\tapback\config.toml` on Windows (overridden by `XDG_CONFIG_HOME` when set to an
+absolute path). A missing file is the default config. An unknown key is an error.
 
 ```toml
 # Leave out [ssh] to run imsg on this machine.
@@ -71,7 +74,7 @@ imsg_path = "/opt/homebrew/bin/imsg"  # the default
 [ui]
 mouse = true                          # the default
 vim = false                           # the default; opt in to modal Vim motions and compose editing
-open_command = "feh --scale-down"     # default: open on macOS, xdg-open elsewhere
+open_command = "feh --scale-down"     # default: open on macOS, system default app on Windows, xdg-open on Linux
 message_style = "box"                 # "box" (default) or "rail"
 
 [photos]
@@ -89,7 +92,7 @@ max_mb = 1024                         # the default
 | `ssh.imsg_path` | `/opt/homebrew/bin/imsg` | Where imsg is on that Mac. |
 | `ui.mouse` | `true` | Capture the mouse. `false` leaves it to the terminal. |
 | `ui.vim` | `false` | Enable opt-in modal Vim editing in compose and Vim pane motions. |
-| `ui.open_command` | `open` on macOS, `xdg-open` elsewhere | Program that opens an attachment. |
+| `ui.open_command` | `open` on macOS, system default app on Windows, `xdg-open` elsewhere | Program that opens an attachment (on Windows when unset, opens in the system default app). |
 | `ui.message_style` | `"box"` | How consecutive-sender message groups are framed: `"box"` for a rounded box or `"rail"` for a vertical accent rail. |
 | `photos.inline` | `true` | Probe the terminal and show photos inline when supported. `false` skips probing and leaves placeholders only. |
 | `photos.prefetch_max_mb` | `10` | Largest photo (in MB) that auto-loads in new or opened chats. |
@@ -124,7 +127,7 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | / | outside compose | Open unified Search. |
 | Ctrl-T | anywhere | Open New Chat to jump to an existing 1:1 chat or start a new 1:1 conversation by phone number or email (`Up`/`Down`/`Ctrl-N`/`Ctrl-P` select, `Enter` opens, `Esc` or `Ctrl-T` closes). |
 | c | outside compose | Open New Chat. |
-| Ctrl-A | anywhere | Open the Attach file prompt (`~` expansion, `Tab` completion, drag-and-drop path cleanup, `Ctrl-V` clipboard image) when the open chat can send. |
+| Ctrl-A | anywhere | Open the Attach file prompt (`~` expansion, `Tab` completion, drag-and-drop path cleanup, `Ctrl-V`/`Alt-V` clipboard image) when the open chat can send. |
 | A | outside compose | Open the Attach file prompt when the open chat can send. |
 | Up, Down, k, j | list | Move the chat selection and show that chat on the right. |
 | Right, l | list | Move focus to messages. |
@@ -137,7 +140,7 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | 1 to 9 | messages | Load that photo preview if unloaded, or open that attachment of the selected message in your viewer. |
 | e | messages | On a message that was not sent, copy its text into the compose line (on a new line after anything typed there) and re-stage its local file if it was an attachment. |
 | Enter | compose | Send the draft and any staged attachment. A blank draft without a staged attachment sends nothing. |
-| Ctrl-V | compose, attach prompt | Paste an image from the system clipboard (`wl-paste` on Wayland, `xclip` on X11, `pngpaste` or `osascript` on macOS) and stage it in compose. |
+| Ctrl-V, Alt-V | compose, attach prompt | Paste an image from the system clipboard (`wl-paste` on Wayland, `xclip` on X11, `pngpaste` or `osascript` on macOS, Windows PowerShell on Windows) and stage it in compose. Use `Alt-V` in Windows Terminal, which intercepts `Ctrl+V` by default. |
 | Ctrl-X | compose | Remove the staged attachment without clearing draft text. |
 | Shift-Enter, Alt-Enter, Ctrl-J | compose | Start a new line (Shift-Enter requires a terminal that distinguishes it from Enter). |
 | Left, Right, Home, End, Backspace, Delete | compose | Edit the draft. |
@@ -328,15 +331,18 @@ the compose line is disabled, so nothing queues for later.
 
 ## Where files live
 
-| What | Where |
-|---|---|
-| Config | `$XDG_CONFIG_HOME/tapback/config.toml`, default `~/.config/tapback/config.toml` |
-| Desktop GUI settings | `$XDG_CONFIG_HOME/tapback/tapback-qt.conf`, default `~/.config/tapback/tapback-qt.conf` (or native macOS `QSettings` defaults when `XDG_CONFIG_HOME` is unset) |
-| Attachment copies (SSH mode) | `$XDG_CACHE_HOME/tapback/attachments`, default `~/.cache/tapback/attachments` |
-| Inline photo previews | `$XDG_CACHE_HOME/tapback/previews`, default `~/.cache/tapback/previews` |
-| Clipboard screenshots | `$XDG_CACHE_HOME/tapback/clipboard`, default `~/.cache/tapback/clipboard` |
-| `seen.toml`, `ui.toml` | `$XDG_STATE_HOME/tapback/`, default `~/.local/state/tapback/` |
-| Log | none, unless you pass `--log` |
+| What | Unix (macOS, Linux) | Windows |
+|---|---|---|
+| Config | `$XDG_CONFIG_HOME/tapback/config.toml` (default `~/.config/tapback/config.toml`) | `%APPDATA%\tapback\config.toml` |
+| Desktop GUI settings | `$XDG_CONFIG_HOME/tapback/tapback-qt.conf` (default `~/.config/tapback/tapback-qt.conf`, or native macOS `QSettings` defaults when `XDG_CONFIG_HOME` is unset) | — |
+| Attachment copies (SSH mode) | `$XDG_CACHE_HOME/tapback/attachments` (default `~/.cache/tapback/attachments`) | `%LOCALAPPDATA%\tapback\cache\attachments` |
+| Inline photo previews | `$XDG_CACHE_HOME/tapback/previews` (default `~/.cache/tapback/previews`) | `%LOCALAPPDATA%\tapback\cache\previews` |
+| Clipboard screenshots | `$XDG_CACHE_HOME/tapback/clipboard` (default `~/.cache/tapback/clipboard`) | `%LOCALAPPDATA%\tapback\cache\clipboard` |
+| `seen.toml`, `ui.toml` | `$XDG_STATE_HOME/tapback/` (default `~/.local/state/tapback/`) | `%LOCALAPPDATA%\tapback\state\` |
+| Log | none, unless you pass `--log` | none, unless you pass `--log` |
+
+On Windows, setting `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, or `XDG_CACHE_HOME` to an absolute path
+overrides the `%APPDATA%` / `%LOCALAPPDATA%` default (`<XDG_*_HOME>\tapback`).
 
 In SSH mode, opening an attachment copies it from the Mac into `attachments`. Inline photo previews
 are cached as JPEGs in `previews` in both local and SSH modes, and pasted clipboard images are saved

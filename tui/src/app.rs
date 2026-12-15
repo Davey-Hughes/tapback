@@ -384,7 +384,7 @@ impl App {
             pending_clipboard_target: None,
             pending_sent_attachments: VecDeque::new(),
             sent_attachment_paths: HashMap::new(),
-            home_dir: std::env::var_os("HOME").map(PathBuf::from),
+            home_dir: tapback_core::dirs::home_dir(),
             quit: false,
         }
     }

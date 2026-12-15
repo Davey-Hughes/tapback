@@ -20,7 +20,9 @@ use serde_json::Value;
 use super::state::{Effect, Input, Now, State, StateConfig, Tag};
 use super::views::{FetchJob, FetchOutcome, PreviewJob, PreviewOutcome, StageJob, StageOutcome};
 use super::{Action, Event, PreviewSettings, SeenMap, Timing};
-use crate::attach::{AttachError, CommandOpener, Fetcher, Opener, SshFetcher, fetch_into};
+use crate::attach::{
+    AttachError, CommandOpener, Fetcher, Opener, SshFetcher, WindowsOpener, fetch_into,
+};
 use crate::cache;
 use crate::config::{CacheConfig, Config, Mode, Platform, UiConfig, default_open_command};
 use crate::dirs;
@@ -92,7 +94,7 @@ impl SessionOptions {
         Ok(Self {
             spawner: Arc::new(spawner_for(mode)),
             fetcher: fetcher_for(mode).map(|fetcher| Arc::new(fetcher) as Arc<dyn Fetcher>),
-            opener: Arc::new(opener_for(&config.ui, platform)),
+            opener: opener_for(&config.ui, platform).into_arc(),
             stager: stager_kind_for(mode).into_arc(),
             state_dir: dirs::state_dir()?,
             cache_dir: dirs::cache_dir()?,
@@ -168,12 +170,31 @@ fn fetcher_for(mode: &Mode) -> Option<SshFetcher> {
     }
 }
 
-fn opener_for(ui: &UiConfig, platform: Platform) -> CommandOpener {
-    let command = ui
-        .open_command
-        .clone()
-        .unwrap_or_else(|| default_open_command(platform).to_owned());
-    CommandOpener(command)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenerKind {
+    Command(CommandOpener),
+    WindowsDefault(WindowsOpener),
+}
+
+impl OpenerKind {
+    fn into_arc(self) -> Arc<dyn Opener> {
+        match self {
+            Self::Command(opener) => Arc::new(opener),
+            Self::WindowsDefault(opener) => Arc::new(opener),
+        }
+    }
+}
+
+fn opener_for(ui: &UiConfig, platform: Platform) -> OpenerKind {
+    if let Some(command) = &ui.open_command {
+        return OpenerKind::Command(CommandOpener(command.clone()));
+    }
+    match platform {
+        Platform::Windows => OpenerKind::WindowsDefault(WindowsOpener),
+        Platform::MacOs | Platform::Other => {
+            OpenerKind::Command(CommandOpener(default_open_command(platform).to_owned()))
+        }
+    }
 }
 
 /// A running session: actions in, events out, with the state machine and the link on a thread of
@@ -1156,7 +1177,15 @@ mod tests {
         );
         assert_eq!(
             opener_for(&UiConfig::default(), Platform::Other),
-            CommandOpener("xdg-open".to_owned())
+            OpenerKind::Command(CommandOpener("xdg-open".to_owned()))
+        );
+        assert_eq!(
+            opener_for(&UiConfig::default(), Platform::MacOs),
+            OpenerKind::Command(CommandOpener("open".to_owned()))
+        );
+        assert_eq!(
+            opener_for(&UiConfig::default(), Platform::Windows),
+            OpenerKind::WindowsDefault(WindowsOpener)
         );
         let ui = UiConfig {
             open_command: Some("synthetic-viewer".to_owned()),
@@ -1164,8 +1193,14 @@ mod tests {
         };
         assert_eq!(
             opener_for(&ui, Platform::MacOs),
-            CommandOpener("synthetic-viewer".to_owned())
+            OpenerKind::Command(CommandOpener("synthetic-viewer".to_owned()))
         );
+        assert_eq!(
+            opener_for(&ui, Platform::Windows),
+            OpenerKind::Command(CommandOpener("synthetic-viewer".to_owned()))
+        );
+        let _ = opener_for(&UiConfig::default(), Platform::Windows).into_arc();
+        let _ = opener_for(&ui, Platform::Windows).into_arc();
     }
 
     #[test]
@@ -1236,8 +1271,7 @@ mod tests {
 
     #[test]
     fn convert_preview_hits_cache_and_logs_failures_by_kind_only() {
-        use std::fs::File;
-
+        use crate::cache;
         use crate::test_support::FakeConverter;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1246,7 +1280,7 @@ mod tests {
         fs::create_dir_all(cached.parent().unwrap()).unwrap();
         fs::write(&cached, b"cached preview").unwrap();
         let old = SystemTime::now() - Duration::from_secs(120);
-        File::open(&cached).unwrap().set_modified(old).unwrap();
+        cache::set_modified(&cached, old).unwrap();
 
         let converter = FakeConverter::new().fail("secret /Users/example/secret.heic failure");
         let options = SessionOptions {
@@ -1326,7 +1360,7 @@ mod tests {
 
     #[test]
     fn seen_stamp_detects_atomic_replace_and_size_change_with_same_mtime() {
-        use std::fs::File;
+        use crate::cache;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SEEN_FILE);
@@ -1335,10 +1369,7 @@ mod tests {
         let mut first = SeenMap::default();
         first.record("CHAT-1", "2026-12-09T12:00:00Z".parse().unwrap());
         first.save(&path).unwrap();
-        File::open(&path)
-            .unwrap()
-            .set_modified(fixed_mtime)
-            .unwrap();
+        cache::set_modified(&path, fixed_mtime).unwrap();
 
         let options = SessionOptions {
             spawner: Arc::new(FakeImsg::new()),
@@ -1363,10 +1394,7 @@ mod tests {
         let mut second = SeenMap::default();
         second.record("CHAT-1", "2026-12-09T13:00:00Z".parse().unwrap());
         second.save(&path).unwrap();
-        File::open(&path)
-            .unwrap()
-            .set_modified(fixed_mtime)
-            .unwrap();
+        cache::set_modified(&path, fixed_mtime).unwrap();
         #[cfg(unix)]
         {
             let reloaded = core
@@ -1383,10 +1411,7 @@ mod tests {
         third.record("CHAT-2", "2026-12-09T14:00:00Z".parse().unwrap());
         let text = "[seen]\n\"CHAT-1\" = \"2026-12-09T13:00:00Z\"\n\"CHAT-2\" = \"2026-12-09T14:00:00Z\"\n";
         fs::write(&path, text).unwrap();
-        File::open(&path)
-            .unwrap()
-            .set_modified(fixed_mtime)
-            .unwrap();
+        cache::set_modified(&path, fixed_mtime).unwrap();
         let reloaded = core
             .seen_changed()
             .expect("size change with same mtime should reload");

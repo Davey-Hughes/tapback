@@ -459,12 +459,11 @@ impl App {
     }
 
     fn attach_prompt_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
                 self.attach_prompt.open = false;
             }
-            KeyCode::Char('v') if ctrl => {
+            _ if is_clipboard_paste_key(key) => {
                 self.request_clipboard_read();
             }
             KeyCode::Tab => {
@@ -666,20 +665,15 @@ impl App {
     }
 
     fn compose_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('v') => {
-                    self.request_clipboard_read();
-                    return Vec::new();
-                }
-                KeyCode::Char('x') => {
-                    if let Some(target) = self.compose_target() {
-                        self.staged_attachments.remove(&target);
-                    }
-                    return Vec::new();
-                }
-                _ => {}
+        if is_clipboard_paste_key(key) {
+            self.request_clipboard_read();
+            return Vec::new();
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+            if let Some(target) = self.compose_target() {
+                self.staged_attachments.remove(&target);
             }
+            return Vec::new();
         }
         if self.vim && self.vim_mode == VimMode::Normal {
             return self.compose_normal_key(key);
@@ -1580,6 +1574,13 @@ impl Focus {
 fn plain(key: KeyEvent) -> bool {
     !key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Clipboard image paste uses Ctrl-V on Unix/local terminals and Alt-V as an alternative on
+/// Windows terminals where Ctrl-V inserts or pastes text.
+fn is_clipboard_paste_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('v')
+        && matches!(key.modifiers, KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// Applies single-line text editing keys to `draft`; returns true when the text changed.
@@ -4806,6 +4807,58 @@ mod tests {
             app.activity.as_ref().map(|a| &a.state),
             Some(ActivityState::Notice(msg)) if msg.contains("wl-paste")
         ));
+    }
+
+    #[test]
+    fn alt_v_triggers_clipboard_read_in_compose_and_attach_modal() {
+        let mut app = connected();
+        app.opened = Some(1);
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            lines(1..=1),
+        ))));
+        app.focus = Focus::Compose;
+
+        // Alt-V in standard compose queues clipboard read without inserting 'v'.
+        app.on_input(&with(KeyCode::Char('v'), KeyModifiers::ALT));
+        assert_eq!(app.take_clipboard_request(), Some(ComposeTarget::Chat(1)));
+        assert_eq!(draft(&app, 1), "");
+
+        // Unrelated modifiers do not trigger clipboard paste.
+        for mods in [
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            app.on_input(&with(KeyCode::Char('v'), mods));
+            assert_eq!(app.take_clipboard_request(), None, "mods={mods:?}");
+        }
+
+        // Works in both Vim Insert and Vim Normal modes in Compose.
+        app.vim = true;
+        app.vim_mode = VimMode::Insert;
+        app.on_input(&with(KeyCode::Char('v'), KeyModifiers::ALT));
+        assert_eq!(app.take_clipboard_request(), Some(ComposeTarget::Chat(1)));
+
+        app.vim_mode = VimMode::Normal;
+        app.on_input(&with(KeyCode::Char('v'), KeyModifiers::ALT));
+        assert_eq!(app.take_clipboard_request(), Some(ComposeTarget::Chat(1)));
+
+        // Works inside the Attach file modal and closes it, while ignoring extra modifiers.
+        app.focus = Focus::Messages;
+        app.on_input(&with(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.attach_prompt.open);
+        app.on_input(&with(
+            KeyCode::Char('v'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert!(app.attach_prompt.open);
+        assert_eq!(app.take_clipboard_request(), None);
+
+        app.on_input(&with(KeyCode::Char('v'), KeyModifiers::ALT));
+        assert!(!app.attach_prompt.open);
+        assert_eq!(app.take_clipboard_request(), Some(ComposeTarget::Chat(1)));
     }
 
     #[test]

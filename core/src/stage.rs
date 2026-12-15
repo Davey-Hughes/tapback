@@ -200,10 +200,8 @@ fn is_valid_cleanup_dir(dir: &str) -> bool {
     {
         return false;
     }
-    Path::new(dir)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(TEMP_DIR_PREFIX))
+    dir.rsplit_once('/')
+        .and_then(|(_, name)| name.strip_prefix(TEMP_DIR_PREFIX))
         .is_some_and(|suffix| !suffix.is_empty())
 }
 
@@ -275,9 +273,10 @@ fn upload_via_with_timeouts(
     if remote_path.is_empty() || remote_path.contains(['\n', '\r', '\0']) {
         return Err(io::Error::other("remote upload returned invalid path"));
     }
-    let cleanup_dir = Path::new(&remote_path)
-        .parent()
-        .and_then(|parent| parent.to_str())
+    let cleanup_dir = remote_path
+        .rsplit_once('/')
+        .filter(|(_, file)| !file.is_empty())
+        .map(|(parent, _)| parent)
         .filter(|dir| is_valid_cleanup_dir(dir))
         .map(str::to_owned);
     Ok(StagedFile {
@@ -401,11 +400,27 @@ mod tests {
             "/tmp/tapback-send.abc/",
             "/tmp/tapback-send.abc\n",
             "/tmp/./tapback-send.abc",
+            r"/tmp\tapback-send.abc",
         ] {
             assert_eq!(ssh_cleanup_argv("mac", bad), None, "should reject {bad:?}");
         }
     }
 
+    #[cfg(unix)]
+    fn shell_cmd(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(windows)]
+    fn shell_cmd(script: &str) -> Command {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        command
+    }
+
+    #[cfg(unix)]
     #[test]
     fn upload_via_and_cleanup_run_posix_scripts_end_to_end() {
         let src_dir = tempfile::tempdir().unwrap();
@@ -434,19 +449,42 @@ mod tests {
         assert!(!Path::new(cleanup_dir).exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stage_script_preserves_trailing_space_end_to_end() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let remote_tmp = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("photo.png");
+        fs::write(&src, b"synthetic bytes").unwrap();
+
+        let safe = sanitized_stage_name("line1\nphoto .png ");
+        assert_eq!(safe, "line1photo .png ");
+        let mut upload_cmd = Command::new("sh");
+        upload_cmd
+            .env("TMPDIR", remote_tmp.path())
+            .args(["-c", STAGE_SCRIPT, "sh", &safe]);
+        let uploaded = upload_via(&mut upload_cmd, &src).unwrap();
+        assert!(uploaded.remote_path.ends_with("/line1photo .png "));
+        assert_eq!(fs::read(&uploaded.remote_path).unwrap(), b"synthetic bytes");
+    }
+
     #[test]
     fn upload_via_reports_stderr_on_failure_and_empty_stdout() {
         let src_dir = tempfile::tempdir().unwrap();
         let src = src_dir.path().join("photo.png");
         fs::write(&src, b"synthetic").unwrap();
 
-        let mut fail_cmd = Command::new("sh");
-        fail_cmd.args(["-c", "echo 'synthetic: disk full' >&2; exit 1"]);
+        #[cfg(unix)]
+        let mut fail_cmd = shell_cmd("echo 'synthetic: disk full' >&2; exit 1");
+        #[cfg(windows)]
+        let mut fail_cmd = shell_cmd("[Console]::Error.WriteLine('synthetic: disk full'); exit 1");
         let err = upload_via(&mut fail_cmd, &src).unwrap_err();
         assert_eq!(err.to_string(), "synthetic: disk full (exit 1)");
 
-        let mut empty_cmd = Command::new("sh");
-        empty_cmd.args(["-c", "cat >/dev/null"]);
+        #[cfg(unix)]
+        let mut empty_cmd = shell_cmd("cat >/dev/null");
+        #[cfg(windows)]
+        let mut empty_cmd = shell_cmd("[Console]::OpenStandardInput().CopyTo([IO.Stream]::Null)");
         let err = upload_via(&mut empty_cmd, &src).unwrap_err();
         assert!(err.to_string().contains("invalid path"), "{err}");
     }
@@ -460,32 +498,33 @@ mod tests {
         assert!(!remote.contains("line1\nline2"), "{remote}");
 
         let src_dir = tempfile::tempdir().unwrap();
-        let remote_tmp = tempfile::tempdir().unwrap();
         let src = src_dir.path().join("photo.png");
         fs::write(&src, b"synthetic bytes").unwrap();
 
-        // Trailing space in staged filename is preserved intact in remote_path.
+        // Trailing space in sanitized filename is preserved intact.
         let safe = sanitized_stage_name("line1\nphoto .png ");
         assert_eq!(safe, "line1photo .png ");
-        let mut upload_cmd = Command::new("sh");
-        upload_cmd
-            .env("TMPDIR", remote_tmp.path())
-            .args(["-c", STAGE_SCRIPT, "sh", &safe]);
-        let uploaded = upload_via(&mut upload_cmd, &src).unwrap();
-        assert!(uploaded.remote_path.ends_with("/line1photo .png "));
-        assert_eq!(fs::read(&uploaded.remote_path).unwrap(), b"synthetic bytes");
+        assert_eq!(sanitized_stage_name("..."), "attachment");
 
         // Early-closing remote child returning exit 0 triggers BrokenPipe and must fail.
         let big = src_dir.path().join("big.bin");
         fs::write(&big, vec![b'z'; 512 * 1024]).unwrap();
-        let mut early_exit = Command::new("sh");
-        early_exit.args(["-c", "printf '/tmp/tapback-send.early/big.bin\\n'; exit 0"]);
+        #[cfg(unix)]
+        let mut early_exit = shell_cmd(r"printf '/tmp/tapback-send.early/big.bin\n'; exit 0");
+        #[cfg(windows)]
+        let mut early_exit = shell_cmd(
+            "[Console]::Write('/tmp/tapback-send.early/big.bin' + [char]10); [Console]::Out.Flush(); exit 0",
+        );
         let err = upload_via(&mut early_exit, &big).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
 
         // TOCTOU file growth past the cap fails even if the child exits 0.
-        let mut capped_cmd = Command::new("sh");
-        capped_cmd.args(["-c", "cat >/dev/null; printf '/tmp/tapback-send.cap/f\\n'"]);
+        #[cfg(unix)]
+        let mut capped_cmd = shell_cmd(r"cat >/dev/null; printf '/tmp/tapback-send.cap/f\n'");
+        #[cfg(windows)]
+        let mut capped_cmd = shell_cmd(
+            "[Console]::OpenStandardInput().CopyTo([IO.Stream]::Null); [Console]::Write('/tmp/tapback-send.cap/f' + [char]10); [Console]::Out.Flush()",
+        );
         let err = upload_via_with_timeouts(&mut capped_cmd, &src, 4, UPLOAD_EXIT_GRACE, PIPE_GRACE)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -504,5 +543,30 @@ mod tests {
             remote_path: "/tmp/other/file.png".to_owned(),
             cleanup_dir: Some("/tmp/other".to_owned()),
         });
+    }
+
+    #[test]
+    fn upload_via_splits_remote_posix_paths_without_host_separators() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("photo.png");
+        fs::write(&src, b"synthetic").unwrap();
+
+        #[cfg(unix)]
+        let mut bs_cmd = shell_cmd(r"cat >/dev/null; printf '/tmp/tapback-send.bs/a\\b.png\n'");
+        #[cfg(windows)]
+        let mut bs_cmd = shell_cmd(
+            r"[Console]::OpenStandardInput().CopyTo([IO.Stream]::Null); [Console]::Write('/tmp/tapback-send.bs/a\b.png' + [char]10); [Console]::Out.Flush()",
+        );
+        let staged = upload_via(&mut bs_cmd, &src).unwrap();
+        assert_eq!(staged.cleanup_dir.as_deref(), Some("/tmp/tapback-send.bs"));
+
+        #[cfg(unix)]
+        let mut dir_cmd = shell_cmd(r"cat >/dev/null; printf '/tmp/tapback-send.dir/\n'");
+        #[cfg(windows)]
+        let mut dir_cmd = shell_cmd(
+            "[Console]::OpenStandardInput().CopyTo([IO.Stream]::Null); [Console]::Write('/tmp/tapback-send.dir/' + [char]10); [Console]::Out.Flush()",
+        );
+        let trailing = upload_via(&mut dir_cmd, &src).unwrap();
+        assert_eq!(trailing.cleanup_dir, None);
     }
 }

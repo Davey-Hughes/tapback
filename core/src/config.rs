@@ -159,6 +159,7 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
     MacOs,
+    Windows,
     Other,
 }
 
@@ -167,16 +168,23 @@ impl Platform {
     pub fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
         } else {
             Self::Other
         }
     }
 }
 
+/// Returns the fallback opener command for `platform` when `ui.open_command` is unset.
+///
+/// On Windows, unset `ui.open_command` is handled by `WindowsOpener`; `"powershell.exe"` is the
+/// command-string fallback when a bare command name is needed.
 #[must_use]
 pub fn default_open_command(platform: Platform) -> &'static str {
     match platform {
         Platform::MacOs => "open",
+        Platform::Windows => "powershell.exe",
         Platform::Other => "xdg-open",
     }
 }
@@ -233,7 +241,7 @@ pub fn resolve_mode(
                 imsg_path,
             });
         }
-        if platform == Platform::Other {
+        if platform != Platform::MacOs {
             return Err(ConfigError::NoHost {
                 config_path: config_path.to_owned(),
             });
@@ -371,7 +379,14 @@ open_command = "xdg-open"
     }
 
     fn path() -> &'static Path {
-        Path::new("/c/tapback/config.toml")
+        #[cfg(windows)]
+        {
+            Path::new(r"C:\c\tapback\config.toml")
+        }
+        #[cfg(not(windows))]
+        {
+            Path::new("/c/tapback/config.toml")
+        }
     }
 
     #[test]
@@ -448,7 +463,21 @@ open_command = "xdg-open"
         .unwrap_err();
         assert!(matches!(&err, ConfigError::NoHost { config_path } if config_path == path()));
         let text = err.to_string();
-        assert!(text.contains("[ssh].host") && text.contains("/c/tapback/config.toml"));
+        assert!(text.contains("[ssh].host") && text.contains(&path().display().to_string()));
+    }
+
+    #[test]
+    fn windows_without_host_requires_ssh_host() {
+        let err = resolve_mode(
+            &Config::default(),
+            path(),
+            &Overrides::default(),
+            Platform::Windows,
+            &no_imsg,
+        )
+        .unwrap_err();
+        assert!(matches!(&err, ConfigError::NoHost { config_path } if config_path == path()));
+        assert_eq!(default_open_command(Platform::Windows), "powershell.exe");
     }
 
     #[test]
@@ -506,7 +535,7 @@ open_command = "xdg-open"
             assert!(matches!(err, ConfigError::BadHost { .. }), "{bad:?}");
             let text = err.to_string();
             assert!(
-                text.contains("[ssh].host in /c/tapback/config.toml"),
+                text.contains(&format!("[ssh].host in {}", path().display())),
                 "{text}"
             );
         }
@@ -690,7 +719,11 @@ open_command = "xdg-open"
             .unwrap_err();
             match &err {
                 ConfigError::BadHost { origin, why } => {
-                    assert_eq!(origin, "[ssh].host in /c/tapback/config.toml", "{bad:?}");
+                    assert_eq!(
+                        *origin,
+                        format!("[ssh].host in {}", path().display()),
+                        "{bad:?}"
+                    );
                     assert_eq!(*why, expected_why, "{bad:?}");
                 }
                 other => panic!("expected BadHost for config {bad:?}, got {other:?}"),
@@ -863,6 +896,7 @@ open_command = "xdg-open"
     #[test]
     fn defaults() {
         assert_eq!(default_open_command(Platform::MacOs), "open");
+        assert_eq!(default_open_command(Platform::Windows), "powershell.exe");
         assert_eq!(default_open_command(Platform::Other), "xdg-open");
     }
 

@@ -1,6 +1,6 @@
 //! The session runner against the scripted imsg: real threads and pipes, clocks in milliseconds.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use jiff::Timestamp;
 use serde_json::json;
 use tapback_core::attach::Fetcher;
+use tapback_core::cache;
 use tapback_core::config::CacheConfig;
 use tapback_core::imsg::child::{ChildIo, ExitKind, Spawner};
 use tapback_core::log::ProtocolLog;
@@ -795,7 +796,7 @@ fn cached_photo_chat(
     fs::create_dir_all(cached.parent().unwrap()).unwrap();
     fs::write(&cached, CACHED_PHOTO_BYTES).unwrap();
     if let Some(time) = modified {
-        File::open(&cached).unwrap().set_modified(time).unwrap();
+        cache::set_modified(&cached, time).unwrap();
     }
     (run, cached)
 }
@@ -910,7 +911,7 @@ fn prefetches_recent_photos_and_hits_cache_without_converting() {
     drop(run1);
 
     let old = SystemTime::now() - Duration::from_secs(120);
-    File::open(&small_dest).unwrap().set_modified(old).unwrap();
+    cache::set_modified(&small_dest, old).unwrap();
 
     let second_converter = FakeConverter::new();
     let fake2 = ready_fake().reply("messages.history", fixture("history-photos.json"));
@@ -1058,10 +1059,7 @@ fn session_prunes_cache_on_startup() {
     fs::create_dir_all(old_preview.parent().unwrap()).unwrap();
     fs::write(&old_preview, b"stale preview").unwrap();
     let expired = SystemTime::now() - Duration::from_hours(24 * 31);
-    File::open(&old_preview)
-        .unwrap()
-        .set_modified(expired)
-        .unwrap();
+    cache::set_modified(&old_preview, expired).unwrap();
 
     let log_path = dir.path().join("protocol.log");
     let mut opts = options(Arc::new(ready_fake()), dir.path());
@@ -1096,10 +1094,7 @@ fn session_prunes_cache_periodically() {
     fs::create_dir_all(late_preview.parent().unwrap()).unwrap();
     fs::write(&late_preview, b"expired later").unwrap();
     let expired = SystemTime::now() - Duration::from_hours(24 * 31);
-    File::open(&late_preview)
-        .unwrap()
-        .set_modified(expired)
-        .unwrap();
+    cache::set_modified(&late_preview, expired).unwrap();
 
     wait_for_line(
         &log_path,

@@ -1421,8 +1421,8 @@ fn draw_attach_prompt(app: &mut App, frame: &mut Frame, area: Rect) {
         return;
     }
     frame.render_widget(Clear, popup);
-    let title = if popup.width >= 66 {
-        " Attach file (Tab: complete · Ctrl-V: clipboard · Enter: attach) "
+    let title = if popup.width >= 73 {
+        " Attach file (Tab: complete · Ctrl-V/Alt-V: clipboard · Enter: attach) "
     } else {
         " Attach file "
     };
@@ -1472,7 +1472,7 @@ fn draw_attach_prompt(app: &mut App, frame: &mut Frame, area: Rect) {
         frame.render_widget(
             Line::styled(
                 cut(
-                    "Tab: complete · Ctrl-V: clipboard image · Esc: cancel",
+                    "Tab: complete · Ctrl-V/Alt-V: paste image · Esc: cancel",
                     width,
                 ),
                 HINT,
@@ -4911,6 +4911,38 @@ mod tests {
         for (w, h) in [(12, 6), (4, 4)] {
             draw(&mut app, w, h);
         }
+
+        // Footer advertises both Ctrl-V and Alt-V without truncating even at 80 columns.
+        app.attach_prompt.candidates.clear();
+        app.attach_prompt.error = None;
+        let term = draw(&mut app, 80, 24);
+        let footer_lines = screen(&term).join("\n");
+        assert!(
+            footer_lines.contains("Tab: complete · Ctrl-V/Alt-V: paste image · Esc: cancel"),
+            "{footer_lines}"
+        );
+
+        // Width 96 gives popup.width == 72, which is one cell shy of the 71-cell wide title plus
+        // two border corners, so it falls back to the short title without clipping.
+        let narrow_wide_term = draw(&mut app, 96, 24);
+        let narrow_wide_lines = screen(&narrow_wide_term).join("\n");
+        assert!(
+            narrow_wide_lines.contains(" Attach file "),
+            "{narrow_wide_lines}"
+        );
+        assert!(
+            !narrow_wide_lines.contains("Attach file (Tab:"),
+            "{narrow_wide_lines}"
+        );
+
+        // Wide terminals also render the full border title including Ctrl-V/Alt-V.
+        let wide_term = draw(&mut app, 104, 24);
+        let wide_lines = screen(&wide_term).join("\n");
+        assert!(
+            wide_lines
+                .contains("Attach file (Tab: complete · Ctrl-V/Alt-V: clipboard · Enter: attach)"),
+            "{wide_lines}"
+        );
     }
 
     #[test]

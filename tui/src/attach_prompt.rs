@@ -41,11 +41,13 @@ pub fn normalize_path_input(raw: &str, home: Option<&Path>) -> PathBuf {
     };
     let decoded = if let Some(rest) = unquoted.strip_prefix("file://") {
         let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-        percent_decode(path_part)
+        let decoded = percent_decode(path_part);
+        strip_windows_uri_drive_slash(&decoded)
     } else {
         unquoted
     };
     let literal = expand_tilde(&decoded, home);
+    #[cfg(not(windows))]
     if !literal.exists() && decoded.contains('\\') {
         let unescaped = expand_tilde(&unescape_shell_path(&decoded), home);
         if unescaped.exists() {
@@ -56,17 +58,48 @@ pub fn normalize_path_input(raw: &str, home: Option<&Path>) -> PathBuf {
 }
 
 /// Completes `input` against entries in its directory, returning the longest common prefix
-/// (appending `/` for directories) and up to [`MAX_COMPLETIONS`] sorted candidate display names.
+/// (appending `/`, or `\` on Windows unless `/` was typed, for directories) and up to
+/// [`MAX_COMPLETIONS`] sorted candidate display names.
 #[must_use]
 pub fn complete_path(input: &str, home: Option<&Path>) -> CompletionResult {
+    complete_path_with(input, home, cfg!(windows))
+}
+
+fn complete_path_with(input: &str, home: Option<&Path>, windows_paths: bool) -> CompletionResult {
     let trimmed = input.trim_start();
+    let default_sep = if windows_paths { '\\' } else { '/' };
     if trimmed == "~" && home.is_some() {
         return CompletionResult {
-            completed: "~/".to_owned(),
+            completed: format!("~{default_sep}"),
             candidates: Vec::new(),
         };
     }
-    let (display_dir, file_prefix, fs_dir) = match trimmed.rfind('/') {
+    let (display_dir, file_prefix, fs_dir, dir_sep) =
+        split_completion_target(trimmed, home, windows_paths);
+    let Ok(entries) = fs::read_dir(&fs_dir) else {
+        return CompletionResult {
+            completed: trimmed.to_owned(),
+            candidates: Vec::new(),
+        };
+    };
+    let items = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_str().map(str::to_owned)?;
+        Some((name, entry.path().is_dir()))
+    });
+    finish_completion(display_dir, file_prefix, dir_sep, trimmed, items)
+}
+
+fn split_completion_target<'a>(
+    trimmed: &'a str,
+    home: Option<&Path>,
+    windows_paths: bool,
+) -> (&'a str, &'a str, PathBuf, char) {
+    let last_sep = if windows_paths {
+        trimmed.rfind(['/', '\\'])
+    } else {
+        trimmed.rfind('/')
+    };
+    let (display_dir, file_prefix, fs_dir) = match last_sep {
         Some(slash) => {
             let dir_part = &trimmed[..=slash];
             let prefix = &trimmed[slash + 1..];
@@ -74,18 +107,24 @@ pub fn complete_path(input: &str, home: Option<&Path>) -> CompletionResult {
         }
         None => ("", trimmed, PathBuf::from(".")),
     };
-    let Ok(entries) = fs::read_dir(&fs_dir) else {
-        return CompletionResult {
-            completed: trimmed.to_owned(),
-            candidates: Vec::new(),
-        };
+    let dir_sep = if windows_paths && !display_dir.ends_with('/') {
+        '\\'
+    } else {
+        '/'
     };
+    (display_dir, file_prefix, fs_dir, dir_sep)
+}
+
+fn finish_completion(
+    display_dir: &str,
+    file_prefix: &str,
+    dir_sep: char,
+    trimmed: &str,
+    entries: impl Iterator<Item = (String, bool)>,
+) -> CompletionResult {
     let show_hidden = file_prefix.starts_with('.');
     let mut matches: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
+    for (name, is_dir) in entries {
         if !show_hidden && name.starts_with('.') {
             continue;
         }
@@ -93,8 +132,8 @@ pub fn complete_path(input: &str, home: Option<&Path>) -> CompletionResult {
             continue;
         }
         let mut label = name;
-        if entry.path().is_dir() {
-            label.push('/');
+        if is_dir {
+            label.push(dir_sep);
         }
         matches.push(label);
     }
@@ -139,11 +178,25 @@ pub fn inspect_attachment(path: &Path) -> Result<StagedAttachment, String> {
     })
 }
 
+fn strip_windows_uri_drive_slash(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        path[1..].to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
 fn expand_tilde(text: &str, home: Option<&Path>) -> PathBuf {
     if text == "~" {
         return home.map_or_else(|| PathBuf::from(text), Path::to_path_buf);
     }
-    if let Some(rest) = text.strip_prefix("~/") {
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix(r"~\")) {
         return home.map_or_else(|| PathBuf::from(text), |h| h.join(rest));
     }
     PathBuf::from(text)
@@ -177,6 +230,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+#[cfg(not(windows))]
 fn unescape_shell_path(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -251,6 +305,14 @@ mod tests {
             PathBuf::from("/tmp/my photo.png")
         );
         assert_eq!(
+            normalize_path_input(r"file:///C:\Users\me\shot.png", Some(home)),
+            PathBuf::from(r"C:\Users\me\shot.png")
+        );
+        assert_eq!(
+            normalize_path_input("file:///C:%5CUsers%5Cme%5Cmy%20shot.png", Some(home)),
+            PathBuf::from(r"C:\Users\me\my shot.png")
+        );
+        assert_eq!(
             normalize_path_input("file:///tmp/my%20photo.png", Some(home)),
             PathBuf::from("/tmp/my photo.png")
         );
@@ -264,17 +326,57 @@ mod tests {
         );
         assert_eq!(normalize_path_input("~", Some(home)), PathBuf::from(home));
 
-        let dir = tempfile::tempdir().unwrap();
-        let spaced = dir.path().join("my photo.png");
-        fs::write(&spaced, b"x").unwrap();
-        let escaped_input = format!("{}/my\\ photo.png", dir.path().display());
-        assert_eq!(normalize_path_input(&escaped_input, Some(home)), spaced);
+        #[cfg(not(windows))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let spaced = dir.path().join("my photo.png");
+            fs::write(&spaced, b"x").unwrap();
+            let escaped_input = format!("{}/my\\ photo.png", dir.path().display());
+            assert_eq!(normalize_path_input(&escaped_input, Some(home)), spaced);
 
-        // Literal backslash in filename is preserved when the literal file exists on disk.
-        let literal = dir.path().join(r"keep\ space.png");
-        fs::write(&literal, b"y").unwrap();
-        let literal_input = literal.to_string_lossy().into_owned();
-        assert_eq!(normalize_path_input(&literal_input, Some(home)), literal);
+            // Literal backslash in filename is preserved when the literal file exists on disk.
+            let literal = dir.path().join(r"keep\ space.png");
+            fs::write(&literal, b"y").unwrap();
+            let literal_input = literal.to_string_lossy().into_owned();
+            assert_eq!(normalize_path_input(&literal_input, Some(home)), literal);
+        }
+    }
+
+    #[test]
+    fn normalize_path_handles_windows_file_uris_and_tilde_backslash() {
+        let home = Path::new("/home/test");
+        assert_eq!(
+            normalize_path_input("file:///C:/Users/me/my%20photo.png", Some(home)),
+            PathBuf::from("C:/Users/me/my photo.png")
+        );
+        assert_eq!(
+            normalize_path_input("file://localhost/D:/Docs/a%281%29.pdf", Some(home)),
+            PathBuf::from("D:/Docs/a(1).pdf")
+        );
+        assert_eq!(
+            normalize_path_input("file:///c%3A/Users/me/shot.png", Some(home)),
+            PathBuf::from("c:/Users/me/shot.png")
+        );
+        assert_eq!(
+            normalize_path_input(r"file:///C:\Users\me\shot.png", Some(home)),
+            PathBuf::from(r"C:\Users\me\shot.png")
+        );
+        assert_eq!(
+            normalize_path_input("file:///C:%5CUsers%5Cme%5Cmy%20shot.png", Some(home)),
+            PathBuf::from(r"C:\Users\me\my shot.png")
+        );
+        assert_eq!(
+            normalize_path_input("file:///tmp/my%20photo.png", Some(home)),
+            PathBuf::from("/tmp/my photo.png")
+        );
+        assert_eq!(
+            normalize_path_input("file:///1:/not-a-drive.png", Some(home)),
+            PathBuf::from("/1:/not-a-drive.png")
+        );
+        assert_eq!(
+            normalize_path_input(r"~\Pictures\a.jpg", Some(home)),
+            home.join(r"Pictures\a.jpg")
+        );
     }
 
     #[test]
@@ -305,9 +407,99 @@ mod tests {
         let res = complete_path(&dot, None);
         assert_eq!(res.candidates, [".hidden"]);
 
-        // Bare "~" completes to "~/".
+        // Bare "~" completes to "~/" on Unix and "~\" on Windows.
         let tilde = complete_path("~", Some(Path::new("/home/test")));
-        assert_eq!(tilde.completed, "~/");
+        let expected_tilde = if cfg!(windows) { r"~\" } else { "~/" };
+        assert_eq!(tilde.completed, expected_tilde);
+    }
+
+    #[test]
+    fn complete_path_handles_windows_separators() {
+        let home = Path::new("/home/test");
+
+        // Bare "~" on Windows completes to "~\".
+        let tilde = complete_path_with("~", Some(home), true);
+        assert_eq!(tilde.completed, r"~\");
+
+        // Splitting on Windows accepts both '\' and '/' and defaults dir_sep to '\' unless '/' typed.
+        assert_eq!(
+            split_completion_target(r"C:\Users\me\al", Some(home), true),
+            (r"C:\Users\me\", "al", PathBuf::from(r"C:\Users\me\"), '\\',)
+        );
+        assert_eq!(
+            split_completion_target("C:/Users/me/al", Some(home), true),
+            ("C:/Users/me/", "al", PathBuf::from("C:/Users/me/"), '/')
+        );
+        assert_eq!(
+            split_completion_target(r"~\a", Some(home), true),
+            (r"~\", "a", home.join(""), '\\')
+        );
+        assert_eq!(
+            split_completion_target("ass", Some(home), true),
+            ("", "ass", PathBuf::from("."), '\\')
+        );
+        assert_eq!(
+            split_completion_target("ass", Some(home), false),
+            ("", "ass", PathBuf::from("."), '/')
+        );
+
+        // Completion formatting uses '\' for directories when Windows backslash paths are used,
+        // and preserves '/' when the input directory used '/'.
+        let entries = [
+            ("alpha.png".to_owned(), false),
+            ("alpine.jpg".to_owned(), false),
+            ("assets".to_owned(), true),
+        ];
+        let backslash_res = finish_completion(
+            r"C:\Users\me\",
+            "a",
+            '\\',
+            r"C:\Users\me\a",
+            entries.iter().cloned(),
+        );
+        assert_eq!(backslash_res.completed, r"C:\Users\me\a");
+        assert_eq!(
+            backslash_res.candidates,
+            ["alpha.png", "alpine.jpg", r"assets\"]
+        );
+
+        let dir_only = finish_completion(
+            r"C:\Users\me\",
+            "ass",
+            '\\',
+            r"C:\Users\me\ass",
+            entries.iter().cloned(),
+        );
+        assert_eq!(dir_only.completed, r"C:\Users\me\assets\");
+        assert_eq!(dir_only.candidates, [r"assets\"]);
+
+        // Preserves '/' if typed, even when windows_paths is true.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("alpha.png"), b"a").unwrap();
+        fs::create_dir(dir.path().join("assets")).unwrap();
+        let fwd_prefix = format!("{}/ass", dir.path().display());
+        let fwd_res = complete_path_with(&fwd_prefix, None, true);
+        assert_eq!(
+            fwd_res.completed,
+            format!("{}/assets/", dir.path().display())
+        );
+        assert_eq!(fwd_res.candidates, ["assets/"]);
+
+        #[cfg(windows)]
+        {
+            let win_prefix = format!(r"{}\a", dir.path().display());
+            let win_res = complete_path(&win_prefix, None);
+            assert_eq!(win_res.completed, win_prefix);
+            assert_eq!(win_res.candidates, ["alpha.png", r"assets\"]);
+
+            let win_dir = format!(r"{}\ass", dir.path().display());
+            let win_dir_res = complete_path(&win_dir, None);
+            assert_eq!(
+                win_dir_res.completed,
+                format!(r"{}\assets\", dir.path().display())
+            );
+            assert_eq!(win_dir_res.candidates, [r"assets\"]);
+        }
     }
 
     #[test]

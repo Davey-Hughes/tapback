@@ -1,8 +1,8 @@
 name: CI
 
-# The GitHub half of a two-forge CI: the forge's runners are Linux only, so the macOS leg runs here,
-# on the push mirror. The forge pushes every branch, so a pull request's branch runs here as a
-# `push` event; nothing opens pull requests on GitHub. It is not a merge gate:
+# The GitHub half of a two-forge CI: the forge's runners are Linux only, so the macOS and Windows
+# legs run here, on the push mirror. The forge pushes every branch, so a pull request's branch runs
+# here as a `push` event; nothing opens pull requests on GitHub. It is not a merge gate:
 # .forgejo/workflows/ci.yml says why, and how to check this run before merging.
 on:
   push:
@@ -28,10 +28,40 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
+  windows:
+    name: windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      # The toolchain rust-toolchain.toml names, with its components.
+      - run: rustup toolchain install
+      - run: rustc --version
+      # Built-in Windows OpenSSH rejects unsupported -o options with a non-zero exit; verify
+      # tapback's non-interactive SSH flags parse cleanly on the native Windows client.
+      - name: Check built-in OpenSSH flags
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $builtin = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
+          $ssh = if (Test-Path -LiteralPath $builtin) { $builtin } else { (Get-Command ssh -ErrorAction Stop).Source }
+          Write-Host "Using OpenSSH: $ssh"
+          & $ssh -G -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 '--' synthetic.example.com | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Quote '--' in pwsh so PowerShell's parser does not swallow it before cargo receives `-D warnings`.
+      - run: cargo clippy --locked --all-targets '--' -D warnings
+      - run: cargo test --locked
+      # Static-CRT release build keeps tapback.exe self-contained without redistributable MSVC DLLs.
+      - run: cargo build --locked --release -p tapback
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+
   # The Qt app (gui/qt/): bindings generated from ffi/, QML lint, CMake/Ninja build, and offscreen
   # CTest on Debug; Release builds all targets with optimisation to catch warnings Debug misses.
-  # Like `macos`, this job runs on GitHub and does not gate Forgejo PRs, so inspect both legs
-  # before merging.
+  # Like `macos` and `windows`, this job runs on GitHub and does not gate Forgejo PRs, so inspect
+  # these runs before merging.
   gui-macos:
     name: gui-macos (${{ matrix.build }})
     runs-on: macos-latest

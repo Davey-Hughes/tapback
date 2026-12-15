@@ -413,14 +413,29 @@ fn imsg_location(mode: &Mode) -> String {
 /// directories of `path_var`, a `PATH` value. Relative directories in it are skipped: they
 /// name wherever tapback was started, and would run whatever `imsg` sits there.
 fn find_program(path_var: Option<&OsStr>, program: &str) -> Option<PathBuf> {
+    find_program_with(path_var, program, cfg!(windows))
+}
+
+fn find_program_with(path_var: Option<&OsStr>, program: &str, is_windows: bool) -> Option<PathBuf> {
     let program = Path::new(program);
     if program.is_absolute() {
-        return runnable(program).then(|| program.to_owned());
+        return program_candidates(program, is_windows)
+            .into_iter()
+            .find(|candidate| runnable(candidate));
     }
+    let names = program_candidates(program, is_windows);
     std::env::split_paths(path_var?)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| runnable(candidate))
+}
+
+fn program_candidates(program: &Path, is_windows: bool) -> Vec<PathBuf> {
+    let mut candidates = vec![program.to_path_buf()];
+    if is_windows && program.extension().is_none() && program.file_name().is_some() {
+        candidates.push(program.with_extension("exe"));
+    }
+    candidates
 }
 
 /// A file the user may run: on unix, one with an execute bit set.
@@ -1470,6 +1485,49 @@ mod tests {
         assert_eq!(
             find_program(Some(&path), not_runnable.to_str().unwrap()),
             None
+        );
+    }
+
+    #[test]
+    fn find_program_windows_falls_back_to_exe_when_extension_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let ssh_exe = bin.join("ssh.exe");
+        fs::write(&ssh_exe, b"synthetic").unwrap();
+        let cmd_exe = bin.join("tool.cmd.exe");
+        fs::write(&cmd_exe, b"synthetic").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&ssh_exe, &cmd_exe] {
+                fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(
+            find_program_with(Some(&path), "ssh", true),
+            Some(ssh_exe.clone())
+        );
+        assert_eq!(find_program_with(Some(&path), "ssh", false), None);
+
+        let abs_without_ext = bin.join("ssh");
+        assert_eq!(
+            find_program_with(None, abs_without_ext.to_str().unwrap(), true),
+            Some(ssh_exe.clone())
+        );
+        assert_eq!(
+            find_program_with(None, abs_without_ext.to_str().unwrap(), false),
+            None
+        );
+
+        // Explicit extension is not rewritten to .exe.
+        assert_eq!(find_program_with(Some(&path), "tool.cmd", true), None);
+        assert_eq!(
+            find_program_with(Some(&path), "ssh.exe", true),
+            Some(ssh_exe)
         );
     }
 
