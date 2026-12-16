@@ -36,10 +36,10 @@ env:
 # it pulled last; an exact tag cannot go stale, and with it matching the file rustup has nothing to
 # download. Should they ever differ, the file wins: rustup honours it inside the image too.
 #
-# Branch protection on main requires `CI / rust (pull_request)` and `CI / scripts (pull_request)`
-# by those exact names, with pr-title's check, so renaming either job holds up every pull request.
-# Neither job carries an `if:`: Forgejo reports a skipped job as success, so a required job that
-# can skip would gate on nothing.
+# Branch protection on main requires `CI / rust (pull_request)`, `CI / gui (pull_request)` and
+# `CI / scripts (pull_request)` by those exact names, with pr-title's check, so renaming any of
+# these jobs holds up every pull request. None of them carries an `if:`: Forgejo reports a skipped
+# job as success, so a required job that can skip would gate on nothing.
 
 jobs:
   # scripts/check-all.sh runs these same steps locally: change it with this job.
