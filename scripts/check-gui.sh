@@ -28,9 +28,9 @@ run() { echo; echo "==> $*"; "$@"; }
 # installs. The bindgen has no --version, so the installed one's tag comes from cargo's list of its
 # install root. gui/qt/CMakeLists.txt finds the copy there, and regenerates the bindings when a
 # newer copy is installed, so a reused build directory keeps none from an older copy. Each must
-# come out as exactly one value, and both CI files must agree on the tag.
+# come out as exactly one value, and both Forgejo CI files must agree on the tag.
 ci=.forgejo/workflows/ci.yml
-gh_ci=.github/workflows/ci.yml
+macos_ci=.forgejo/workflows/macos.yml
 floor=$(sed -n 's/^ *cpp_floor=\([0-9][0-9]*\)$/\1/p' "$ci")
 [[ $floor =~ ^[0-9]+$ ]] || {
   echo "error: no single \`cpp_floor=N\` line in $ci to read the floor from" >&2
@@ -41,13 +41,13 @@ tag=$(sed -n 's#.*cargo install uniffi-bindgen-cpp .* --tag \([^ ]*\) .*#\1#p' "
   echo "error: no single \`cargo install uniffi-bindgen-cpp\` line in $ci to read the tag from" >&2
   exit 1
 }
-gh_tag=$(sed -n 's#.*cargo install uniffi-bindgen-cpp .* --tag \([^ ]*\) .*#\1#p' "$gh_ci")
-[[ $gh_tag =~ ^v[0-9.]+\+v[0-9.]+$ ]] || {
-  echo "error: no single \`cargo install uniffi-bindgen-cpp\` line in $gh_ci to read the tag from" >&2
+macos_tag=$(sed -n 's#.*cargo install uniffi-bindgen-cpp .* --tag \([^ ]*\) .*#\1#p' "$macos_ci")
+[[ $macos_tag =~ ^v[0-9.]+\+v[0-9.]+$ ]] || {
+  echo "error: no single \`cargo install uniffi-bindgen-cpp\` line in $macos_ci to read the tag from" >&2
   exit 1
 }
-if [ "$gh_tag" != "$tag" ]; then
-  echo "error: uniffi-bindgen-cpp tag mismatch: $ci has $tag, $gh_ci has $gh_tag" >&2
+if [ "$macos_tag" != "$tag" ]; then
+  echo "error: uniffi-bindgen-cpp tag mismatch: $ci has $tag, $macos_ci has $macos_tag" >&2
   exit 1
 fi
 # Checked before the slow steps, as it is needed only after them.

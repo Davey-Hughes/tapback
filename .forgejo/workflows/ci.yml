@@ -15,10 +15,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# This file is the Forgejo half of a two-forge CI, and the half that gates. The forge's runners are
-# Linux only, so .github/workflows/ci.yml runs the macOS leg on the GitHub push mirror. The mirror
-# pushes every branch, so that leg runs on a pull request's branch shortly after each push, but its
-# result never reaches the Forgejo pull request and cannot stop a merge. Before merging, look:
+# This file holds the Linux gating jobs on Forgejo. The non-blocking macOS jobs run on the Forgejo
+# host runner in .forgejo/workflows/macos.yml (kept outside branch protection so an offline or slow
+# host runner cannot block merges), and only the Windows leg runs on the GitHub push mirror in
+# .github/workflows/ci.yml. The mirror pushes every branch, so that leg runs on a pull request's
+# branch shortly after each push, but its result never reaches the Forgejo pull request and cannot
+# stop a merge. Before merging, look:
 #
 #   gh run list -R Davey-Hughes/tapback --branch <branch>
 #
@@ -186,8 +188,8 @@ jobs:
 
       # The bindgen, outside the workspace: as a member, every clippy run would compile it. Its
       # tag names the uniffi it is built against, which the root Cargo.toml pins: the two move
-      # together, and the same line is in .github/workflows/ci.yml. scripts/check-gui.sh reads the
-      # tag out of this line, so it stays the one such line in this file.
+      # together, and the same tag is installed in .forgejo/workflows/macos.yml. scripts/check-gui.sh
+      # reads the tag out of this line, so it stays the one such line in this file.
       - name: Install uniffi-bindgen-cpp
         run: cargo install uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0 --locked
 

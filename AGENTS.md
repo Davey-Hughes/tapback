@@ -20,19 +20,21 @@ Mac, locally or over SSH. This file is for working on the code.
   well when a change touches `gui/` or any Rust, since the bindings build on `core`. The
   README's Development section lists what each script needs installed.
 - In `.forgejo/workflows/`, `ci.yml` (`rust`, `gui`, `scripts`) and `pr-title.yml` (the squash
-  subject's width) run on every PR. `merge-message.yml` checks after a merge that each commit on
-  main is its PR's title and description as the forge wraps them. `advisories.yml` runs
-  `cargo deny` and is not required; run it locally with `cargo deny --locked check advisories`.
+  subject's width) run on every PR. `macos.yml` (`rust`, `gui`) runs on the Forgejo macOS runner
+  and is not required, so it does not block merges. `merge-message.yml` checks after a merge that
+  each commit on main is its PR's title and description as the forge wraps them. `advisories.yml`
+  runs `cargo deny` and is not required; run it locally with `cargo deny --locked check advisories`.
 - Branch protection requires `rust`, `gui`, `scripts` and the pr-title check by name, so
   renaming one of those jobs holds up every PR.
-- The macOS legs (`macos`, `gui-macos` in `.github/workflows/ci.yml`) run on the GitHub push
-  mirror and never report to the forge's PR, so they cannot block a merge. Before merging, check
-  the branch's runs at https://github.com/Davey-Hughes/tapback/actions.
+- The Windows leg (`windows` in `.github/workflows/ci.yml`) runs on the GitHub push mirror and
+  never reports to the forge's PR, so it cannot block a merge. Before merging, check the branch's
+  runs at https://github.com/Davey-Hughes/tapback/actions.
 - These move together: a `ci.yml` job and the script that mirrors it; `rust-toolchain.toml`'s
   channel and the `rust:` image tag in `ci.yml`; the `uniffi` pin in the root `Cargo.toml` and
-  the `uniffi-bindgen-cpp` tag in both CI files, the README and `gui/qt/CMakeLists.txt`; the
-  node image tag in the three Forgejo workflows that use it. The scripts read the coverage floors
-  (`floor=`, `cpp_floor=`) and tool versions out of `ci.yml`, so each stays one line of its kind.
+  the `uniffi-bindgen-cpp` tag in `.forgejo/workflows/ci.yml`, `.forgejo/workflows/macos.yml`,
+  the README and `gui/qt/CMakeLists.txt`; the node image tag in the three Forgejo workflows that
+  use it. The scripts read the coverage floors (`floor=`, `cpp_floor=`) and tool versions out of
+  `ci.yml` (and the bindgen tag out of `macos.yml`), so each stays one line of its kind.
 
 ## Code
 

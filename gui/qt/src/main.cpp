@@ -8,6 +8,7 @@
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
+#include <QQuickStyle>
 #include <QVariant>
 
 #include <cstdio>
@@ -20,6 +21,12 @@ int main(int argc, char *argv[]) {
     QCoreApplication::setOrganizationName(QStringLiteral("tapback"));
     QCoreApplication::setApplicationName(QStringLiteral("tapback-qt"));
     QCoreApplication::setApplicationVersion(QStringLiteral(TAPBACK_QT_VERSION));
+
+    // Use a non-native Qt Quick Controls style unless overridden: tapback-qt customizes control
+    // backgrounds and contentItems, which the native macOS style rejects with runtime warnings.
+    if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
+        QQuickStyle::setStyle(QStringLiteral("Fusion"));
+    }
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("iMessage client, on the Mac or over ssh"));

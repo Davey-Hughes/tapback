@@ -29,6 +29,7 @@
 #include <QPointingDevice>
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
+#include <QQuickStyle>
 #include <QQuickWindow>
 #include <QScopeGuard>
 #include <QSettings>
@@ -626,6 +627,11 @@ class WindowTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void initTestCase() {
+        QQuickStyle::setStyle(QStringLiteral("Fusion"));
+        QCOMPARE(QQuickStyle::name(), QStringLiteral("Fusion"));
+    }
+
     void loadsChatsFiltersKnownAndOpensConversation() {
         WindowSession session;
         QVERIFY(session.open(localOptions()));
@@ -2204,9 +2210,9 @@ private slots:
         QVERIFY(session.openPort(std::move(port)));
 
         constexpr qint64 baseMs = 1797076800000LL;
-        auto makeMsg = [baseMs](int id, bool fromMe, qint64 offsetSec, const std::string &text,
-                                std::vector<tapback_ffi::ReactionCount> reactions = {},
-                                std::vector<tapback_ffi::AttachmentView> attachments = {}) {
+        auto makeMsg = [](int id, bool fromMe, qint64 offsetSec, const std::string &text,
+                          std::vector<tapback_ffi::ReactionCount> reactions = {},
+                          std::vector<tapback_ffi::AttachmentView> attachments = {}) {
             return tapback_ffi::MessageView{
                 .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{id}},
                 .from_me = fromMe,

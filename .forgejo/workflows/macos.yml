@@ -1,0 +1,179 @@
+name: macOS
+
+# Non-blocking macOS verification on the self-hosted `macos:host` runner. It stays in its own
+# workflow outside branch protection so an offline or slow host runner cannot block merges while
+# Linux gating runs in .forgejo/workflows/ci.yml.
+#
+# Formatting (`cargo fmt`), doctests, `cargo doc`, coverage floors, `clang-format`, and Release
+# builds are skipped here because the Linux jobs in .forgejo/workflows/ci.yml already enforce them.
+# This workflow never mutates Homebrew (it only checks installed formulas) and passes the token
+# directly to `git fetch` so `FORGEJO_TOKEN` is never persisted in `.git/config`.
+#
+# The single `cargo install uniffi-bindgen-cpp` line below stays in lockstep with
+# .forgejo/workflows/ci.yml and scripts/check-gui.sh (which extracts its `--tag` value).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust
+    runs-on: macos
+    timeout-minutes: 20
+    steps:
+      - name: Setup PATH
+        run: |
+          for d in "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+            if [ -d "$d" ]; then
+              printf '%s\n' "$d" >> "$GITHUB_PATH"
+            fi
+          done
+
+      - name: Checkout
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          set -eu
+          host="${FORGEJO_SERVER_URL#http://}"
+          host="${host#https://}"
+          host="${host%/}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          url="${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git init -q .
+          git remote remove origin 2>/dev/null || true
+          git fetch -q --depth 1 "$url" "$FORGEJO_REF"
+          git checkout -q --force FETCH_HEAD
+          git clean -q -ffdx
+
+      - name: Install Rust
+        run: |
+          set -eu
+          command -v rustup >/dev/null || {
+            echo "error: rustup not found on PATH" >&2
+            exit 1
+          }
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          : "${channel:?no channel line in rust-toolchain.toml}"
+          rustup toolchain install
+          case "$(rustc --version)" in
+            "rustc $channel "*) ;;
+            *)
+              echo "error: expected rustc $channel from rustup, got $(rustc --version) ($(command -v rustc))" >&2
+              exit 1
+              ;;
+          esac
+          rustc --version
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+  gui:
+    name: gui
+    needs: rust
+    runs-on: macos
+    timeout-minutes: 25
+    steps:
+      - name: Setup PATH
+        run: |
+          for d in "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+            if [ -d "$d" ]; then
+              printf '%s\n' "$d" >> "$GITHUB_PATH"
+            fi
+          done
+
+      - name: Checkout
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          set -eu
+          host="${FORGEJO_SERVER_URL#http://}"
+          host="${host#https://}"
+          host="${host%/}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          url="${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git init -q .
+          git remote remove origin 2>/dev/null || true
+          git fetch -q --depth 1 "$url" "$FORGEJO_REF"
+          git checkout -q --force FETCH_HEAD
+          git clean -q -ffdx
+
+      - name: Install Rust
+        run: |
+          set -eu
+          command -v rustup >/dev/null || {
+            echo "error: rustup not found on PATH" >&2
+            exit 1
+          }
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          : "${channel:?no channel line in rust-toolchain.toml}"
+          rustup toolchain install
+          case "$(rustc --version)" in
+            "rustc $channel "*) ;;
+            *)
+              echo "error: expected rustc $channel from rustup, got $(rustc --version) ($(command -v rustc))" >&2
+              exit 1
+              ;;
+          esac
+          rustc --version
+
+      - name: Check macOS build tools
+        run: |
+          set -eu
+          missing=0
+          for cmd in brew cmake ninja; do
+            command -v "$cmd" >/dev/null 2>&1 || {
+              echo "error: $cmd not found on PATH" >&2
+              missing=1
+            }
+          done
+          if command -v brew >/dev/null 2>&1; then
+            prefix=$(brew --prefix)
+            for formula in qtbase qtdeclarative corrosion; do
+              if [ ! -d "$prefix/opt/$formula" ]; then
+                echo "error: missing Homebrew formula $formula (expected $prefix/opt/$formula)" >&2
+                missing=1
+              fi
+            done
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "error: install macOS GUI dependencies with: brew install qtbase qtdeclarative corrosion ninja cmake" >&2
+            exit 1
+          fi
+
+      - name: Install uniffi-bindgen-cpp
+        run: |
+          set -eu
+          want=$(sed -n 's#.*--git https://github\.com/NordSecurity/uniffi-bindgen-cpp --tag \([^ ]*\) .*#\1#p' .forgejo/workflows/macos.yml)
+          : "${want:?no single uniffi-bindgen-cpp tag in .forgejo/workflows/macos.yml}"
+          installed=$(cargo install --list)
+          have=$(printf '%s\n' "$installed" | sed -n 's|^uniffi-bindgen-cpp .*[?&]tag=\([^#&]*\)#.*|\1|p')
+          if [ "$have" != "$want" ]; then
+            cargo install uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0 --locked --force
+          fi
+
+      - name: Configure
+        run: cmake -S gui/qt -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+
+      - name: qmllint
+        run: cmake --build build --target all_qmllint
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error

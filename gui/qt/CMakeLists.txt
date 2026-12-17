@@ -47,7 +47,7 @@ endif()
 
 find_package(Corrosion REQUIRED)
 find_package(Threads REQUIRED)
-find_package(Qt6 6.12 REQUIRED COMPONENTS Quick Test)
+find_package(Qt6 6.12 REQUIRED COMPONENTS Quick QuickControls2 Test)
 
 qt_standard_project_setup(REQUIRES 6.12)
 
@@ -190,7 +190,7 @@ qt_add_qml_module(tapback_window
         qml/SmoothWheelHandler.qml
 )
 target_include_directories(tapback_window PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(tapback_window PUBLIC tapback_bindings Qt6::Quick)
+target_link_libraries(tapback_window PUBLIC tapback_bindings Qt6::Quick Qt6::QuickControls2)
 tapback_warnings(tapback_window)
 
 qt_add_executable(tapback-qt src/main.cpp)
