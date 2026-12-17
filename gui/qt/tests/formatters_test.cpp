@@ -1,6 +1,7 @@
 #include "formatters.h"
 #include "offscreen_main.h"
 
+#include <QColor>
 #include <QDate>
 #include <QDateTime>
 #include <QTest>
@@ -265,6 +266,70 @@ private slots:
                      tapback_ffi::AttachmentState{
                          tapback_ffi::AttachmentState::kFailed{"permission denied\ncheck disk"}}),
                  QStringLiteral("photo.jpg : permission denied check disk"));
+    }
+
+    void formatsAvatarInitials() {
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("Alex Example")),
+                 QStringLiteral("AE"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("Weekend plans")),
+                 QStringLiteral("WP"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("Sam")), QStringLiteral("S"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("sam@example.com")),
+                 QStringLiteral("S"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("alex.smith@example.com")),
+                 QStringLiteral("AS"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("+15555550101")), QStringLiteral("#"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("   ")), QStringLiteral("?"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("---")), QStringLiteral("?"));
+        QCOMPARE(tapback::fmt::avatarInitials(QString()), QStringLiteral("?"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("🎉 Party")), QStringLiteral("P"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("🎉")), QStringLiteral("?"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("E\u0301lodie")), QStringLiteral("E"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("E\u0301lodie D\u0301upont")),
+                 QStringLiteral("ED"));
+        QCOMPARE(tapback::fmt::avatarInitials(QStringLiteral("\u0301")), QStringLiteral("?"));
+    }
+
+    void derivesDeterministicAvatarColors() {
+        const QString firstGuid = QStringLiteral("iMessage;-;+15555550101");
+        const QColor first = tapback::fmt::avatarColor(firstGuid);
+        QVERIFY(first.isValid());
+        QCOMPARE(first.alpha(), 255);
+        QCOMPARE(tapback::fmt::avatarColor(firstGuid), first);
+        QVERIFY(first.lightnessF() >= 0.35f && first.lightnessF() <= 0.55f);
+
+        std::vector<QColor> palette;
+        for (int i = 0; i < 12; ++i) {
+            const QColor c =
+                tapback::fmt::avatarColor(QStringLiteral("chat-%1@example.com").arg(i));
+            QVERIFY(c.isValid());
+            QCOMPARE(c.alpha(), 255);
+            QVERIFY(c.lightnessF() >= 0.35f && c.lightnessF() <= 0.55f);
+            if (std::find(palette.begin(), palette.end(), c) == palette.end()) {
+                palette.push_back(c);
+            }
+        }
+        QVERIFY(palette.size() >= 2);
+    }
+
+    void formatsTimeHeadersAcrossRanges() {
+        const QDateTime now(QDate(2026, 12, 12), QTime(15, 30), QTimeZone::utc());
+        const QDateTime now2025(QDate(2025, 12, 12), QTime(15, 30), QTimeZone::utc());
+
+        QCOMPARE(tapback::fmt::formatTimeHeader(utcMs(2026, 12, 12, 13, 14), true, now),
+                 QStringLiteral("Today 13:14"));
+        QCOMPARE(tapback::fmt::formatTimeHeader(utcMs(2026, 12, 11, 18, 40), true, now),
+                 QStringLiteral("Yesterday 18:40"));
+        QCOMPARE(tapback::fmt::formatTimeHeader(utcMs(2025, 12, 8, 9, 15), true, now2025),
+                 QStringLiteral("Mon, Dec 8 · 09:15"));
+        QCOMPARE(tapback::fmt::formatTimeHeader(utcMs(2026, 12, 8, 9, 15), true, now),
+                 QStringLiteral("Tue, Dec 8 · 09:15"));
+        QCOMPARE(tapback::fmt::formatTimeHeader(utcMs(2025, 12, 8, 9, 15), true, now),
+                 QStringLiteral("Mon, Dec 8, 2025 · 09:15"));
+        QCOMPARE(tapback::fmt::formatTimeHeader(utcMs(2026, 12, 12, 13, 45), false, now),
+                 QStringLiteral("13:45"));
+        QCOMPARE(tapback::fmt::formatTimeHeader(utcMs(2025, 12, 8, 13, 45), false, now),
+                 QStringLiteral("13:45"));
     }
 };
 

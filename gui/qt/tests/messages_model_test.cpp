@@ -100,8 +100,12 @@ private slots:
         QCOMPARE(roles.value(MessagesModel::FromMeRole), QByteArrayLiteral("fromMe"));
         QCOMPARE(roles.value(MessagesModel::SenderRole), QByteArrayLiteral("sender"));
         QCOMPARE(roles.value(MessagesModel::ShowSenderRole), QByteArrayLiteral("showSender"));
-        QCOMPARE(roles.value(MessagesModel::ShowDayHeaderRole), QByteArrayLiteral("showDayHeader"));
-        QCOMPARE(roles.value(MessagesModel::DayHeaderTextRole), QByteArrayLiteral("dayHeaderText"));
+        QCOMPARE(roles.value(MessagesModel::ShowTimeHeaderRole),
+                 QByteArrayLiteral("showTimeHeader"));
+        QCOMPARE(roles.value(MessagesModel::TimeHeaderTextRole),
+                 QByteArrayLiteral("timeHeaderText"));
+        QCOMPARE(roles.value(MessagesModel::IsGroupStartRole), QByteArrayLiteral("isGroupStart"));
+        QCOMPARE(roles.value(MessagesModel::IsGroupEndRole), QByteArrayLiteral("isGroupEnd"));
         QCOMPARE(roles.value(MessagesModel::BodyTextRole), QByteArrayLiteral("bodyText"));
         QCOMPARE(roles.value(MessagesModel::IsUnsentRole), QByteArrayLiteral("isUnsent"));
         QCOMPARE(roles.value(MessagesModel::IsUnsupportedRole), QByteArrayLiteral("isUnsupported"));
@@ -155,23 +159,36 @@ private slots:
         QCOMPARE(model.rowCount(model.index(0, 0)), 0);
         QVERIFY(!model.data(model.index(0, 0), Qt::UserRole + 999).isValid());
 
-        // Row 0: first message -> day header + sender
-        QVERIFY(model.index(0, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(0, 0).data(MessagesModel::DayHeaderTextRole).toString(),
-                 QStringLiteral("Thu, Dec 10"));
+        // Row 0: first message -> time header (with date) + sender + group start
+        QVERIFY(model.index(0, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(0, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 QStringLiteral("Thu, Dec 10 · 10:00"));
         QVERIFY(model.index(0, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(model.index(0, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!model.index(0, 0).data(MessagesModel::IsGroupEndRole).toBool());
         QCOMPARE(model.index(0, 0).data(MessagesModel::SenderRole).toString(),
                  QStringLiteral("Alex Example"));
 
-        // Row 1 & 2: same sender, same day -> collapsed
-        QVERIFY(!model.index(1, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(1, 0).data(MessagesModel::DayHeaderTextRole).toString(), QString());
+        // Row 1: same sender within 5 min -> collapsed, ends cluster before 19m gap
+        QVERIFY(!model.index(1, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(1, 0).data(MessagesModel::TimeHeaderTextRole).toString(), QString());
         QVERIFY(!model.index(1, 0).data(MessagesModel::ShowSenderRole).toBool());
-        QVERIFY(!model.index(2, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(!model.index(1, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(1, 0).data(MessagesModel::IsGroupEndRole).toBool());
+
+        // Row 2: 19-minute gap -> time header + new cluster + showSender true
+        QVERIFY(model.index(2, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(2, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 QStringLiteral("10:20"));
+        QVERIFY(model.index(2, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(model.index(2, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(2, 0).data(MessagesModel::IsGroupEndRole).toBool());
 
         // Row 3: sender changed -> showSender true
-        QVERIFY(!model.index(3, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
+        QVERIFY(!model.index(3, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
         QVERIFY(model.index(3, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(model.index(3, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(3, 0).data(MessagesModel::IsGroupEndRole).toBool());
         QCOMPARE(model.index(3, 0).data(MessagesModel::SenderRole).toString(),
                  QStringLiteral("Sam Example"));
 
@@ -183,16 +200,16 @@ private slots:
         // Row 5: incoming after outgoing -> showSender true
         QVERIFY(model.index(5, 0).data(MessagesModel::ShowSenderRole).toBool());
 
-        // Row 6: same sender across day boundary -> showDayHeader + showSender true
-        QVERIFY(model.index(6, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(6, 0).data(MessagesModel::DayHeaderTextRole).toString(),
-                 QStringLiteral("Yesterday"));
+        // Row 6: same sender across day boundary -> showTimeHeader + showSender true
+        QVERIFY(model.index(6, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(6, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 QStringLiteral("Yesterday 09:00"));
         QVERIFY(model.index(6, 0).data(MessagesModel::ShowSenderRole).toBool());
 
-        // Row 7: incoming without sender name -> showDayHeader true, showSender false
-        QVERIFY(model.index(7, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(7, 0).data(MessagesModel::DayHeaderTextRole).toString(),
-                 QStringLiteral("Today"));
+        // Row 7: incoming without sender name -> showTimeHeader true, showSender false
+        QVERIFY(model.index(7, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(7, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 QStringLiteral("Today 08:00"));
         QVERIFY(!model.index(7, 0).data(MessagesModel::ShowSenderRole).toBool());
 
         // 1:1 chat never shows sender header even with sender set.
@@ -469,9 +486,9 @@ private slots:
                                          utcMs(2026, 12, 12, 10, 5)));
         model.setConversation(makeConversation(5, true, std::move(initial)), now);
 
-        QVERIFY(model.index(0, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(0, 0).data(MessagesModel::DayHeaderTextRole).toString(),
-                 QStringLiteral("Today"));
+        QVERIFY(model.index(0, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(0, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 QStringLiteral("Today 10:00"));
         QVERIFY(model.index(0, 0).data(MessagesModel::ShowSenderRole).toBool());
 
         QSignalSpy rowsInsertedSpy(&model, &QAbstractItemModel::rowsInserted);
@@ -480,15 +497,15 @@ private slots:
         QSignalSpy prependedSpy(&model, &MessagesModel::prependedRows);
         QSignalSpy countSpy(&model, &MessagesModel::countChanged);
 
-        // Prepend two older messages: 101 (Yesterday, Alex) and 102 (Today, Alex).
-        // Boundary row 103 (now index 2) merges into both Today and Alex's sender run.
+        // Prepend two older messages: 101 (Yesterday, Alex) and 102 (Today 09:57, Alex).
+        // Boundary row 103 (now index 2) merges into both Today and Alex's 5-min cluster.
         std::vector<tapback_ffi::MessageView> withOlder;
         withOlder.push_back(makeRowMessage(101, false, "Alex Example",
                                            tapback_ffi::Body{tapback_ffi::Body::kText{"m101"}},
                                            utcMs(2026, 12, 11, 23, 0)));
         withOlder.push_back(makeRowMessage(102, false, "Alex Example",
                                            tapback_ffi::Body{tapback_ffi::Body::kText{"m102"}},
-                                           utcMs(2026, 12, 12, 9, 30)));
+                                           utcMs(2026, 12, 12, 9, 57)));
         withOlder.push_back(makeRowMessage(103, false, "Alex Example",
                                            tapback_ffi::Body{tapback_ffi::Body::kText{"m103"}},
                                            utcMs(2026, 12, 12, 10, 0)));
@@ -506,19 +523,25 @@ private slots:
         QCOMPARE(countSpy.count(), 1);
         QCOMPARE(model.count(), 4);
 
-        QVERIFY(model.index(0, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(0, 0).data(MessagesModel::DayHeaderTextRole).toString(),
-                 QStringLiteral("Yesterday"));
+        QVERIFY(model.index(0, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(0, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 QStringLiteral("Yesterday 23:00"));
         QVERIFY(model.index(0, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(model.index(0, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(0, 0).data(MessagesModel::IsGroupEndRole).toBool());
 
-        QVERIFY(model.index(1, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(1, 0).data(MessagesModel::DayHeaderTextRole).toString(),
-                 QStringLiteral("Today"));
+        QVERIFY(model.index(1, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(1, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 QStringLiteral("Today 09:57"));
         QVERIFY(model.index(1, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(model.index(1, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!model.index(1, 0).data(MessagesModel::IsGroupEndRole).toBool());
 
-        QVERIFY(!model.index(2, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-        QCOMPARE(model.index(2, 0).data(MessagesModel::DayHeaderTextRole).toString(), QString());
+        QVERIFY(!model.index(2, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(2, 0).data(MessagesModel::TimeHeaderTextRole).toString(), QString());
         QVERIFY(!model.index(2, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(!model.index(2, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(2, 0).data(MessagesModel::IsGroupEndRole).toBool());
         QCOMPARE(model.index(2, 0).data(MessagesModel::MessageIdRole).toLongLong(), 103);
 
         QVERIFY(dataChangedSpy.count() >= 1);
@@ -759,9 +782,9 @@ private slots:
             QCOMPARE(model.index(2, 0).data(MessagesModel::MessageIdRole).toLongLong(), 900);
             QCOMPARE(model.index(2, 0).data(MessagesModel::DeliveryTextRole).toString(),
                      QStringLiteral("Delivered"));
-            QVERIFY(model.index(2, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
-            QCOMPARE(model.index(2, 0).data(MessagesModel::DayHeaderTextRole).toString(),
-                     QStringLiteral("Today"));
+            QVERIFY(model.index(2, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+            QCOMPARE(model.index(2, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                     QStringLiteral("Today 08:00"));
             QVERIFY(!model.index(2, 0).data(MessagesModel::ShowSenderRole).toBool());
         }
 
@@ -824,11 +847,11 @@ private slots:
             QCOMPARE(model.index(3, 0).data(MessagesModel::MessageIdRole).toLongLong(), 901);
             QCOMPARE(model.index(3, 0).data(MessagesModel::DeliveryTextRole).toString(),
                      QStringLiteral("Read 08:06"));
-            QVERIFY(!model.index(3, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
+            QVERIFY(!model.index(3, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
             QVERIFY(!model.index(3, 0).data(MessagesModel::ShowSenderRole).toBool());
 
             QCOMPARE(model.index(4, 0).data(MessagesModel::MessageIdRole).toLongLong(), 902);
-            QVERIFY(!model.index(4, 0).data(MessagesModel::ShowDayHeaderRole).toBool());
+            QVERIFY(!model.index(4, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
             QVERIFY(model.index(4, 0).data(MessagesModel::ShowSenderRole).toBool());
             QCOMPARE(model.index(4, 0).data(MessagesModel::SenderRole).toString(),
                      QStringLiteral("Alex Example"));
@@ -986,6 +1009,149 @@ private slots:
         QCOMPARE(model.closestRowIdTo(utcMs(2026, 12, 12, 10, 5)), std::optional<qint64>{101});
         // 11:02 is closer to Local(108) at 11:02, so it must pick Row(107) at 11:00.
         QCOMPARE(model.closestRowIdTo(utcMs(2026, 12, 12, 11, 2)), std::optional<qint64>{107});
+    }
+
+    void clustersMessagesBreaksOnTimeGapsAndUpdatesAppendedTail() {
+        MessagesModel model;
+        QAbstractItemModelTester tester(&model,
+                                        QAbstractItemModelTester::FailureReportingMode::QtTest);
+        const QDateTime now(QDate(2026, 12, 12), QTime(15, 30), QTimeZone::utc());
+        const qint64 t0 = utcMs(2026, 12, 11, 23, 58);
+
+        std::vector<tapback_ffi::MessageView> msgs;
+        // 0..2: consecutive same-sender within 5 minutes (2m and exact 300,000 ms inclusive) on
+        // Dec 11.
+        const qint64 tC1 = utcMs(2026, 12, 11, 23, 2);
+        const qint64 tC2 = tC1 + 300000;
+        const qint64 tC3 = tC2 + 300001;
+        const qint64 tC4 = tC3 + 899999;
+        const qint64 tC5 = tC4 + 900000;
+        msgs.push_back(makeRowMessage(1, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c0"}},
+                                      utcMs(2026, 12, 11, 23, 0)));
+        msgs.push_back(makeRowMessage(2, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c1"}}, tC1));
+        msgs.push_back(makeRowMessage(3, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c2"}}, tC2));
+        // 3: gap = 5 min + 1 ms (300,001 ms) -> splits cluster without a time header.
+        msgs.push_back(makeRowMessage(4, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c3"}}, tC3));
+        // 4: gap = 15 min - 1 ms (899,999 ms) -> still splits cluster without a time header.
+        msgs.push_back(makeRowMessage(5, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c4"}}, tC4));
+        // 5: gap == 15 min (900,000 ms) on same day -> time header without date, forces cluster.
+        msgs.push_back(makeRowMessage(6, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c5"}}, tC5));
+        // 6: baseline near midnight (23:58).
+        msgs.push_back(makeRowMessage(7, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c6"}}, t0));
+        // 7: day change only 3 min later (Dec 12 00:01) -> time header with date + cluster split.
+        msgs.push_back(makeRowMessage(8, false, "Alex Example",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"c7"}},
+                                      t0 + 3 * 60 * 1000));
+        // 8..9: two outgoing messages within 5 min -> clustered, showSender always false.
+        msgs.push_back(makeRowMessage(9, true, std::nullopt,
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"out1"}},
+                                      utcMs(2026, 12, 12, 0, 3)));
+        msgs.push_back(makeRowMessage(10, true, "Me",
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"out2"}},
+                                      utcMs(2026, 12, 12, 0, 5)));
+
+        model.setConversation(makeConversation(20, true, msgs), now);
+        QCOMPARE(model.count(), 10);
+
+        // Cluster (true, false), (false, false), (false, true); showSender true only on start.
+        QVERIFY(model.index(0, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(0, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 tapback::fmt::formatTimeHeader(utcMs(2026, 12, 11, 23, 0), true, now));
+        QVERIFY(model.index(0, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!model.index(0, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(0, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        QVERIFY(!model.index(1, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QVERIFY(!model.index(1, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!model.index(1, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(!model.index(1, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        QVERIFY(!model.index(2, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QVERIFY(!model.index(2, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(2, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(!model.index(2, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        // 300,001 ms gap: new cluster, no time header, showSender true.
+        QVERIFY(!model.index(3, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(3, 0).data(MessagesModel::TimeHeaderTextRole).toString(), QString());
+        QVERIFY(model.index(3, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(3, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(3, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        // 899,999 ms gap (< 15m): still no time header, starts new cluster.
+        QVERIFY(!model.index(4, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QVERIFY(model.index(4, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(4, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(4, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        // Exact 15-minute gap (900,000 ms): time header without date, forces new cluster.
+        QVERIFY(model.index(5, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(5, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 tapback::fmt::formatTimeHeader(tC5, false, now));
+        QVERIFY(model.index(5, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(5, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(5, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        // Day change across midnight within 3 minutes forces time header with date & split.
+        QVERIFY(model.index(6, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(7, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+        QCOMPARE(model.index(7, 0).data(MessagesModel::TimeHeaderTextRole).toString(),
+                 tapback::fmt::formatTimeHeader(t0 + 3 * 60 * 1000, true, now));
+        QVERIFY(model.index(7, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(7, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(7, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        // Outgoing pair clustered regardless of sender string; showSender false.
+        QVERIFY(model.index(8, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!model.index(8, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(!model.index(8, 0).data(MessagesModel::ShowSenderRole).toBool());
+        QVERIFY(!model.index(9, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(9, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(!model.index(9, 0).data(MessagesModel::ShowSenderRole).toBool());
+
+        // Appending a message within 5 minutes updates previous tail's isGroupEnd true -> false via
+        // dataChanged without resetting the model.
+        QSignalSpy modelResetSpy(&model, &QAbstractItemModel::modelReset);
+        QSignalSpy rowsInsertedSpy(&model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy dataChangedSpy(&model, &QAbstractItemModel::dataChanged);
+
+        msgs.push_back(makeRowMessage(11, true, std::nullopt,
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"out3"}},
+                                      utcMs(2026, 12, 12, 0, 7)));
+        model.setConversation(makeConversation(20, true, msgs), now);
+
+        QCOMPARE(modelResetSpy.count(), 0);
+        QCOMPARE(rowsInsertedSpy.count(), 1);
+        QCOMPARE(rowsInsertedSpy.at(0).at(1).toInt(), 10);
+        QCOMPARE(rowsInsertedSpy.at(0).at(2).toInt(), 10);
+        QVERIFY(dataChangedSpy.count() >= 1);
+        bool updatedTail = false;
+        for (const auto &call : dataChangedSpy) {
+            if (call.at(0).toModelIndex().row() <= 9 && call.at(1).toModelIndex().row() >= 9) {
+                updatedTail = true;
+            }
+        }
+        QVERIFY(updatedTail);
+        QVERIFY(!model.index(9, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(!model.index(10, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(10, 0).data(MessagesModel::IsGroupEndRole).toBool());
+
+        // Appending after > 5 min (6 min) keeps previous tail isGroupEnd = true.
+        msgs.push_back(makeRowMessage(12, true, std::nullopt,
+                                      tapback_ffi::Body{tapback_ffi::Body::kText{"out4"}},
+                                      utcMs(2026, 12, 12, 0, 13)));
+        model.setConversation(makeConversation(20, true, msgs), now);
+        QCOMPARE(modelResetSpy.count(), 0);
+        QVERIFY(model.index(10, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(11, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!model.index(11, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
     }
 };
 

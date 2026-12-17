@@ -76,6 +76,7 @@ pub fn chat(id: i64, title: &str) -> ChatView {
         guid: format!("chat-{id}"),
         title: title.to_owned(),
         last_message_at: Some(now()),
+        last_message_preview: None,
         unread: false,
         is_group: false,
         known_contact: true,

@@ -16,6 +16,8 @@ pub struct ChatView {
     pub guid: String,
     pub title: String,
     pub last_message_at: Option<Timestamp>,
+    /// Single-line preview of the chat's newest non-reaction message, when loaded or observed.
+    pub last_message_preview: Option<String>,
     /// The Mac counts unread messages in the chat and one is newer than the last time tapback saw
     /// the chat.
     pub unread: bool,

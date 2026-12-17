@@ -1,10 +1,12 @@
 #include "ffi_session_port.h"
+#include "formatters.h"
 #include "offscreen_main.h"
 #include "session_bridge.h"
 #include "session_port.h"
 #include "window_settings.h"
 
 #include <QByteArray>
+#include <QColor>
 #include <QCoreApplication>
 #include <QDate>
 #include <QDateTime>
@@ -51,6 +53,7 @@ tapback_ffi::ChatView makeChat(int64_t id, const std::string &title, bool unread
         .guid = "iMessage;-;chat" + std::to_string(id),
         .title = title,
         .last_message_at = lastMessageAt,
+        .last_message_preview = std::nullopt,
         .unread = unread,
         .is_group = isGroup,
         .known_contact = knownContact,
@@ -433,7 +436,7 @@ private slots:
         QTRY_COMPARE(bridge.chats()->count(), 12);
         QTRY_COMPARE(prefetchPayloads(*rawPort).size(), size_t(1));
         QCOMPARE(prefetchPayloads(*rawPort)[0],
-                 (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+                 (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}));
 
         // Identical list (or same IDs) must not spam PrefetchChats again.
         twelveChats[0].unread = false;
@@ -1205,6 +1208,9 @@ private slots:
         QCOMPARE(openChatAtPayloads(*rawPort)[0].message_id, int64_t(50));
         QCOMPARE(openChatAtPayloads(*rawPort)[0].at, t50);
         QCOMPARE(bridge.activeSearchQuery(), QStringLiteral("lunch"));
+        QCOMPARE(bridge.search()->query(), QStringLiteral("lunch"));
+        QCOMPARE(bridge.search()->messageHitCount(), 1);
+        QCOMPARE(rawPort->countActions<tapback_ffi::Action::kClearSearch>(), 0);
 
         // Anchored page arrives with loading_newer = true.
         tapback_ffi::ConversationView initialAnchored = makeConversation(
@@ -2134,6 +2140,372 @@ private slots:
             tapback_ffi::Event::kConversation{makeConversation(2, "Weekend plans", true, {})}});
         QTRY_COMPARE(bridge.activeChatId(), qint64(2));
         QCOMPARE(bottomSpy.count(), 4);
+    }
+
+    void visibleChatRangeUpdatesPrefetchAndDedupes() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        std::vector<tapback_ffi::ChatView> manyChats;
+        for (int64_t i = 1; i <= 25; ++i) {
+            manyChats.push_back(
+                makeChat(i, "Chat " + std::to_string(i), i == 15, false, true, 1000 + i));
+        }
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{manyChats}});
+        QTRY_COMPARE(prefetchPayloads(*rawPort).size(), size_t(1));
+        QCOMPARE(prefetchPayloads(*rawPort)[0],
+                 (std::vector<int64_t>{15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16}));
+
+        // Setting visible range [10, 8) prioritizes unread chat 15 in [10, 22), then rows 10..21,
+        // then fills up to 16 from top rows.
+        bridge.setVisibleChatRange(10, 8);
+        QCOMPARE(prefetchPayloads(*rawPort).size(), size_t(2));
+        QCOMPARE(
+            prefetchPayloads(*rawPort)[1],
+            (std::vector<int64_t>{15, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 4}));
+
+        // Unchanged range does not re-emit PrefetchChats.
+        bridge.setVisibleChatRange(10, 8);
+        QCOMPARE(prefetchPayloads(*rawPort).size(), size_t(2));
+
+        // Different range producing identical IDs also dedupes.
+        bridge.setVisibleChatRange(10, 20);
+        QCOMPARE(prefetchPayloads(*rawPort).size(), size_t(3));
+        bridge.setVisibleChatRange(10, 25);
+        QCOMPARE(prefetchPayloads(*rawPort).size(), size_t(3));
+    }
+
+    void activeAvatarTracksActiveAndDirectChats() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
+
+        QCOMPARE(bridge.activeAvatarInitials(), QString());
+        QCOMPARE(bridge.activeAvatarColor(), QColor(Qt::transparent));
+
+        QSignalSpy initialsSpy(&bridge, &SessionBridge::activeAvatarInitialsChanged);
+        QSignalSpy colorSpy(&bridge, &SessionBridge::activeAvatarColorChanged);
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{
+            makeChat(1, "Alex Example", false, false, true, 1000),
+            makeChat(2, "Weekend plans", false, true, true, 900),
+        }}});
+        QTRY_COMPARE(bridge.chats()->count(), 2);
+
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_VERIFY(bridge.hasActiveChat());
+        QCOMPARE(bridge.activeAvatarInitials(),
+                 tapback::fmt::avatarInitials(QStringLiteral("Alex Example")));
+        QCOMPARE(bridge.activeAvatarColor(),
+                 tapback::fmt::avatarColor(QStringLiteral("iMessage;-;chat1")));
+        QVERIFY(initialsSpy.count() >= 1);
+        QVERIFY(colorSpy.count() >= 1);
+
+        // Chat opened before its ChatView arrives still gets a deterministic color, then refines
+        // to the guid color once Chats arrives.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(3, "Sam Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(3));
+        QCOMPARE(bridge.activeAvatarInitials(), QStringLiteral("SE"));
+        QCOMPARE(bridge.activeAvatarColor(),
+                 tapback::fmt::avatarColor(QStringLiteral("Sam Example")));
+
+        tapback_ffi::ChatView emptyGuidChat = makeChat(4, "Sam Example", false, false, true, 700);
+        emptyGuidChat.guid.clear();
+        QVERIFY(tapback::fmt::avatarColor(QString()) !=
+                tapback::fmt::avatarColor(QStringLiteral("Sam Example")));
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{
+            makeChat(1, "Alex Example", false, false, true, 1000),
+            makeChat(2, "Weekend plans", false, true, true, 900),
+            makeChat(3, "Sam Example", false, false, true, 800),
+            emptyGuidChat,
+        }}});
+        QTRY_COMPARE(bridge.activeAvatarColor(),
+                     tapback::fmt::avatarColor(QStringLiteral("iMessage;-;chat3")));
+
+        // When a ChatView exists with an empty guid, activeAvatarColor hashes that empty guid
+        // rather than activeTitle_ so it matches ChatsModel.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(4, "Sam Example", false, {})}});
+        QTRY_COMPARE(bridge.activeChatId(), qint64(4));
+        QCOMPARE(bridge.activeAvatarColor(), tapback::fmt::avatarColor(QString()));
+        QCOMPARE(bridge.activeAvatarColor(),
+                 bridge.chats()->index(3, 0).data(ChatsModel::AvatarColorRole).value<QColor>());
+
+        // Direct conversation derives avatar from directTo.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "sam@example.com",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QTRY_VERIFY(bridge.isDirect());
+        QCOMPARE(bridge.activeAvatarInitials(),
+                 tapback::fmt::avatarInitials(QStringLiteral("sam@example.com")));
+        QCOMPARE(bridge.activeAvatarColor(),
+                 tapback::fmt::avatarColor(QStringLiteral("sam@example.com")));
+
+        // Closing conversation resets avatar to empty / transparent.
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kDirectConversation{std::nullopt}});
+        QTRY_VERIFY(!bridge.isDirect());
+        QCOMPARE(bridge.activeAvatarInitials(), QString());
+        QCOMPARE(bridge.activeAvatarColor(), QColor(Qt::transparent));
+
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_VERIFY(bridge.hasActiveChat());
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{std::nullopt}});
+        QTRY_VERIFY(!bridge.hasActiveChat());
+        QCOMPARE(bridge.activeAvatarInitials(), QString());
+        QCOMPARE(bridge.activeAvatarColor(), QColor(Qt::transparent));
+    }
+
+    void attachmentOpenedAutoClearsAndFetchingCancelsTimer() {
+        {
+            auto port = std::make_unique<FakeSessionPort>();
+            FakeSessionPort *rawPort = port.get();
+            SessionBridge bridge(
+                std::move(port), false, nullptr, fixedClock, [] { return QImage(); },
+                std::chrono::milliseconds(200), std::chrono::milliseconds(20));
+
+            std::vector<tapback_ffi::MessageView> msgs;
+            msgs.push_back(makeMessage(
+                tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{101}}, false, "photo",
+                std::nullopt,
+                {tapback_ffi::AttachmentView{
+                    .kind = tapback_ffi::AttachmentKind::kPhoto,
+                    .name = "menu.jpg",
+                    .bytes = 1000,
+                    .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+                }}));
+
+            rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+                tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+            rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
+                makeConversation(1, "Alex Example", false, std::move(msgs))}});
+            QTRY_VERIFY(bridge.hasActiveChat());
+
+            QStringList activityHistory;
+            QObject::connect(&bridge, &SessionBridge::activityTextChanged, &bridge,
+                             [&] { activityHistory.push_back(bridge.activityText()); });
+
+            // Opened sets activityText, does not mark dismissible, and auto-clears after 20 ms.
+            rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kAttachment{
+                .message_id = 101,
+                .index = 0,
+                .state = tapback_ffi::AttachmentState{tapback_ffi::AttachmentState::kOpened{}},
+            }});
+            QTRY_COMPARE(activityHistory.size(), 2);
+            QCOMPARE(activityHistory.at(0), QStringLiteral("Opened menu.jpg"));
+            QCOMPARE(activityHistory.at(1), QString());
+            QCOMPARE(bridge.activityText(), QString());
+            QVERIFY(!bridge.hasDismissibleStatus());
+        }
+
+        // Starting a new Fetching cancels the pending Opened clear timer.
+        {
+            auto port = std::make_unique<FakeSessionPort>();
+            FakeSessionPort *rawPort = port.get();
+            SessionBridge bridge(
+                std::move(port), false, nullptr, fixedClock, [] { return QImage(); },
+                std::chrono::milliseconds(200), std::chrono::milliseconds(80));
+
+            std::vector<tapback_ffi::MessageView> msgs;
+            msgs.push_back(makeMessage(
+                tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{101}}, false, "photo",
+                std::nullopt,
+                {tapback_ffi::AttachmentView{
+                    .kind = tapback_ffi::AttachmentKind::kPhoto,
+                    .name = "menu.jpg",
+                    .bytes = 1000,
+                    .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kNone{}},
+                }}));
+
+            rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+                tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+            rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
+                makeConversation(1, "Alex Example", false, std::move(msgs))}});
+            QTRY_VERIFY(bridge.hasActiveChat());
+
+            rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kAttachment{
+                .message_id = 101,
+                .index = 0,
+                .state = tapback_ffi::AttachmentState{tapback_ffi::AttachmentState::kOpened{}},
+            }});
+            QTRY_COMPARE(bridge.activityText(), QStringLiteral("Opened menu.jpg"));
+
+            rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kAttachment{
+                .message_id = 101,
+                .index = 0,
+                .state = tapback_ffi::AttachmentState{tapback_ffi::AttachmentState::kFetching{
+                    .done = 0,
+                    .total = 1000,
+                }},
+            }});
+            QTRY_COMPARE(bridge.activityText(), QStringLiteral("Opening menu.jpg…"));
+            QTest::qWait(120);
+            QCOMPARE(bridge.activityText(), QStringLiteral("Opening menu.jpg…"));
+            QVERIFY(!bridge.hasDismissibleStatus());
+        }
+    }
+
+    void dismissTransientStatusAndActionsClearOnlyTransientErrors() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString photoPath = tempDir.filePath(QStringLiteral("pic.png"));
+        rawPort->setInspectAttachmentHandler(
+            [&](const std::string &path) -> AttachmentInspectResult {
+                if (path == photoPath.toStdString()) {
+                    return {tapback_ffi::StagedAttachmentInfo{
+                                .path = path,
+                                .name = "pic.png",
+                                .bytes = 512,
+                                .kind = tapback_ffi::AttachmentKind::kPhoto,
+                            },
+                            QString()};
+                }
+                return {std::nullopt, QStringLiteral("missing file")};
+            });
+
+        SessionBridge bridge(
+            std::move(port), false, nullptr, fixedClock, [] { return QImage(); },
+            std::chrono::milliseconds(200), std::chrono::milliseconds(20));
+
+        QVERIFY(!bridge.hasDismissibleStatus());
+        QSignalSpy dismissSpy(&bridge, &SessionBridge::hasDismissibleStatusChanged);
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(1, "Alex Example", false, {})}});
+        QTRY_VERIFY(bridge.canSend());
+
+        // 1. Local attachment staging error sets hasDismissibleStatus and is cleared by
+        // dismissTransientStatus().
+        QVERIFY(!bridge.stageAttachmentFile(tempDir.filePath(QStringLiteral("absent.png"))));
+        QCOMPARE(bridge.activityText(), QStringLiteral("missing file"));
+        QVERIFY(bridge.hasDismissibleStatus());
+        QCOMPARE(dismissSpy.count(), 1);
+        bridge.dismissTransientStatus();
+        QCOMPARE(bridge.activityText(), QString());
+        QVERIFY(!bridge.hasDismissibleStatus());
+        QCOMPARE(dismissSpy.count(), 2);
+
+        // 2. Notice::UploadFailed is dismissible and cleared by dismissTransientStatus().
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kNotice{tapback_ffi::Notice::kUploadFailed}});
+        QTRY_COMPARE(bridge.noticeText(), QStringLiteral("Attachment upload failed"));
+        QVERIFY(bridge.hasDismissibleStatus());
+        bridge.dismissTransientStatus();
+        QCOMPARE(bridge.noticeText(), QString());
+        QVERIFY(!bridge.hasDismissibleStatus());
+
+        // 3. Persistent DatabaseUnavailable and SendBlocked are NOT dismissible and stay visible,
+        // while a concurrent local error can still be dismissed cleanly.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kNotice{tapback_ffi::Notice::kDatabaseUnavailable}});
+        QTRY_COMPARE(bridge.noticeText(),
+                     QStringLiteral("Database unreadable (Full Disk Access?)"));
+        QVERIFY(!bridge.hasDismissibleStatus());
+        bridge.dismissTransientStatus();
+        QCOMPARE(bridge.noticeText(), QStringLiteral("Database unreadable (Full Disk Access?)"));
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kOpenChatFailed{.chat_id = 99}});
+        QTRY_COMPARE(bridge.activityText(), QStringLiteral("Couldn't open chat"));
+        QVERIFY(bridge.hasDismissibleStatus());
+        bridge.dismissTransientStatus();
+        QCOMPARE(bridge.activityText(), QString());
+        QCOMPARE(bridge.noticeText(), QStringLiteral("Database unreadable (Full Disk Access?)"));
+        QVERIFY(!bridge.hasDismissibleStatus());
+
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kNotice{tapback_ffi::Notice::kSendBlocked}});
+        QTRY_COMPARE(bridge.noticeText(), QStringLiteral("Send lane blocked; restarting the link"));
+        QVERIFY(!bridge.hasDismissibleStatus());
+        bridge.dismissTransientStatus();
+        QCOMPARE(bridge.noticeText(), QStringLiteral("Send lane blocked; restarting the link"));
+
+        // 4. Active Fetching is not cleared by dismissTransientStatus(), even when UploadFailed is
+        // dismissed alongside it.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kAttachment{
+            .message_id = 101,
+            .index = 0,
+            .state = tapback_ffi::AttachmentState{tapback_ffi::AttachmentState::kFetching{
+                .done = 0,
+                .total = 1000,
+            }},
+        }});
+        QTRY_COMPARE(bridge.activityText(), QStringLiteral("Opening attachment…"));
+        QVERIFY(!bridge.hasDismissibleStatus());
+        bridge.dismissTransientStatus();
+        QCOMPARE(bridge.activityText(), QStringLiteral("Opening attachment…"));
+
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kNotice{tapback_ffi::Notice::kUploadFailed}});
+        QTRY_VERIFY(bridge.hasDismissibleStatus());
+        bridge.dismissTransientStatus();
+        QCOMPARE(bridge.noticeText(), QString());
+        QCOMPARE(bridge.activityText(), QStringLiteral("Opening attachment…"));
+        QVERIFY(!bridge.hasDismissibleStatus());
+
+        // 5. AttachmentState::kFailed is a dismissible error.
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kAttachment{
+            .message_id = 101,
+            .index = 0,
+            .state = tapback_ffi::AttachmentState{tapback_ffi::AttachmentState::kFailed{"timeout"}},
+        }});
+        QTRY_COMPARE(bridge.activityText(), QStringLiteral("attachment: timeout"));
+        QVERIFY(bridge.hasDismissibleStatus());
+
+        // 6. sendCurrentDraft() clears stale UploadFailed and local error without touching
+        // DatabaseUnavailable.
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kNotice{tapback_ffi::Notice::kUploadFailed}});
+        QTRY_COMPARE(bridge.noticeText(), QStringLiteral("Attachment upload failed"));
+        bridge.setDraftText(QStringLiteral("hello"));
+        bridge.sendCurrentDraft();
+        QCOMPARE(bridge.noticeText(), QString());
+        QCOMPARE(bridge.activityText(), QString());
+        QVERIFY(!bridge.hasDismissibleStatus());
+
+        // 7. stageAttachmentFile() clears stale UploadFailed and local error.
+        QVERIFY(!bridge.stageAttachmentFile(tempDir.filePath(QStringLiteral("absent.png"))));
+        QCOMPARE(bridge.activityText(), QStringLiteral("missing file"));
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kNotice{tapback_ffi::Notice::kUploadFailed}});
+        QTRY_COMPARE(bridge.noticeText(), QStringLiteral("Attachment upload failed"));
+        QVERIFY(bridge.stageAttachmentFile(photoPath));
+        QCOMPARE(bridge.activityText(), QString());
+        QCOMPARE(bridge.noticeText(), QString());
+        QVERIFY(!bridge.hasDismissibleStatus());
+
+        // Staging also preserves DatabaseUnavailable when clearing a local error, and sending the
+        // staged attachment clears UploadFailed without disturbing DatabaseUnavailable.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kNotice{tapback_ffi::Notice::kDatabaseUnavailable}});
+        QTRY_COMPARE(bridge.noticeText(),
+                     QStringLiteral("Database unreadable (Full Disk Access?)"));
+        QVERIFY(!bridge.stageAttachmentFile(tempDir.filePath(QStringLiteral("absent.png"))));
+        QVERIFY(bridge.stageAttachmentFile(photoPath));
+        QCOMPARE(bridge.activityText(), QString());
+        QCOMPARE(bridge.noticeText(), QStringLiteral("Database unreadable (Full Disk Access?)"));
+
+        rawPort->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kNotice{tapback_ffi::Notice::kUploadFailed}});
+        QTRY_COMPARE(bridge.noticeText(), QStringLiteral("Attachment upload failed"));
+        bridge.sendCurrentDraft();
+        QCOMPARE(bridge.noticeText(), QString());
+        QVERIFY(!bridge.hasDismissibleStatus());
     }
 };
 

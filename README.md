@@ -238,7 +238,9 @@ tapback-qt
 enabled regardless of `[photos].inline` (which only gates terminal protocol probing in `tapback`),
 while still honoring `[photos].prefetch_max_mb`.
 
-Window size, placement, maximized state, sidebar width, font size, and the known-contacts filter are
+Window size, placement, maximized state, sidebar width, font size, the known-contacts filter, and
+the **Use iMessage Blue** accent option (toggled from the sidebar `☰` overflow menu; uses the
+system highlight color by default, or Apple iMessage blue for outgoing bubbles and highlights) are
 saved in `tapback-qt.conf` (`$XDG_CONFIG_HOME/tapback/tapback-qt.conf`, or native macOS `QSettings`
 defaults when `XDG_CONFIG_HOME` is unset).
 
@@ -246,10 +248,11 @@ defaults when `XDG_CONFIG_HOME` is unset).
 
 | Shortcut / action | Does |
 |---|---|
-| `Ctrl+F`, `Ctrl+K` | Open unified Search to filter chats and search message history. |
+| `Ctrl+F`, `Ctrl+K` | Focus the inline sidebar search field to filter chats and search message history (`Up`/`Down` or `Ctrl+P`/`Ctrl+N` navigate results; `Enter` opens a chat hit and clears search, or jumps to a message hit while keeping results visible). |
 | `F3`, `Shift+F3` | Jump to next or previous search match. |
-| `Esc` | Clear active search highlights (or close an open dialog). |
-| `Ctrl+T`, `Ctrl+N` | Open New Chat to jump to or start a 1:1 conversation (`Up`/`Down`, `Ctrl+P`/`Ctrl+N` navigate dialog results). |
+| `Esc` | Clear inline sidebar search when focused, clear active search highlights in the conversation, or close an open dialog. |
+| `Ctrl+T`, `Ctrl+N` | Open New Chat to jump to or start a 1:1 conversation (`Ctrl+N` opens New Chat outside search, or steps down when sidebar search is focused; `Up`/`Down`, `Ctrl+P`/`Ctrl+N` navigate dialog results). |
+| `☰` menu | Open the sidebar overflow menu for **New Chat**, **Attach File**, **Known Contacts Only**, **Use iMessage Blue**, zoom controls, **Jump to Latest**, **Close Direct Chat**, **Reconnect**, **Keyboard Shortcuts**, and **Quit**. |
 | `Ctrl+O` | Open the Attach File dialog when the open chat can send. |
 | Drag and drop | Drop a file onto the conversation pane to stage it as an attachment. |
 | `Ctrl+V` | Paste an image from the system clipboard and stage it in compose (or paste text normally). |

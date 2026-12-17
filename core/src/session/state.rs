@@ -50,6 +50,8 @@ const ATTACHMENT_PLACEHOLDER: char = '\u{FFFC}';
 const TAPBACKS: [&str; 6] = ["love", "like", "dislike", "laugh", "emphasis", "question"];
 /// How much of an answered message a reply quotes.
 const QUOTE_CHARS: usize = 60;
+/// Maximum character length of a chat-list message preview, including the trailing `…`.
+const PREVIEW_MAX_CHARS: usize = 120;
 /// imsg's error for a send its send lane refused because an earlier send still holds it. Only a
 /// new child clears the lane, so every send on this link would fail the same way.
 const LANE_BLOCKED: i64 = -32004;
@@ -373,6 +375,15 @@ struct Held {
     newest: Option<Timestamp>,
     /// Incoming rows not yet read.
     unread: u32,
+    /// Newest non-reaction row held while `chats.get` is in flight, by `(created_at, id)`.
+    newest_message: Option<Message>,
+}
+
+/// Cached sidebar message preview for one chat, keyed by its newest tracked row id.
+struct ChatPreview {
+    /// Stored row id behind `text`, or `None` while an active local send owns the preview.
+    message_id: Option<i64>,
+    text: String,
 }
 
 /// A message of the open chat, reduced to what the views need.
@@ -382,6 +393,10 @@ struct Loaded {
     created_at: Timestamp,
     from_me: bool,
     sender: Option<String>,
+    /// Explicit display name from imsg when loaded, separate from the fallback handle.
+    sender_name: Option<String>,
+    /// Raw sender handle kept so later contact-name resolution updates group previews.
+    sender_handle: Option<String>,
     /// With the attachment placeholder character stripped; empty when blank.
     text: String,
     unsent: bool,
@@ -671,6 +686,8 @@ pub(crate) struct State {
     /// Handle to name, learned from messages' `sender_name` and 1:1 chats' `contact_name`, for
     /// titling unnamed groups and identifying known contacts.
     names: HashMap<String, String>,
+    /// Latest formatted message preview per listed chat, surviving `chat_cache` LRU eviction.
+    chat_previews: HashMap<i64, ChatPreview>,
     /// The chat list last emitted, so an unchanged one is not sent again. `None` until the
     /// first, so even an empty first list reaches the window.
     shown: Option<Vec<ChatView>>,
@@ -1054,6 +1071,7 @@ impl State {
             shown_contacts_loading: false,
             chats: Vec::new(),
             names: HashMap::new(),
+            chat_previews: HashMap::new(),
             shown: None,
             watch_rowid: None,
             seeded_rowid: None,
@@ -1298,6 +1316,10 @@ impl State {
         };
         self.sent += 1;
         let local = self.sent;
+        let chat_target = match &target {
+            SendTarget::Chat(chat_id) => Some(*chat_id),
+            SendTarget::Direct(_) => None,
+        };
         self.sends.push(Outgoing {
             local,
             target,
@@ -1319,6 +1341,12 @@ impl State {
         }
         if reset_to_live {
             self.jump_to_latest(out);
+        }
+        if sending
+            && let Some(chat_id) = chat_target
+            && self.refresh_chat_preview_for_chat(chat_id)
+        {
+            self.emit_chats(out);
         }
     }
 
@@ -1362,6 +1390,10 @@ impl State {
         let kind = attachment_kind_for_path(path);
         self.sent += 1;
         let local = self.sent;
+        let chat_target = match &target {
+            SendTarget::Chat(chat_id) => Some(*chat_id),
+            SendTarget::Direct(_) => None,
+        };
         self.sends.push(Outgoing {
             local,
             target,
@@ -1392,12 +1424,19 @@ impl State {
         if reset_to_live {
             self.jump_to_latest(out);
         }
+        if sending
+            && let Some(chat_id) = chat_target
+            && self.refresh_chat_preview_for_chat(chat_id)
+        {
+            self.emit_chats(out);
+        }
     }
 
     /// Dispatches `send` once staging succeeds, or marks the row `NotSent` and schedules remote
     /// cleanup if the link dropped or became blocked while uploading.
     fn staged(&mut self, outcome: StageOutcome, out: &mut Vec<Effect>) {
         let StageOutcome { local, result } = outcome;
+        let mut failed_chat = None;
         match result {
             Ok(staged) => {
                 let can_dispatch = self.can_send();
@@ -1460,6 +1499,9 @@ impl State {
                         dispatched = true;
                     } else {
                         send.state = SendState::NotSent;
+                        if let SendTarget::Chat(chat_id) = send.target {
+                            failed_chat = Some(chat_id);
+                        }
                     }
                 }
                 if !dispatched && staged.cleanup_dir.is_some() {
@@ -1477,9 +1519,17 @@ impl State {
                     .find(|send| send.local == local && send.state == SendState::Uploading)
                 {
                     send.state = SendState::NotSent;
+                    if let SendTarget::Chat(chat_id) = send.target {
+                        failed_chat = Some(chat_id);
+                    }
                     out.push(Effect::Emit(Event::Notice(Notice::UploadFailed)));
                 }
             }
+        }
+        if let Some(chat_id) = failed_chat
+            && self.refresh_chat_preview_for_chat(chat_id)
+        {
+            self.emit_chats(out);
         }
     }
 
@@ -1514,6 +1564,10 @@ impl State {
         if send.state != SendState::Sending {
             return;
         }
+        let target_chat = match send.target {
+            SendTarget::Chat(chat_id) => Some(chat_id),
+            SendTarget::Direct(_) => None,
+        };
         let mut direct_succeeded: Option<(String, Option<String>)> = None;
         let staged = send.attachment.as_mut().and_then(|att| att.staged.take());
         match result.map(serde_json::from_value::<SendResult>) {
@@ -1557,6 +1611,11 @@ impl State {
             out.push(Effect::CleanupStaged(staged));
         }
         self.settle_sends(now, out);
+        if let Some(chat_id) = target_chat
+            && self.refresh_chat_preview_for_chat(chat_id)
+        {
+            self.emit_chats(out);
+        }
         if direct_succeeded.is_some() {
             self.try_transition_direct_from_chats(out);
             // Always request a fresh `chats.list` even if an earlier periodic list is in flight:
@@ -1571,12 +1630,16 @@ impl State {
     /// write, so nothing reached imsg.
     fn send_not_taken(&mut self, local: u64, now: Now, out: &mut Vec<Effect>) {
         let mut cleanup = None;
+        let mut target_chat = None;
         if let Some(send) = self
             .sends
             .iter_mut()
             .find(|send| send.local == local && send.state == SendState::Sending)
         {
             send.state = SendState::NotSent;
+            if let SendTarget::Chat(chat_id) = send.target {
+                target_chat = Some(chat_id);
+            }
             cleanup = send.attachment.as_mut().and_then(|att| att.staged.take());
         }
         if let Some(staged) = cleanup
@@ -1589,6 +1652,11 @@ impl State {
             }
         }
         self.settle_sends(now, out);
+        if let Some(chat_id) = target_chat
+            && self.refresh_chat_preview_for_chat(chat_id)
+        {
+            self.emit_chats(out);
+        }
     }
 
     /// After a send's outcome changed: a send whose stored row is already here gives way to it,
@@ -1707,7 +1775,7 @@ impl State {
             return;
         }
         out.push(Effect::StopLink);
-        self.link_gone(now, out);
+        let previews_changed = self.link_gone(now, out);
         // At once: the link did not fail, and a send into the old lane would fail the same way.
         self.phase = Phase::Starting;
         out.push(Effect::StartLink);
@@ -1715,6 +1783,9 @@ impl State {
             attempt: 1,
             retry_in: Duration::ZERO,
         })));
+        if previews_changed {
+            self.emit_chats(out);
+        }
     }
 
     /// The chat's newest message is on screen: its dot clears, and the other windows learn of it
@@ -1948,6 +2019,9 @@ impl State {
         }
         self.shown_direct = None;
         out.push(Effect::Emit(Event::DirectConversation(None)));
+        if self.refresh_chat_preview_for_chat(chat_id) {
+            self.emit_chats(out);
+        }
         if let Some(chat) = chat {
             self.pending_open = None;
             self.open_loaded(&chat, None, out);
@@ -2003,6 +2077,9 @@ impl State {
         }
         self.shown_direct = None;
         out.push(Effect::Emit(Event::DirectConversation(None)));
+        if self.refresh_chat_preview_for_chat(chat.id) {
+            self.emit_chats(out);
+        }
         self.pending_open = None;
         self.open_loaded(&chat, None, out);
     }
@@ -2366,6 +2443,7 @@ impl State {
             })
             .collect();
         if names_changed {
+            self.refresh_known_chat_previews();
             self.emit_chats(out);
         }
         out.push(Effect::Emit(Event::SearchResults {
@@ -2566,13 +2644,23 @@ impl State {
             HistoryKind::Newer => unreachable!(),
         }
         open.loaded = true;
+        let is_live_open = !open.has_newer;
 
         if kind == HistoryKind::Initial {
             self.schedule_initial_previews(out);
         }
 
-        // A learned name can retitle a group.
-        if names_changed {
+        let mut previews_changed = if names_changed {
+            self.refresh_known_chat_previews()
+        } else {
+            false
+        };
+        if is_live_open {
+            previews_changed |= self.refresh_chat_preview_for_chat(chat_id);
+        }
+
+        // A learned name or newly loaded live tail can update titles or sidebar previews.
+        if names_changed || previews_changed {
             self.emit_chats(out);
         }
         if matches!(kind, HistoryKind::Anchor | HistoryKind::AnchorRetry) {
@@ -2661,7 +2749,15 @@ impl State {
             self.chat_cache.take(chat_id);
             self.reload_open(out);
         }
-        if names_changed {
+        let mut previews_changed = if names_changed {
+            self.refresh_known_chat_previews()
+        } else {
+            false
+        };
+        if reached_tail {
+            previews_changed |= self.refresh_chat_preview_for_chat(chat_id);
+        }
+        if names_changed || previews_changed {
             self.emit_chats(out);
         }
     }
@@ -2847,7 +2943,15 @@ impl State {
             self.chat_cache.take(chat_id);
             self.reload_open(out);
         }
-        if names_changed {
+        let mut previews_changed = if names_changed {
+            self.refresh_known_chat_previews()
+        } else {
+            false
+        };
+        if let Some(chat_id) = reached_tail_chat {
+            previews_changed |= self.refresh_chat_preview_for_chat(chat_id);
+        }
+        if names_changed || previews_changed {
             self.emit_chats(out);
         }
     }
@@ -3296,11 +3400,15 @@ impl State {
             if self.shown_contacts_loading {
                 self.contacts_refresh_pending = true;
             }
+            let previews_changed = self.refresh_known_chat_previews();
             // The list fetched before names loaded titles chats by handle, and the open chat's
             // messages carry handles where names now exist.
             self.invalidate_cache();
             if let Some(open) = &mut self.open {
                 open.stale = true;
+            }
+            if previews_changed {
+                self.emit_chats(out);
             }
             self.list_chats(now, out);
             self.reload_open(out);
@@ -3386,6 +3494,8 @@ impl State {
         }
         self.chats = chats;
         self.sort_chats();
+        self.prune_chat_previews();
+        self.refresh_known_chat_previews();
         self.emit_chats(out);
         if let Some(pending) = self.pending_open
             && let Some(chat) = self
@@ -3484,8 +3594,11 @@ impl State {
 
     fn live_row(&mut self, row: Message, now: Now, out: &mut Vec<Effect>) {
         let mut chats_changed = self.learn_name(&row);
+        if chats_changed {
+            self.refresh_known_chat_previews();
+        }
         if row.kind.is_some() {
-            self.mutate(row);
+            chats_changed |= self.mutate(row);
         } else {
             chats_changed |= self.add_row(row, now, out);
         }
@@ -3496,7 +3609,7 @@ impl State {
 
     /// An edit or unsend replaces the loaded row. It is not a new row, so it moves neither the
     /// cursor nor the chat's time.
-    fn mutate(&mut self, row: Message) {
+    fn mutate(&mut self, row: Message) -> bool {
         if row.unsent_at.is_some() || row.kind == Some(Mutation::Unsent) {
             self.previews.drop_queued_message(row.id);
             // Cancel any in-flight attachment open/fetch so an unsent message's file never opens.
@@ -3508,18 +3621,45 @@ impl State {
         {
             in_flight.dirty = true;
         }
+        let is_reaction = row.is_reaction;
+        let row_id = row.id;
         let has_cached = self.chat_cache.get_mut(chat_id).is_some();
+        let is_live_open = self.open.as_ref().is_some_and(|open| {
+            open.chat_id == chat_id && !open.has_newer && (open.loaded || !open.messages.is_empty())
+        });
         if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
             if has_cached {
                 apply_mutation(&mut open.messages, row.clone());
-            } else {
+            } else if is_live_open {
                 apply_mutation(&mut open.messages, row);
-                return;
+                return !is_reaction && self.refresh_chat_preview_for_chat(chat_id);
+            } else {
+                // Detached anchor view without a cached live tail: still let an edit to the
+                // tracked latest message update `chat_previews` below.
+                apply_mutation(&mut open.messages, row.clone());
             }
         }
         if let Some(cached) = self.chat_cache.get_mut(chat_id) {
             apply_mutation(&mut cached.messages, row);
+            return !is_reaction && self.refresh_chat_preview_for_chat(chat_id);
         }
+        if is_reaction {
+            return false;
+        }
+        let Some(is_group) = self.chat_is_group(chat_id) else {
+            return false;
+        };
+        if self
+            .chat_previews
+            .get(&chat_id)
+            .and_then(|preview| preview.message_id)
+            == Some(row_id)
+        {
+            let loaded = Loaded::new(row);
+            let text = format_chat_preview(&loaded, is_group, &self.names);
+            return set_chat_preview(&mut self.chat_previews, chat_id, Some(row_id), text);
+        }
+        false
     }
 
     /// A new row: the open chat shows it, and its chat's time and unread count follow. Whether
@@ -3540,12 +3680,14 @@ impl State {
             in_flight.dirty = true;
         }
         let created_at = row.created_at;
+        let is_reaction = row.is_reaction;
         let unread = !row.is_from_me && row.is_read != Some(true);
         let is_live_open = self
             .open
             .as_ref()
             .is_some_and(|open| open.chat_id == chat_id && !open.has_newer);
-        if row.is_reaction {
+        let mut uncached_row: Option<Message> = None;
+        if is_reaction {
             if let Some(open) = self.open.as_mut().filter(|open| open.chat_id == chat_id) {
                 open.react(&row);
             }
@@ -3583,11 +3725,13 @@ impl State {
                 open.messages.sort_by_key(|m| (m.created_at, m.id));
             } else if !already_in_cache && let Some(cached) = self.chat_cache.get_mut(chat_id) {
                 cached.push_live(row);
+            } else if !already_in_open && !already_in_cache {
+                uncached_row = Some(row);
             }
         }
         let count_unread = fresh && unread && !is_live_open;
         let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) else {
-            self.hold(chat_id, created_at, count_unread, now, out);
+            self.hold(chat_id, created_at, count_unread, uncached_row, now, out);
             if let Some(target_chat) = direct_chat {
                 self.transition_direct_to_chat(target_chat, now, out);
             }
@@ -3597,6 +3741,7 @@ impl State {
         // `already_in_open` covers history beating watch to the same row.
         let prev_time = chat.last_message_at;
         chat.last_message_at = chat.last_message_at.max(Some(created_at));
+        let is_group = chat.is_group;
         let mut changed = chat.last_message_at != prev_time;
         if count_unread {
             chat.unread_count = Some(chat.unread_count.unwrap_or(0) + 1);
@@ -3604,6 +3749,13 @@ impl State {
         }
         if changed {
             self.sort_chats();
+        }
+        if !is_reaction {
+            if stored_live_messages(self.open.as_ref(), &self.chat_cache, chat_id).is_some() {
+                changed |= self.refresh_chat_preview_for_chat(chat_id);
+            } else if let Some(row) = uncached_row {
+                changed |= self.update_uncached_preview_on_arrival(chat_id, is_group, row);
+            }
         }
         if let Some(target_chat) = direct_chat {
             self.transition_direct_to_chat(target_chat, now, out);
@@ -3617,6 +3769,7 @@ impl State {
         chat_id: i64,
         created_at: Timestamp,
         unread: bool,
+        newest_message: Option<Message>,
         now: Now,
         out: &mut Vec<Effect>,
     ) {
@@ -3624,6 +3777,14 @@ impl State {
         let held = self.held.entry(chat_id).or_default();
         held.newest = held.newest.max(Some(created_at));
         held.unread += u32::from(unread);
+        if let Some(row) = newest_message
+            && held
+                .newest_message
+                .as_ref()
+                .is_none_or(|prev| (row.created_at, row.id) >= (prev.created_at, prev.id))
+        {
+            held.newest_message = Some(row);
+        }
         if self.chats_get {
             self.request_chat_get(chat_id, out);
         } else if first && self.lists_waiting == 0 {
@@ -3679,16 +3840,34 @@ impl State {
         let name_changed = self.learn_chat_name(&chat);
         if let Some(held) = held {
             // A list that arrived first already holds the chat.
-            if !self.chats.iter().any(|known| known.id == chat_id) {
+            if self.chats.iter().any(|known| known.id == chat_id) {
+                let mut changed = name_changed;
+                if name_changed {
+                    changed |= self.refresh_known_chat_previews();
+                }
+                if let Some(row) = held.newest_message
+                    && stored_live_messages(self.open.as_ref(), &self.chat_cache, chat_id).is_none()
+                {
+                    changed |= self.update_uncached_preview_on_arrival(chat_id, chat.is_group, row);
+                }
+                if changed {
+                    self.emit_chats(out);
+                }
+            } else {
                 chat.last_message_at = held.newest;
                 chat.unread_count = Some(held.unread);
                 self.chats.push(chat.clone());
                 self.sort_chats();
-                self.emit_chats(out);
-            } else if name_changed {
+                if let Some(row) = held.newest_message {
+                    self.update_uncached_preview_on_arrival(chat_id, chat.is_group, row);
+                }
+                if name_changed {
+                    self.refresh_known_chat_previews();
+                }
                 self.emit_chats(out);
             }
         } else if name_changed {
+            self.refresh_known_chat_previews();
             self.emit_chats(out);
         }
         if let Some(pending) = opening {
@@ -3701,12 +3880,111 @@ impl State {
         let views: Vec<ChatView> = self
             .chats
             .iter()
-            .map(|chat| chat_view(chat, &self.names, &self.seen))
+            .map(|chat| chat_view(chat, &self.names, &self.seen, &self.chat_previews))
             .collect();
         if self.shown.as_ref() != Some(&views) {
             self.shown = Some(views.clone());
             out.push(Effect::Emit(Event::Chats(views)));
         }
+    }
+
+    fn chat_is_group(&self, chat_id: i64) -> Option<bool> {
+        self.chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
+            .map(|chat| chat.is_group)
+    }
+
+    fn refresh_chat_preview_for_chat(&mut self, chat_id: i64) -> bool {
+        let Some(is_group) = self.chat_is_group(chat_id) else {
+            return false;
+        };
+        if let Some(stored) = stored_live_messages(self.open.as_ref(), &self.chat_cache, chat_id) {
+            return refresh_chat_preview_from_messages(
+                &mut self.chat_previews,
+                &self.names,
+                chat_id,
+                is_group,
+                stored,
+                &self.sends,
+            );
+        }
+        let newest_send = self.sends.iter().rev().find(|send| {
+            send.target == SendTarget::Chat(chat_id)
+                && matches!(
+                    send.state,
+                    SendState::Uploading | SendState::Sending | SendState::Sent
+                )
+        });
+        if let Some(send) = newest_send {
+            let text = format_outgoing_preview(send);
+            return set_chat_preview(&mut self.chat_previews, chat_id, None, text);
+        }
+        if self
+            .chat_previews
+            .get(&chat_id)
+            .is_some_and(|preview| preview.message_id.is_none())
+        {
+            return self.chat_previews.remove(&chat_id).is_some();
+        }
+        false
+    }
+
+    fn refresh_known_chat_previews(&mut self) -> bool {
+        let mut changed = false;
+        let mut ids: Vec<i64> = self
+            .chat_cache
+            .entries
+            .iter()
+            .map(|cached| cached.chat_id)
+            .collect();
+        if let Some(open) = self
+            .open
+            .as_ref()
+            .filter(|open| !open.has_newer && (open.loaded || !open.messages.is_empty()))
+            && !ids.contains(&open.chat_id)
+        {
+            ids.push(open.chat_id);
+        }
+        for chat_id in ids {
+            changed |= self.refresh_chat_preview_for_chat(chat_id);
+        }
+        changed
+    }
+
+    fn update_uncached_preview_on_arrival(
+        &mut self,
+        chat_id: i64,
+        is_group: bool,
+        row: Message,
+    ) -> bool {
+        // Keep an active local send ahead of older replayed rows on uncached chats.
+        let blocked_by_send = self.sends.iter().rev().any(|send| {
+            send.target == SendTarget::Chat(chat_id)
+                && matches!(
+                    send.state,
+                    SendState::Uploading | SendState::Sending | SendState::Sent
+                )
+                && send.after.is_some_and(|after| row.id <= after)
+        });
+        if blocked_by_send {
+            return false;
+        }
+        let tracked = self
+            .chat_previews
+            .get(&chat_id)
+            .and_then(|preview| preview.message_id);
+        if tracked.is_some_and(|prev_id| row.id < prev_id) {
+            return false;
+        }
+        let loaded = Loaded::new(row);
+        let text = format_chat_preview(&loaded, is_group, &self.names);
+        set_chat_preview(&mut self.chat_previews, chat_id, Some(loaded.id), text)
+    }
+
+    fn prune_chat_previews(&mut self) {
+        self.chat_previews
+            .retain(|chat_id, _| self.chats.iter().any(|chat| chat.id == *chat_id));
     }
 
     fn tick(&mut self, now: Now, out: &mut Vec<Effect>) {
@@ -3780,7 +4058,7 @@ impl State {
 
     /// Starts a new link once the next try's wait is over.
     fn retry_later(&mut self, now: Now, out: &mut Vec<Effect>) {
-        self.link_gone(now, out);
+        let previews_changed = self.link_gone(now, out);
         self.tries = self.tries.saturating_add(1);
         let wait = self.backoff(self.tries);
         self.phase = Phase::Retrying {
@@ -3790,6 +4068,9 @@ impl State {
             attempt: self.tries,
             retry_in: wait,
         })));
+        if previews_changed {
+            self.emit_chats(out);
+        }
     }
 
     /// The wait before try `n`: `backoff_start`, doubled for each try before it, at most
@@ -3804,15 +4085,19 @@ impl State {
     }
 
     fn fail(&mut self, reason: FailReason, now: Now, out: &mut Vec<Effect>) {
-        self.link_gone(now, out);
+        let previews_changed = self.link_gone(now, out);
         self.phase = Phase::Failed;
         out.push(Effect::Emit(Event::Link(LinkState::Failed { reason })));
+        if previews_changed {
+            self.emit_chats(out);
+        }
     }
 
     /// Drops what waited on the link: none of its answers can arrive any more, and a poll or
     /// refresh left due would go to the next link before its startup checks. An older page still
     /// loading would otherwise block `LoadOlder` until the chat is opened again.
-    fn link_gone(&mut self, now: Now, out: &mut Vec<Effect>) {
+    #[must_use]
+    fn link_gone(&mut self, now: Now, out: &mut Vec<Effect>) -> bool {
         // A link that stayed up long enough shows the Mac reachable again, so the next try waits
         // the least; one that keeps dropping soon after it connects keeps the waits growing.
         if self.connected_at.take().is_some_and(|at| {
@@ -3821,7 +4106,6 @@ impl State {
             self.tries = 0;
         }
         self.relinked = true;
-        self.invalidate_cache();
         // The next link lists the chats and reloads the open one anyway. It starts a streak of its
         // own: a window may take a connected link as a fresh start and drop what it was told,
         // so the next link that finds the database unreadable tells it again.
@@ -3850,12 +4134,25 @@ impl State {
         // Every way the state loses or stops a link passes here. An upload never dispatched `send`
         // so it is safe to mark `NotSent`; a dispatched send may have gone out (`MaybeSent`), and
         // its remote temp dir waits for the next connected link to clean up.
+        let mut affected_send_chats: Vec<i64> = Vec::new();
         let mut deferred = Vec::new();
         for send in &mut self.sends {
             match send.state {
-                SendState::Uploading => send.state = SendState::NotSent,
+                SendState::Uploading => {
+                    send.state = SendState::NotSent;
+                    if let SendTarget::Chat(chat_id) = send.target
+                        && !affected_send_chats.contains(&chat_id)
+                    {
+                        affected_send_chats.push(chat_id);
+                    }
+                }
                 SendState::Sending => {
                     send.state = SendState::MaybeSent;
+                    if let SendTarget::Chat(chat_id) = send.target
+                        && !affected_send_chats.contains(&chat_id)
+                    {
+                        affected_send_chats.push(chat_id);
+                    }
                     if let Some(staged) = send.attachment.as_mut().and_then(|att| att.staged.take())
                     {
                         deferred.push(staged);
@@ -3872,6 +4169,14 @@ impl State {
         {
             direct.resolved_chat_id = Some(chat_id);
         }
+        // Refresh affected previews before clearing `chat_cache` so any cached chat reverts to its
+        // newest stored row instead of retaining a failed send preview. Callers emit `Event::Chats`
+        // after their `LinkState` transition so link-state events keep priority ordering.
+        let mut previews_changed = false;
+        for chat_id in affected_send_chats {
+            previews_changed |= self.refresh_chat_preview_for_chat(chat_id);
+        }
+        self.invalidate_cache();
         // The lane belonged to the child that is gone.
         self.blocked = false;
         if matches!(self.contacts, Contacts::Polling { .. }) {
@@ -3887,6 +4192,7 @@ impl State {
         self.send_status_in_flight = None;
         self.send_status_poll = None;
         self.delivery_cache.clear();
+        previews_changed
     }
 
     fn invalidate_cache(&mut self) {
@@ -3979,6 +4285,11 @@ impl State {
             return;
         };
         let names_changed = self.absorb_batch_meta(&rows);
+        let mut previews_changed = if names_changed {
+            self.refresh_known_chat_previews()
+        } else {
+            false
+        };
         if is_adopted {
             if let Some(open) = &mut self.open {
                 open.merge_rows(rows);
@@ -3988,6 +4299,7 @@ impl State {
                 open.stale = false;
                 open.loaded = true;
             }
+            previews_changed |= self.refresh_chat_preview_for_chat(chat_id);
             self.schedule_initial_previews(out);
         } else if !in_flight.dirty
             && epoch == self.prefetch_epoch
@@ -3999,10 +4311,20 @@ impl State {
         {
             let mut loaded: Vec<Loaded> = rows.into_iter().map(Loaded::new).collect();
             loaded.sort_by_key(|m| (m.created_at, m.id));
+            if let Some(is_group) = self.chat_is_group(chat_id) {
+                previews_changed |= refresh_chat_preview_from_messages(
+                    &mut self.chat_previews,
+                    &self.names,
+                    chat_id,
+                    is_group,
+                    &loaded,
+                    &self.sends,
+                );
+            }
             self.chat_cache
                 .insert_prefetch(chat_id, loaded, full, &self.prefetch_targets);
         }
-        if names_changed {
+        if names_changed || previews_changed {
             self.emit_chats(out);
         }
     }
@@ -4198,12 +4520,13 @@ fn latest_trackable_outgoing<'a>(
 impl Loaded {
     fn new(message: Message) -> Self {
         let unsent = message.unsent_at.is_some() || message.kind == Some(Mutation::Unsent);
-        let sender = if message.is_from_me {
-            None
+        let (sender_name, sender_handle, sender) = if message.is_from_me {
+            (None, None, None)
         } else {
-            named(message.sender_name.as_deref())
-                .or(named(message.sender.as_deref()))
-                .map(str::to_owned)
+            let name = named(message.sender_name.as_deref()).map(str::to_owned);
+            let handle = named(message.sender.as_deref()).map(str::to_owned);
+            let resolved = name.clone().or_else(|| handle.clone());
+            (name, handle, resolved)
         };
         Self {
             id: message.id,
@@ -4211,6 +4534,8 @@ impl Loaded {
             created_at: message.created_at,
             from_me: message.is_from_me,
             sender,
+            sender_name,
+            sender_handle,
             // An unsent message keeps neither its text, reactions, nor attachments so withdrawn
             // content cannot stay visible or openable.
             text: if unsent {
@@ -4232,6 +4557,17 @@ impl Loaded {
                 message.attachments
             },
         }
+    }
+
+    fn resolved_sender<'a>(&'a self, names: &'a HashMap<String, String>) -> Option<&'a str> {
+        self.sender_name
+            .as_deref()
+            .or_else(|| {
+                self.sender_handle
+                    .as_deref()
+                    .and_then(|handle| names.get(handle).map(String::as_str))
+            })
+            .or(self.sender_handle.as_deref())
     }
 
     /// The row as drawn; `loaded` is the whole chat, for finding what a reply answers.
@@ -4827,18 +5163,245 @@ fn parse<T: DeserializeOwned>(result: Result<Value, RpcError>) -> Option<T> {
     serde_json::from_value(result.ok()?).ok()
 }
 
-fn chat_view(chat: &Chat, names: &HashMap<String, String>, seen: &SeenMap) -> ChatView {
+fn stored_live_messages<'a>(
+    open: Option<&'a Open>,
+    chat_cache: &'a ChatCache,
+    chat_id: i64,
+) -> Option<&'a [Loaded]> {
+    if let Some(open) = open.filter(|open| {
+        open.chat_id == chat_id && !open.has_newer && (open.loaded || !open.messages.is_empty())
+    }) {
+        return Some(&open.messages);
+    }
+    chat_cache
+        .entries
+        .iter()
+        .find(|cached| cached.chat_id == chat_id)
+        .map(|cached| cached.messages.as_slice())
+}
+
+fn chat_view(
+    chat: &Chat,
+    names: &HashMap<String, String>,
+    seen: &SeenMap,
+    previews: &HashMap<i64, ChatPreview>,
+) -> ChatView {
     ChatView {
         id: chat.id,
         guid: chat.guid.clone(),
         title: chat_title(chat, names),
         last_message_at: chat.last_message_at,
+        last_message_preview: previews.get(&chat.id).map(|preview| preview.text.clone()),
         unread: chat.unread_count.is_some_and(|n| n > 0)
             && unseen(chat.last_message_at, seen.get(&chat.guid)),
         is_group: chat.is_group,
         known_contact: chat_is_known(chat, names),
         search_terms: chat_search_terms(chat, names),
     }
+}
+
+fn collapse_preview_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch == ATTACHMENT_PLACEHOLDER {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    debug_assert!(max_chars > 0);
+    let mut chars = text.char_indices();
+    if let Some((idx, _)) = chars.nth(max_chars - 1)
+        && chars.next().is_some()
+    {
+        let mut out = text.get(..idx).unwrap_or(text).to_owned();
+        out.push('…');
+        return out;
+    }
+    text.to_owned()
+}
+
+fn attachment_display_name(attachment: &Attachment) -> Option<&str> {
+    named(attachment.transfer_name.as_deref()).or_else(|| {
+        named(attachment.filename.as_deref()).and_then(|path| named(path.rsplit('/').next()))
+    })
+}
+
+fn format_attachments_summary<'a>(
+    attachments: impl Iterator<Item = (AttachmentKind, Option<&'a str>)>,
+) -> Option<String> {
+    let mut count = 0usize;
+    let mut all_photos = true;
+    let mut first_kind = None;
+    let mut first_name: Option<String> = None;
+    for (kind, name) in attachments {
+        count += 1;
+        if kind != AttachmentKind::Photo {
+            all_photos = false;
+        }
+        if count == 1 {
+            first_kind = Some(kind);
+            first_name = name.map(collapse_preview_text).filter(|s| !s.is_empty());
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if all_photos {
+        return Some(if count == 1 {
+            "Photo".to_owned()
+        } else {
+            format!("{count} Photos")
+        });
+    }
+    if count == 1
+        && first_kind == Some(AttachmentKind::File)
+        && let Some(name) = first_name
+    {
+        return Some(name);
+    }
+    Some(if count == 1 {
+        "Attachment".to_owned()
+    } else {
+        format!("{count} Attachments")
+    })
+}
+
+fn format_preview_parts<'a>(
+    from_me: bool,
+    sender: Option<&str>,
+    unsent: bool,
+    text: &str,
+    attachments: impl Iterator<Item = (AttachmentKind, Option<&'a str>)>,
+    is_group: bool,
+) -> String {
+    let content = if unsent {
+        "Message unsent".to_owned()
+    } else {
+        let collapsed = collapse_preview_text(text);
+        if collapsed.is_empty() {
+            format_attachments_summary(attachments)
+                .unwrap_or_else(|| "Unsupported message".to_owned())
+        } else {
+            collapsed
+        }
+    };
+    let combined = if from_me {
+        format!("You: {content}")
+    } else if is_group
+        && let Some(sender) = sender.map(collapse_preview_text).filter(|s| !s.is_empty())
+    {
+        format!("{sender}: {content}")
+    } else {
+        content
+    };
+    truncate_preview(&combined, PREVIEW_MAX_CHARS)
+}
+
+fn format_chat_preview(
+    message: &Loaded,
+    is_group: bool,
+    names: &HashMap<String, String>,
+) -> String {
+    let attachments = message.attachments.iter().map(|att| {
+        let kind = if att.missing {
+            AttachmentKind::Missing
+        } else if is_photo(att) {
+            AttachmentKind::Photo
+        } else {
+            AttachmentKind::File
+        };
+        (kind, attachment_display_name(att))
+    });
+    format_preview_parts(
+        message.from_me,
+        message.resolved_sender(names),
+        message.unsent,
+        &message.text,
+        attachments,
+        is_group,
+    )
+}
+
+fn format_outgoing_preview(send: &Outgoing) -> String {
+    let attachments = send
+        .attachment
+        .as_ref()
+        .map(|att| (att.kind, Some(att.name.as_str())))
+        .into_iter();
+    format_preview_parts(true, None, false, &send.text, attachments, false)
+}
+
+fn set_chat_preview(
+    chat_previews: &mut HashMap<i64, ChatPreview>,
+    chat_id: i64,
+    message_id: Option<i64>,
+    text: String,
+) -> bool {
+    if let Some(existing) = chat_previews.get_mut(&chat_id) {
+        let changed = existing.text != text;
+        existing.message_id = message_id;
+        existing.text = text;
+        return changed;
+    }
+    chat_previews.insert(chat_id, ChatPreview { message_id, text });
+    true
+}
+
+fn send_is_newer_than_stored(send: &Outgoing, stored: Option<&Loaded>) -> bool {
+    let Some(stored) = stored else {
+        return true;
+    };
+    if let Some(send_id) = send.id {
+        return send_id > stored.id;
+    }
+    if let Some(after) = send.after {
+        return stored.id <= after;
+    }
+    send.at >= stored.created_at
+}
+
+fn refresh_chat_preview_from_messages(
+    chat_previews: &mut HashMap<i64, ChatPreview>,
+    names: &HashMap<String, String>,
+    chat_id: i64,
+    is_group: bool,
+    stored: &[Loaded],
+    sends: &[Outgoing],
+) -> bool {
+    let newest_stored = stored.last();
+    let newest_send = sends.iter().rev().find(|send| {
+        send.target == SendTarget::Chat(chat_id)
+            && matches!(
+                send.state,
+                SendState::Uploading | SendState::Sending | SendState::Sent
+            )
+    });
+    if let Some(send) = newest_send
+        && send_is_newer_than_stored(send, newest_stored)
+    {
+        let text = format_outgoing_preview(send);
+        return set_chat_preview(chat_previews, chat_id, None, text);
+    }
+    if let Some(message) = newest_stored {
+        let text = format_chat_preview(message, is_group, names);
+        return set_chat_preview(chat_previews, chat_id, Some(message.id), text);
+    }
+    chat_previews.remove(&chat_id).is_some()
 }
 
 /// Whether `chat` belongs to a known contact: a 1:1 chat with a contact name or learned handle,
@@ -11627,12 +12190,12 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_runs_one_at_a_time_when_idle_and_populates_cache_without_previews_or_events() {
+    fn prefetch_populates_chat_preview_and_emits_chats_without_photo_previews() {
         let mut run = prefetch_ready(
             Some(PreviewSettings {
                 prefetch_max_bytes: 10 * 1024 * 1024,
             }),
-            1..=5,
+            1..=25,
         );
         opened(&mut run, 1, fixture("history-direct.json"));
 
@@ -11662,6 +12225,14 @@ mod tests {
                 .any(|e| matches!(e, Event::Conversation(_))),
             "background prefetch must not emit conversation event: {effects:?}"
         );
+        let list =
+            chat_list(&effects).expect("prefetch must emit Event::Chats when preview populates");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 2)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("Here is the menu")
+        );
         assert_eq!(
             tags(&effects),
             [Tag::Prefetch { chat_id: 3, epoch }],
@@ -11676,6 +12247,13 @@ mod tests {
             requests(&effects).is_empty(),
             "duplicates, open chat 1, and unknown chat 999 must not be requested: {effects:?}"
         );
+        let list = chat_list(&effects).expect("prefetch for chat 3 must emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 3)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("c3-m303")
+        );
 
         let effects = run.handle(open(2));
         assert_eq!(requests(&effects), []);
@@ -11687,6 +12265,30 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::ConvertPreview(_))),
             "opening prefetched chat must schedule initial photo previews: {effects:?}"
+        );
+
+        // Evict chat 2 and chat 3 from `chat_cache` by opening 22 other chats; previews must persist.
+        for cid in 4..=25 {
+            opened(&mut run, cid, page_for_chat(cid, 400 + cid..402 + cid));
+        }
+        assert!(!run.state.chat_cache.contains_chat(2));
+        assert!(!run.state.chat_cache.contains_chat(3));
+        run.tick_at(Timing::default().chats_refresh);
+        let mut refreshed = chats_list_with_ids(1..=25);
+        refreshed["chats"][24]["unread_count"] = json!(1);
+        let list = chat_list(&run.answer(run.list_tag(), refreshed))
+            .expect("chats.list refresh emits updated ChatView list");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 2)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("Here is the menu")
+        );
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 3)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("c3-m303")
         );
     }
 
@@ -14282,5 +14884,382 @@ mod tests {
                 }))
             )]
         );
+    }
+
+    #[test]
+    fn format_chat_preview_rules() {
+        let names = HashMap::from([("+15555550102".to_owned(), "Sam".to_owned())]);
+        let loaded_from = |value: Value| Loaded::new(serde_json::from_value(value).unwrap());
+
+        let incoming_control = loaded_from(json!({
+            "id": 1, "chat_id": 1, "guid": "P1", "sender": "+15555550101",
+            "is_from_me": false, "text": "Hello\n\tworld", "created_at": at(1),
+        }));
+        assert_eq!(
+            format_chat_preview(&incoming_control, false, &names),
+            "Hello world"
+        );
+
+        let outgoing = loaded_from(json!({
+            "id": 2, "chat_id": 1, "guid": "P2", "sender": "+15555550100",
+            "is_from_me": true, "text": "On my way", "created_at": at(2),
+        }));
+        assert_eq!(
+            format_chat_preview(&outgoing, false, &names),
+            "You: On my way"
+        );
+
+        let group_sam = loaded_from(json!({
+            "id": 3, "chat_id": 2, "guid": "P3", "sender": "+15555550102",
+            "is_from_me": false, "text": "Coffee?", "created_at": at(3),
+        }));
+        assert_eq!(
+            format_chat_preview(&group_sam, true, &names),
+            "Sam: Coffee?"
+        );
+
+        let single_photo = loaded_from(json!({
+            "id": 4, "chat_id": 1, "guid": "P4", "sender": "+15555550101",
+            "is_from_me": false, "text": "", "created_at": at(4),
+            "attachments": [{"mime_type": "image/jpeg", "transfer_name": "pic.jpg"}],
+        }));
+        assert_eq!(format_chat_preview(&single_photo, false, &names), "Photo");
+
+        let two_outgoing_photos = loaded_from(json!({
+            "id": 5, "chat_id": 1, "guid": "P5", "sender": "+15555550100",
+            "is_from_me": true, "text": "", "created_at": at(5),
+            "attachments": [
+                {"mime_type": "image/jpeg", "transfer_name": "a.jpg"},
+                {"mime_type": "image/png", "transfer_name": "b.png"},
+            ],
+        }));
+        assert_eq!(
+            format_chat_preview(&two_outgoing_photos, false, &names),
+            "You: 2 Photos"
+        );
+
+        let single_file = loaded_from(json!({
+            "id": 6, "chat_id": 1, "guid": "P6", "sender": "+15555550101",
+            "is_from_me": false, "text": "", "created_at": at(6),
+            "attachments": [{"mime_type": "application/pdf", "transfer_name": "report.pdf"}],
+        }));
+        assert_eq!(
+            format_chat_preview(&single_file, false, &names),
+            "report.pdf"
+        );
+
+        let two_mixed = loaded_from(json!({
+            "id": 7, "chat_id": 1, "guid": "P7", "sender": "+15555550101",
+            "is_from_me": false, "text": "", "created_at": at(7),
+            "attachments": [
+                {"mime_type": "image/jpeg", "transfer_name": "a.jpg"},
+                {"mime_type": "application/pdf", "transfer_name": "report.pdf"},
+            ],
+        }));
+        assert_eq!(
+            format_chat_preview(&two_mixed, false, &names),
+            "2 Attachments"
+        );
+
+        let unsent = loaded_from(json!({
+            "id": 8, "chat_id": 1, "guid": "P8", "sender": "+15555550101",
+            "is_from_me": false, "text": "withdrawn", "unsent_at": at(8),
+            "created_at": at(8),
+        }));
+        assert_eq!(
+            format_chat_preview(&unsent, false, &names),
+            "Message unsent"
+        );
+
+        let unsupported = loaded_from(json!({
+            "id": 9, "chat_id": 1, "guid": "P9", "sender": "+15555550101",
+            "is_from_me": false, "text": "", "created_at": at(9),
+        }));
+        assert_eq!(
+            format_chat_preview(&unsupported, false, &names),
+            "Unsupported message"
+        );
+
+        let long_emoji = "\u{1F389}".repeat(130);
+        let emoji_msg = loaded_from(json!({
+            "id": 10, "chat_id": 1, "guid": "P10", "sender": "+15555550101",
+            "is_from_me": false, "text": long_emoji, "created_at": at(10),
+        }));
+        let truncated = format_chat_preview(&emoji_msg, false, &names);
+        assert_eq!(truncated.chars().count(), 120);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated, format!("{}…", "\u{1F389}".repeat(119)));
+    }
+
+    #[test]
+    fn watch_arrival_updates_preview_and_older_mutation_does_not_clobber() {
+        let mut run = ready_run();
+
+        // Reaction rows do not populate message preview.
+        run.handle(notify(&fixture("notify-reaction.json")));
+        assert!(run.state.chat_previews.is_empty());
+
+        // Live non-reaction arrival for uncached chat 1 populates preview and emits Event::Chats.
+        let effects = run.handle(notify(&fixture("notify-new.json")));
+        let list = chat_list(&effects).expect("live arrival must emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 1)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("Running late")
+        );
+
+        // Live edit and unsend for an older message_id (200) must leave tracked 301 unchanged.
+        let mut older_edit = fixture("notify-edited.json");
+        older_edit["params"]["message"]["id"] = json!(200);
+        older_edit["params"]["message"]["guid"] = json!("MSG-0200");
+        older_edit["params"]["message"]["text"] = json!("Older message edit");
+        let effects = run.handle(notify(&older_edit));
+        assert!(chat_list(&effects).is_none());
+        assert_eq!(
+            run.state.chat_previews.get(&1).map(|p| p.text.as_str()),
+            Some("Running late")
+        );
+
+        let mut older_unsend = fixture("notify-unsent.json");
+        older_unsend["params"]["message"]["id"] = json!(200);
+        older_unsend["params"]["message"]["guid"] = json!("MSG-0200");
+        let effects = run.handle(notify(&older_unsend));
+        assert!(chat_list(&effects).is_none());
+        assert_eq!(
+            run.state.chat_previews.get(&1).map(|p| p.text.as_str()),
+            Some("Running late")
+        );
+
+        // Live edit matching tracked message_id 301 updates preview and emits Event::Chats.
+        let effects = run.handle(notify(&fixture("notify-edited.json")));
+        let list = chat_list(&effects).expect("latest edit must emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 1)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("Running a bit late")
+        );
+
+        // Live unsend matching tracked message_id 301 updates preview and emits Event::Chats.
+        let effects = run.handle(notify(&fixture("notify-unsent.json")));
+        let list = chat_list(&effects).expect("latest unsend must emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 1)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("Message unsent")
+        );
+    }
+
+    #[test]
+    fn active_send_updates_preview_and_failed_send_reverts() {
+        // 1. Chat with stored rows reverts back to newest stored message on NotSent / MaybeSent.
+        let mut run = chat_open();
+        let effects = run.handle(say("On my way"));
+        let list = chat_list(&effects).expect("sending text must emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 1)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("You: On my way")
+        );
+
+        let effects = run.answer_error(send_tag(1), delivery_error(-32603, true, "not_started"));
+        let list = chat_list(&effects).expect("NotSent must revert preview and emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 1)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("hello")
+        );
+
+        let effects = run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/pic.png"),
+            text: None,
+        }));
+        let list = chat_list(&effects).expect("Uploading attachment must emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 1)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("You: Photo")
+        );
+        let staged = StagedFile {
+            remote_path: "/tmp/tapback-send.rev1/pic.png".to_owned(),
+            cleanup_dir: Some("/tmp/tapback-send.rev1".to_owned()),
+        };
+        run.handle(Input::Staged(StageOutcome {
+            local: 2,
+            result: Ok(staged),
+        }));
+        let effects = run.answer_error(send_tag(2), maybe_sent());
+        let list =
+            chat_list(&effects).expect("MaybeSent must revert preview and emit Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 1)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("hello")
+        );
+
+        // 2. Chat with no stored rows reverts to None when send fails.
+        run.handle(open(4));
+        run.answer(run.tag(4, false), json!({ "messages": [] }));
+        let effects = run.handle(say("First message"));
+        let list = chat_list(&effects).expect("active send on empty chat emits Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 4)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("You: First message")
+        );
+
+        let effects = run.answer_error(send_tag(3), maybe_sent());
+        let list = chat_list(&effects).expect("MaybeSent on empty chat emits Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 4)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            None
+        );
+
+        // Uploading failure on empty chat also reverts to None.
+        let effects = run.handle(Input::Action(Action::SendAttachment {
+            path: PathBuf::from("/synthetic/local/report.pdf"),
+            text: None,
+        }));
+        let list = chat_list(&effects).expect("Uploading file on empty chat emits Event::Chats");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 4)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            Some("You: report.pdf")
+        );
+        let effects = run.handle(Input::Staged(StageOutcome {
+            local: 4,
+            result: Err("upload failed".to_owned()),
+        }));
+        let list = chat_list(&effects).expect("Failed upload on empty chat reverts to None");
+        assert_eq!(
+            list.iter()
+                .find(|c| c.id == 4)
+                .and_then(|c| c.last_message_preview.as_deref()),
+            None
+        );
+    }
+
+    fn chat_preview_of(list: &[ChatView], chat_id: i64) -> Option<&str> {
+        list.iter()
+            .find(|c| c.id == chat_id)
+            .and_then(|c| c.last_message_preview.as_deref())
+    }
+
+    fn group_batch(
+        id: i64,
+        chat_id: i64,
+        sender: &str,
+        sender_name: Option<&str>,
+        text: &str,
+    ) -> Value {
+        json!({
+            "messages": [{
+                "id": id,
+                "chat_id": chat_id,
+                "guid": format!("G{id}"),
+                "sender": sender,
+                "sender_name": sender_name,
+                "is_from_me": false,
+                "text": text,
+                "created_at": "2026-12-09T11:00:00.000Z"
+            }]
+        })
+    }
+
+    #[test]
+    fn contacts_ready_refreshes_group_preview_sender_and_chats_list_prunes() {
+        let mut run = Run::new();
+        run.connect(pending());
+        let initial_chats = json!({
+            "chats": [
+                {
+                    "id": 1, "guid": "iMessage;-;+15555550102", "name": "+15555550102",
+                    "contact_name": "", "identifier": "+15555550102",
+                    "last_message_at": "2026-12-09T12:30:00.000Z", "is_group": false,
+                    "participants": ["+15555550102"]
+                },
+                {
+                    "id": 2, "guid": "iMessage;+;chat000000000000001", "name": "Weekend plans",
+                    "display_name": "Weekend plans", "identifier": "chat000000000000001",
+                    "last_message_at": "2026-12-09T11:00:00.000Z", "is_group": true,
+                    "participants": ["+15555550101", "+15555550102"]
+                },
+                {
+                    "id": 3, "guid": "iMessage;+;chat000000000000002", "name": "Hike crew",
+                    "display_name": "Hike crew", "identifier": "chat000000000000002",
+                    "last_message_at": "2026-12-09T10:00:00.000Z", "is_group": true,
+                    "participants": ["+15555550103", "+15555550104"]
+                }
+            ]
+        });
+        run.answer(run.list_tag(), initial_chats.clone());
+
+        // Open group chat 3 then switch to group chat 2 so chat 3 is cached and chat 2 is open,
+        // both with unresolved handle senders before Contacts::Ready.
+        opened(
+            &mut run,
+            3,
+            group_batch(302, 3, "+15555550103", None, "Trailhead?"),
+        );
+        opened(
+            &mut run,
+            2,
+            group_batch(202, 2, "+15555550102", None, "Coffee?"),
+        );
+        run.handle(prefetch_chats(vec![3]));
+        assert_eq!(
+            run.state.chat_previews.get(&2).map(|p| p.text.as_str()),
+            Some("+15555550102: Coffee?")
+        );
+        assert_eq!(
+            run.state.chat_previews.get(&3).map(|p| p.text.as_str()),
+            Some("+15555550103: Trailhead?")
+        );
+
+        run.tick_at(Timing::default().contacts_poll);
+        run.answer(CONTACTS, ready());
+        let list_tag = run.list_tag();
+        let reload_tag = run.tag(2, false);
+
+        // chats.list resolves +15555550102 -> "Sam", refreshing open group chat 2's preview prefix.
+        let mut resolved_chats = initial_chats;
+        resolved_chats["chats"][0]["name"] = json!("Sam");
+        resolved_chats["chats"][0]["contact_name"] = json!("Sam");
+        let list = chat_list(&run.answer(list_tag, resolved_chats.clone()))
+            .expect("resolved contacts chats.list emits Event::Chats");
+        assert_eq!(chat_preview_of(&list, 2), Some("Sam: Coffee?"));
+
+        // Reload open chat 2 completes and re-arms prefetch for chat 3 with resolved sender_name.
+        let effects = run.answer(
+            reload_tag,
+            group_batch(202, 2, "+15555550102", Some("Sam"), "Coffee?"),
+        );
+        let [Tag::Prefetch { chat_id: 3, epoch }] = tags(&effects)[..] else {
+            panic!("expected re-triggered prefetch for chat 3: {effects:?}");
+        };
+        let effects = run.answer(
+            Tag::Prefetch { chat_id: 3, epoch },
+            group_batch(302, 3, "+15555550103", Some("Jordan"), "Trailhead?"),
+        );
+        let list = chat_list(&effects).expect("refreshed prefetch for chat 3 emits Event::Chats");
+        assert_eq!(chat_preview_of(&list, 3), Some("Jordan: Trailhead?"));
+
+        // Removing chat 3 from chats.list prunes its entry from chat_previews.
+        let refresh_at = run.at + Timing::default().chats_refresh;
+        run.tick_at(refresh_at);
+        resolved_chats["chats"].as_array_mut().unwrap().pop();
+        run.answer(run.list_tag(), resolved_chats);
+        assert!(run.state.chat_previews.contains_key(&2));
+        assert!(!run.state.chat_previews.contains_key(&3));
     }
 }

@@ -22,6 +22,7 @@ const QString kMaximizedKey = QStringLiteral("window/maximized");
 const QString kSidebarWidthKey = QStringLiteral("ui/sidebarWidth");
 const QString kWindowTextSizeKey = QStringLiteral("ui/windowTextSize");
 const QString kKnownContactsOnlyKey = QStringLiteral("ui/knownContactsOnly");
+const QString kUseImessageBlueKey = QStringLiteral("appearance/useImessageBlue");
 
 const QSize kDefaultWindowSize(1080, 720);
 constexpr int kDefaultSidebarWidth = 280;
@@ -291,4 +292,17 @@ void WindowSettings::setKnownContactsOnly(bool on) {
     }
     store_->setValue(kKnownContactsOnlyKey, on);
     emit knownContactsOnlyChanged();
+}
+
+bool WindowSettings::useImessageBlue() const {
+    // Require exact "true" because QVariant("yes").toBool() evaluates true for arbitrary text.
+    return store_->value(kUseImessageBlueKey).toString() == QLatin1String("true");
+}
+
+void WindowSettings::setUseImessageBlue(bool on) {
+    if (on == useImessageBlue()) {
+        return;
+    }
+    store_->setValue(kUseImessageBlueKey, on);
+    emit useImessageBlueChanged();
 }

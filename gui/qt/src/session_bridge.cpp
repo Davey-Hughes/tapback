@@ -15,7 +15,7 @@
 
 namespace {
 
-constexpr size_t kPrefetchChatLimit = 10;
+constexpr size_t kPrefetchChatLimit = 16;
 constexpr size_t kMaxSentAttachmentHistory = 64;
 
 bool stagedAttachmentEquals(const tapback_ffi::StagedAttachmentInfo &a,
@@ -35,7 +35,8 @@ QString stagedAttachmentKindString(tapback_ffi::AttachmentKind kind) {
 SessionBridge::SessionBridge(std::unique_ptr<SessionPort> port, bool readOnly,
                              WindowSettings *settings, Clock clock,
                              ClipboardImageReader clipboardReader,
-                             std::chrono::milliseconds searchDebounce, QObject *parent)
+                             std::chrono::milliseconds searchDebounce,
+                             std::chrono::milliseconds activityClearDelay, QObject *parent)
     : QObject(parent), port_(std::move(port)), readOnly_(readOnly), settings_(settings),
       clock_(clock ? std::move(clock) : [] { return QDateTime::currentDateTime(); }),
       clipboardReader_(clipboardReader
@@ -44,8 +45,9 @@ SessionBridge::SessionBridge(std::unique_ptr<SessionPort> port, bool readOnly,
                                  const QClipboard *cb = QGuiApplication::clipboard();
                                  return cb ? cb->image() : QImage();
                              }),
-      searchDebounce_(searchDebounce), chats_(new ChatsModel(this)),
-      messages_(new MessagesModel(this)), search_(new SearchModel(this)),
+      searchDebounce_(searchDebounce), activityClearDelay_(activityClearDelay),
+      chats_(new ChatsModel(this)), messages_(new MessagesModel(this)),
+      search_(new SearchModel(this)),
       newChat_(new NewChatModel(
           [this](const std::string &a, const std::string &b) {
               return port_->handlesMatch(a, b);
@@ -57,6 +59,15 @@ SessionBridge::SessionBridge(std::unique_ptr<SessionPort> port, bool readOnly,
 
     searchDebounceTimer_.setSingleShot(true);
     connect(&searchDebounceTimer_, &QTimer::timeout, this, &SessionBridge::submitSearchNow);
+
+    activityClearTimer_.setSingleShot(true);
+    connect(&activityClearTimer_, &QTimer::timeout, this, [this] {
+        if (!closing_.load(std::memory_order_acquire) && !activityFetching_ &&
+            !activityDismissible_) {
+            setActivityText(QString());
+            syncHasDismissibleStatus();
+        }
+    });
 
     if (settings_) {
         knownContactsOnly_ = settings_->knownContactsOnly();
@@ -77,6 +88,7 @@ SessionBridge::SessionBridge(std::unique_ptr<SessionPort> port, bool readOnly,
 
 SessionBridge::~SessionBridge() {
     searchDebounceTimer_.stop();
+    activityClearTimer_.stop();
     closing_.store(true, std::memory_order_release);
     if (port_) {
         port_->close();
@@ -116,11 +128,20 @@ qint64 SessionBridge::activeChatId() const { return activeChatId_; }
 
 QString SessionBridge::activeTitle() const { return activeTitle_; }
 
+QString SessionBridge::activeAvatarInitials() const { return activeAvatarInitials_; }
+
+QColor SessionBridge::activeAvatarColor() const { return activeAvatarColor_; }
+
 bool SessionBridge::activeIsGroup() const { return activeIsGroup_; }
 
 bool SessionBridge::isDirect() const { return isDirect_; }
 
 QString SessionBridge::directTo() const { return directTo_; }
+
+bool SessionBridge::hasDismissibleStatus() const {
+    return (activityDismissible_ && !activityFetching_ && !activityText_.isEmpty()) ||
+           (noticeDismissible_ && !noticeText_.isEmpty());
+}
 
 bool SessionBridge::canSend() const { return computeCanSend(); }
 
@@ -257,6 +278,7 @@ void SessionBridge::sendCurrentDraft() {
         return;
     }
     if (auto stagedIt = stagedAttachments_.find(*target); stagedIt != stagedAttachments_.end()) {
+        dismissTransientStatus();
         const tapback_ffi::StagedAttachmentInfo staged = std::move(stagedIt.value());
         stagedAttachments_.erase(stagedIt);
         emit stagedAttachmentChanged();
@@ -285,6 +307,7 @@ void SessionBridge::sendCurrentDraft() {
     if (text.trimmed().isEmpty()) {
         return;
     }
+    dismissTransientStatus();
     drafts_.remove(*target);
     emit draftTextChanged();
     pendingRecenter_.reset();
@@ -354,7 +377,7 @@ void SessionBridge::retryFailedMessage(qint64 localId) {
                 const QString err = inspect.error.isEmpty()
                                         ? QStringLiteral("file no longer available")
                                         : inspect.error;
-                setActivityText(QStringLiteral("Cannot re-attach: %1").arg(err));
+                setErrorActivityText(QStringLiteral("Cannot re-attach: %1").arg(err));
             }
             restoredAny = true;
         }
@@ -384,8 +407,35 @@ void SessionBridge::setKnownContactsOnly(bool on) {
     }
 }
 
+void SessionBridge::setVisibleChatRange(int firstRow, int count) {
+    const int clampedFirst = std::max(0, firstRow);
+    const int clampedCount = std::max(0, count);
+    if (clampedFirst == visibleChatFirst_ && clampedCount == visibleChatCount_) {
+        return;
+    }
+    visibleChatFirst_ = clampedFirst;
+    visibleChatCount_ = clampedCount;
+    updatePrefetch();
+}
+
+void SessionBridge::dismissTransientStatus() {
+    if (activityDismissible_ && !activityFetching_) {
+        activityDismissible_ = false;
+        setActivityText(QString());
+    }
+    if (noticeDismissible_) {
+        noticeDismissible_ = false;
+        if (activeNotice_.has_value() && *activeNotice_ == tapback_ffi::Notice::kUploadFailed) {
+            activeNotice_.reset();
+        }
+        setNoticeText(QString());
+    }
+    syncHasDismissibleStatus();
+}
+
 void SessionBridge::quit() {
     searchDebounceTimer_.stop();
+    activityClearTimer_.stop();
     closing_.store(true, std::memory_order_release);
     if (port_) {
         port_->close();
@@ -476,7 +526,6 @@ void SessionBridge::openSearchHit(qint64 chatId, qint64 messageId, qint64 at,
         return;
     }
     const QString trimmedQuery = query.trimmed();
-    cancelSearch();
     pendingDirectTo_.reset();
     closingDirect_ = closingDirect_ || isDirect_;
     pendingRecenter_.reset();
@@ -609,7 +658,8 @@ bool SessionBridge::stageAttachmentFile(const QString &path) {
         return false;
     }
     if (readOnly_) {
-        setActivityText(QStringLiteral("Read-only mode"));
+        dismissTransientStatus();
+        setErrorActivityText(QStringLiteral("Read-only mode"));
         return false;
     }
     const auto target = activeComposeTarget();
@@ -617,16 +667,19 @@ bool SessionBridge::stageAttachmentFile(const QString &path) {
         return false;
     }
     if (!computeCanSend()) {
-        setActivityText(linkConnected_ ? QStringLiteral("Cannot send in this chat")
-                                       : QStringLiteral("Disconnected — cannot attach"));
+        dismissTransientStatus();
+        setErrorActivityText(linkConnected_ ? QStringLiteral("Cannot send in this chat")
+                                            : QStringLiteral("Disconnected — cannot attach"));
         return false;
     }
     const AttachmentInspectResult result = port_->inspectAttachment(path.toStdString());
     if (!result.info.has_value()) {
-        setActivityText(result.error.isEmpty() ? QStringLiteral("Couldn't attach file")
-                                               : result.error);
+        dismissTransientStatus();
+        setErrorActivityText(result.error.isEmpty() ? QStringLiteral("Couldn't attach file")
+                                                    : result.error);
         return false;
     }
+    dismissTransientStatus();
     setStagedAttachment(*target, *result.info);
     emit focusComposeRequested();
     return true;
@@ -640,7 +693,8 @@ bool SessionBridge::stageAttachmentUrl(const QUrl &url) {
         return stageAttachmentFile(url.toLocalFile());
     }
     if (!url.isEmpty()) {
-        setActivityText(QStringLiteral("Only local files can be attached"));
+        dismissTransientStatus();
+        setErrorActivityText(QStringLiteral("Only local files can be attached"));
     }
     return false;
 }
@@ -655,7 +709,8 @@ bool SessionBridge::stageDroppedUrls(const QList<QUrl> &urls) {
         }
     }
     if (!urls.isEmpty()) {
-        setActivityText(QStringLiteral("Only local files can be attached"));
+        dismissTransientStatus();
+        setErrorActivityText(QStringLiteral("Only local files can be attached"));
     }
     return false;
 }
@@ -675,7 +730,8 @@ bool SessionBridge::pasteClipboardImage() {
     QByteArray encoded;
     QBuffer buffer(&encoded);
     if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG") || encoded.isEmpty()) {
-        setActivityText(QStringLiteral("Couldn't encode clipboard image"));
+        dismissTransientStatus();
+        setErrorActivityText(QStringLiteral("Couldn't encode clipboard image"));
         return true;
     }
     std::vector<uint8_t> bytes(reinterpret_cast<const uint8_t *>(encoded.constData()),
@@ -683,10 +739,13 @@ bool SessionBridge::pasteClipboardImage() {
                                    encoded.size());
     const AttachmentInspectResult result = port_->saveClipboardImage(bytes, "png");
     if (!result.info.has_value()) {
-        setActivityText(result.error.isEmpty() ? QStringLiteral("Couldn't save clipboard image")
-                                               : result.error);
+        dismissTransientStatus();
+        setErrorActivityText(result.error.isEmpty()
+                                 ? QStringLiteral("Couldn't save clipboard image")
+                                 : result.error);
         return true;
     }
+    dismissTransientStatus();
     setStagedAttachment(*target, *result.info);
     emit focusComposeRequested();
     return true;
@@ -755,7 +814,7 @@ void SessionBridge::handleEvent(tapback_ffi::Event event) {
                     pendingRecenter_.reset();
                 }
                 emitSnapshotChanges(before);
-                setActivityText(QStringLiteral("Couldn't open chat"));
+                setErrorActivityText(QStringLiteral("Couldn't open chat"));
             },
             [this](const tapback_ffi::Event::kEnded &ended) { handleEnded(ended); },
         },
@@ -777,7 +836,9 @@ void SessionBridge::handleLink(const tapback_ffi::LinkState &link) {
     if (connected && activeNotice_.has_value() &&
         *activeNotice_ != tapback_ffi::Notice::kContactsUnavailable) {
         activeNotice_.reset();
+        noticeDismissible_ = false;
         setNoticeText(QString());
+        syncHasDismissibleStatus();
     }
 
     emitSnapshotChanges(before);
@@ -785,10 +846,13 @@ void SessionBridge::handleLink(const tapback_ffi::LinkState &link) {
 }
 
 void SessionBridge::handleChats(std::vector<tapback_ffi::ChatView> chats) {
+    const ActiveSnapshot before = captureSnapshot();
     const QDateTime timestamp = now();
     chats_->setChats(std::move(chats), timestamp);
     search_->setChats(chats_->allChats(), timestamp);
     newChat_->setChats(chats_->allChats(), timestamp);
+    updateActiveAvatar();
+    emitSnapshotChanges(before);
     updatePrefetch();
     maybeMarkSeen();
 }
@@ -815,6 +879,7 @@ void SessionBridge::handleConversation(const std::optional<tapback_ffi::Conversa
         pendingRecenter_.reset();
         clearSearchHighlightState();
         messages_->setConversation(std::nullopt, now());
+        updateActiveAvatar();
         emitSnapshotChanges(before);
         return;
     }
@@ -907,6 +972,7 @@ void SessionBridge::handleConversation(const std::optional<tapback_ffi::Conversa
         }
     }
 
+    updateActiveAvatar();
     emitSnapshotChanges(before);
     maybeMarkSeen();
     if (transitionedFrom.has_value() && !readOnly_) {
@@ -940,6 +1006,7 @@ void SessionBridge::handleDirectConversation(
         conversationCanSend_ = false;
         attachmentNames_.clear();
         messages_->setDirectConversation(std::nullopt, now());
+        updateActiveAvatar();
         emitSnapshotChanges(before);
         return;
     }
@@ -967,6 +1034,7 @@ void SessionBridge::handleDirectConversation(
     recordAttachmentNames(direct->messages);
     matchLocalSentAttachments(ComposeTarget::direct(directTo_), direct->messages);
     messages_->setDirectConversation(direct, now());
+    updateActiveAvatar();
     emitSnapshotChanges(before);
 }
 
@@ -982,7 +1050,27 @@ void SessionBridge::handleAttachment(const tapback_ffi::Event::kAttachment &att)
     }
     lastAttachmentKey_ = key;
     lastAttachmentName_ = name;
+    std::visit(tapback::overloaded{
+                   [this](const tapback_ffi::AttachmentState::kFetching &) {
+                       activityClearTimer_.stop();
+                       activityFetching_ = true;
+                       activityDismissible_ = false;
+                   },
+                   [this](const tapback_ffi::AttachmentState::kOpened &) {
+                       activityFetching_ = false;
+                       activityDismissible_ = false;
+                       activityClearTimer_.start(
+                           std::max(activityClearDelay_, std::chrono::milliseconds::zero()));
+                   },
+                   [this](const tapback_ffi::AttachmentState::kFailed &) {
+                       activityClearTimer_.stop();
+                       activityFetching_ = false;
+                       activityDismissible_ = true;
+                   },
+               },
+               att.state.get_variant());
     setActivityText(tapback::fmt::formatAttachmentActivity(name, att.state));
+    syncHasDismissibleStatus();
 }
 
 void SessionBridge::handleSearchResults(const tapback_ffi::Event::kSearchResults &results) {
@@ -997,7 +1085,9 @@ void SessionBridge::handleSearchResults(const tapback_ffi::Event::kSearchResults
 
 void SessionBridge::handleNotice(tapback_ffi::Notice notice) {
     activeNotice_ = notice;
+    noticeDismissible_ = (notice == tapback_ffi::Notice::kUploadFailed);
     setNoticeText(tapback::fmt::formatNotice(notice));
+    syncHasDismissibleStatus();
 }
 
 void SessionBridge::handleEnded(const tapback_ffi::Event::kEnded &ended) {
@@ -1022,7 +1112,8 @@ void SessionBridge::updatePrefetch() {
     if (!linkConnected_ || closing_.load(std::memory_order_acquire)) {
         return;
     }
-    std::vector<int64_t> targets = chats_->topChatIds(kPrefetchChatLimit);
+    std::vector<int64_t> targets =
+        chats_->prefetchChatIds(visibleChatFirst_, visibleChatCount_, kPrefetchChatLimit);
     if (targets == lastPrefetchIds_) {
         return;
     }
@@ -1237,6 +1328,8 @@ SessionBridge::ActiveSnapshot SessionBridge::captureSnapshot() const {
         .hasActiveChat = hasActiveChat_,
         .activeChatId = static_cast<qint64>(activeChatId_),
         .activeTitle = activeTitle_,
+        .activeAvatarInitials = activeAvatarInitials_,
+        .activeAvatarColor = activeAvatarColor_,
         .activeIsGroup = activeIsGroup_,
         .isDirect = isDirect_,
         .directTo = directTo_,
@@ -1268,6 +1361,12 @@ void SessionBridge::emitSnapshotChanges(const ActiveSnapshot &before) {
     }
     if (after.activeTitle != before.activeTitle) {
         emit activeTitleChanged();
+    }
+    if (after.activeAvatarInitials != before.activeAvatarInitials) {
+        emit activeAvatarInitialsChanged();
+    }
+    if (after.activeAvatarColor != before.activeAvatarColor) {
+        emit activeAvatarColorChanged();
     }
     if (after.activeIsGroup != before.activeIsGroup) {
         emit activeIsGroupChanged();
@@ -1307,6 +1406,40 @@ void SessionBridge::emitSnapshotChanges(const ActiveSnapshot &before) {
         after.searchMatchCount != before.searchMatchCount ||
         after.currentSearchMatchIndex != before.currentSearchMatchIndex) {
         emit searchHighlightChanged();
+    }
+}
+
+void SessionBridge::updateActiveAvatar() {
+    if (isDirect_) {
+        activeAvatarInitials_ = tapback::fmt::avatarInitials(directTo_);
+        activeAvatarColor_ = tapback::fmt::avatarColor(directTo_);
+        return;
+    }
+    if (!hasActiveChat_) {
+        activeAvatarInitials_.clear();
+        activeAvatarColor_ = QColor(Qt::transparent);
+        return;
+    }
+    activeAvatarInitials_ = tapback::fmt::avatarInitials(activeTitle_);
+    QString colorKey;
+    bool foundChat = false;
+    for (const tapback_ffi::ChatView &chat : chats_->allChats()) {
+        if (chat.id == activeChatId_) {
+            colorKey = QString::fromStdString(chat.guid);
+            foundChat = true;
+            break;
+        }
+    }
+    // Match ChatsModel's guid hash when the ChatView is present, even if its guid is empty;
+    // fall back to activeTitle_ only when Conversation arrives before Chats.
+    activeAvatarColor_ = tapback::fmt::avatarColor(foundChat ? colorKey : activeTitle_);
+}
+
+void SessionBridge::syncHasDismissibleStatus() {
+    const bool current = hasDismissibleStatus();
+    if (current != lastHasDismissibleStatus_) {
+        lastHasDismissibleStatus_ = current;
+        emit hasDismissibleStatusChanged();
     }
 }
 
@@ -1356,6 +1489,14 @@ void SessionBridge::setActivityText(const QString &text) {
         activityText_ = text;
         emit activityTextChanged();
     }
+}
+
+void SessionBridge::setErrorActivityText(const QString &text) {
+    activityClearTimer_.stop();
+    activityFetching_ = false;
+    activityDismissible_ = !text.isEmpty();
+    setActivityText(text);
+    syncHasDismissibleStatus();
 }
 
 void SessionBridge::setFatalError(const QString &text) {

@@ -20,10 +20,23 @@ ApplicationWindow {
            : qsTr("Tapback")
     font.pointSize: settings.windowTextSize
 
-    readonly property bool modalDialogOpen: searchDialog.opened
-                                          || newChatDialog.opened
+    readonly property bool darkTheme: root.palette.window.hslLightness < 0.5
+    readonly property color accentColor: root.settings.useImessageBlue
+                                         ? (root.darkTheme ? "#0A84FF" : "#007AFF")
+                                         : root.palette.highlight
+    readonly property color accentTextColor: root.settings.useImessageBlue
+                                             ? "#FFFFFF"
+                                             : root.palette.highlightedText
+
+    readonly property bool modalDialogOpen: newChatDialog.opened
                                           || shortcutsDialog.opened
                                           || fatalErrorDialog.opened
+
+    readonly property bool showStatusBar: !root.bridge.linkConnected
+                                        || root.bridge.canReconnect
+                                        || root.bridge.contactsLoading
+                                        || root.bridge.noticeText !== ""
+                                        || root.bridge.activityText !== ""
 
     function syncFatalDialog(): void {
         if (root.bridge.fatalError !== "" && !fatalErrorDialog.opened) {
@@ -60,6 +73,10 @@ ApplicationWindow {
 
         function onSidebarWidthChanged(): void {
             chatListPane.SplitView.preferredWidth = root.settings.sidebarWidth
+        }
+
+        function onUseImessageBlueChanged(): void {
+            imessageBlueAction.checked = root.settings.useImessageBlue
         }
     }
 
@@ -107,7 +124,7 @@ ApplicationWindow {
         text: qsTr("Find")
         shortcut: "Ctrl+F"
         enabled: !root.modalDialogOpen
-        onTriggered: searchDialog.openSearch()
+        onTriggered: chatListPane.focusSearch()
     }
 
     Action {
@@ -149,6 +166,15 @@ ApplicationWindow {
         checkable: true
         checked: root.bridge.knownContactsOnly
         onTriggered: root.bridge.setKnownContactsOnly(knownContactsAction.checked)
+    }
+
+    Action {
+        id: imessageBlueAction
+        objectName: "imessageBlueAction"
+        text: qsTr("Use iMessage Blue")
+        checkable: true
+        checked: root.settings.useImessageBlue
+        onTriggered: root.settings.setUseImessageBlue(imessageBlueAction.checked)
     }
 
     Action {
@@ -220,7 +246,7 @@ ApplicationWindow {
     Shortcut {
         id: newChatAliasShortcut
         sequence: "Ctrl+N"
-        enabled: newChatAction.enabled
+        enabled: newChatAction.enabled && !chatListPane.searchFocused
         onActivated: newChatAction.trigger()
     }
 
@@ -234,111 +260,95 @@ ApplicationWindow {
     Shortcut {
         id: clearSearchShortcut
         sequence: "Esc"
-        enabled: !root.modalDialogOpen && root.bridge.activeSearchQuery !== ""
+        enabled: !root.modalDialogOpen
+                 && !(chatListPane.searchFocused && chatListPane.hasSearchText)
+                 && root.bridge.activeSearchQuery !== ""
         onActivated: root.bridge.clearSearchHighlight()
     }
 
-    menuBar: MenuBar {
-        id: mainMenuBar
-        objectName: "mainMenuBar"
+    TextMetrics {
+        id: shortcutsLabelMetrics
+        font: overflowMenu.font
+        text: qsTr("Keyboard Shortcuts")
+    }
 
-        Menu {
-            id: fileMenu
-            objectName: "fileMenu"
-            title: qsTr("File")
+    TextMetrics {
+        id: shortcutKeyMetrics
+        font: overflowMenu.font
+        text: qsTr("Ctrl+0")
+    }
 
-            MenuItem {
-                objectName: "newChatMenuItem"
-                action: newChatAction
-            }
-            MenuItem {
-                objectName: "attachFileMenuItem"
-                action: attachFileAction
-            }
-            MenuSeparator {}
-            MenuItem {
-                objectName: "reconnectMenuItem"
-                action: reconnectAction
-            }
-            MenuSeparator {}
-            MenuItem {
-                objectName: "quitMenuItem"
-                action: quitAction
-            }
+    TextMetrics {
+        id: knownContactsMetrics
+        font: overflowMenu.font
+        text: qsTr("Known Contacts Only")
+    }
+
+    Menu {
+        id: overflowMenu
+        objectName: "overflowMenu"
+        font.pointSize: root.settings.windowTextSize
+        width: Math.max(
+            260,
+            Math.ceil(
+                Math.max(
+                    shortcutsLabelMetrics.advanceWidth + shortcutKeyMetrics.advanceWidth,
+                    knownContactsMetrics.advanceWidth
+                ) + 104
+            )
+        )
+
+        MenuItem {
+            objectName: "newChatMenuItem"
+            action: newChatAction
         }
-
-        Menu {
-            id: editMenu
-            objectName: "editMenu"
-            title: qsTr("Edit")
-
-            MenuItem {
-                objectName: "findMenuItem"
-                action: findAction
-            }
-            MenuItem {
-                objectName: "findNextMenuItem"
-                action: findNextAction
-            }
-            MenuItem {
-                objectName: "findPrevMenuItem"
-                action: findPrevAction
-            }
-            MenuSeparator {}
-            MenuItem {
-                objectName: "clearSearchMenuItem"
-                action: clearSearchAction
-            }
+        MenuItem {
+            objectName: "attachFileMenuItem"
+            action: attachFileAction
         }
-
-        Menu {
-            id: viewMenu
-            objectName: "viewMenu"
-            title: qsTr("View")
-
-            MenuItem {
-                objectName: "knownContactsMenuItem"
-                action: knownContactsAction
-            }
-            MenuSeparator {}
-            MenuItem {
-                objectName: "zoomInMenuItem"
-                action: zoomInAction
-            }
-            MenuItem {
-                objectName: "zoomOutMenuItem"
-                action: zoomOutAction
-            }
-            MenuItem {
-                objectName: "resetZoomMenuItem"
-                action: resetZoomAction
-            }
+        MenuSeparator {}
+        MenuItem {
+            objectName: "knownContactsMenuItem"
+            action: knownContactsAction
         }
-
-        Menu {
-            id: chatMenu
-            objectName: "chatMenu"
-            title: qsTr("Chat")
-
-            MenuItem {
-                objectName: "jumpToLatestMenuItem"
-                action: jumpToLatestAction
-            }
-            MenuItem {
-                objectName: "closeDirectMenuItem"
-                action: closeDirectAction
-            }
+        MenuItem {
+            objectName: "imessageBlueMenuItem"
+            action: imessageBlueAction
         }
-
-        Menu {
-            id: helpMenu
-            objectName: "helpMenu"
-            title: qsTr("Help")
-
-            MenuItem {
-                objectName: "shortcutsMenuItem"
-                action: shortcutsAction
-            }
+        MenuSeparator {}
+        MenuItem {
+            objectName: "zoomInMenuItem"
+            action: zoomInAction
+        }
+        MenuItem {
+            objectName: "zoomOutMenuItem"
+            action: zoomOutAction
+        }
+        MenuItem {
+            objectName: "resetZoomMenuItem"
+            action: resetZoomAction
+        }
+        MenuSeparator {}
+        MenuItem {
+            objectName: "jumpToLatestMenuItem"
+            action: jumpToLatestAction
+        }
+        MenuItem {
+            objectName: "closeDirectMenuItem"
+            action: closeDirectAction
+        }
+        MenuItem {
+            objectName: "reconnectMenuItem"
+            action: reconnectAction
+        }
+        MenuSeparator {}
+        MenuItem {
+            objectName: "shortcutsMenuItem"
+            action: shortcutsAction
+        }
+        MenuItem {
+            objectName: "quitMenuItem"
+            action: quitAction
         }
     }
 
@@ -359,7 +369,7 @@ ApplicationWindow {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: 1
                 color: splitHandle.SplitHandle.hovered || splitHandle.SplitHandle.pressed
-                       ? root.palette.highlight
+                       ? root.accentColor
                        : Qt.alpha(root.palette.text, 0.14)
             }
         }
@@ -374,27 +384,34 @@ ApplicationWindow {
             id: chatListPane
             objectName: "chatListPane"
             bridge: root.bridge
+            darkTheme: root.darkTheme
+            accentColor: root.accentColor
+            accentTextColor: root.accentTextColor
+            menuOpen: overflowMenu.visible
             SplitView.minimumWidth: 180
             SplitView.maximumWidth: 520
             SplitView.preferredWidth: root.settings.sidebarWidth
-            onOpenSearchRequested: searchDialog.openSearch()
             onOpenNewChatRequested: newChatDialog.openNewChat()
+            onOpenMenuRequested: (anchor) => overflowMenu.popup(anchor, 0, anchor.height)
         }
 
         ConversationPane {
             id: conversationPane
             objectName: "conversationPane"
             bridge: root.bridge
+            darkTheme: root.darkTheme
+            accentColor: root.accentColor
+            accentTextColor: root.accentTextColor
             SplitView.fillWidth: true
             SplitView.minimumWidth: 360
-            onOpenSearchRequested: searchDialog.openSearch()
         }
     }
 
     footer: Rectangle {
         id: statusBar
         objectName: "statusBar"
-        implicitHeight: Math.max(28, statusRow.implicitHeight + 10)
+        visible: root.showStatusBar
+        implicitHeight: visible ? Math.max(26, statusRow.implicitHeight + 8) : 0
         color: root.palette.window
 
         Rectangle {
@@ -420,7 +437,7 @@ ApplicationWindow {
                 implicitHeight: 8
                 radius: 4
                 color: root.bridge.linkConnected
-                       ? root.palette.highlight
+                       ? root.accentColor
                        : (root.bridge.canReconnect
                           ? "#c44536"
                           : Qt.alpha(root.palette.text, 0.45))
@@ -482,12 +499,23 @@ ApplicationWindow {
                 Layout.minimumWidth: 0
                 Layout.maximumWidth: Math.min(320, implicitWidth)
             }
-        }
-    }
 
-    SearchDialog {
-        id: searchDialog
-        bridge: root.bridge
+            Button {
+                id: dismissStatusButton
+                objectName: "dismissStatusButton"
+                visible: root.bridge.hasDismissibleStatus
+                text: "×"
+                flat: true
+                padding: 0
+                implicitWidth: Math.max(20, implicitContentWidth + 6)
+                implicitHeight: Math.max(20, implicitContentHeight + 2)
+                Layout.alignment: Qt.AlignVCenter
+                Accessible.name: qsTr("Dismiss status")
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Dismiss")
+                onClicked: root.bridge.dismissTransientStatus()
+            }
+        }
     }
 
     NewChatDialog {

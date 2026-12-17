@@ -28,8 +28,10 @@ public:
         FromMeRole,
         SenderRole,
         ShowSenderRole,
-        ShowDayHeaderRole,
-        DayHeaderTextRole,
+        ShowTimeHeaderRole,
+        TimeHeaderTextRole,
+        IsGroupStartRole,
+        IsGroupEndRole,
         BodyTextRole,
         IsUnsentRole,
         IsUnsupportedRole,
@@ -87,9 +89,10 @@ private:
         bool fromMe = false;
         QString sender;
         bool showSender = false;
-        QDate localDate;
-        bool showDayHeader = false;
-        QString dayHeaderText;
+        bool showTimeHeader = false;
+        QString timeHeaderText;
+        bool isGroupStart = false;
+        bool isGroupEnd = false;
         QString bodyText;
         bool isUnsent = false;
         bool isUnsupported = false;

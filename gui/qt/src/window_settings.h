@@ -28,6 +28,8 @@ class WindowSettings : public QObject {
                    windowTextSizeChanged)
     Q_PROPERTY(bool knownContactsOnly READ knownContactsOnly WRITE setKnownContactsOnly NOTIFY
                    knownContactsOnlyChanged)
+    Q_PROPERTY(bool useImessageBlue READ useImessageBlue WRITE setUseImessageBlue NOTIFY
+                   useImessageBlueChanged)
 
 public:
     WindowSettings(std::unique_ptr<QSettings> store, const QString &platform,
@@ -53,10 +55,14 @@ public:
     bool knownContactsOnly() const;
     Q_INVOKABLE void setKnownContactsOnly(bool on);
 
+    bool useImessageBlue() const;
+    Q_INVOKABLE void setUseImessageBlue(bool on);
+
 signals:
     void sidebarWidthChanged();
     void windowTextSizeChanged();
     void knownContactsOnlyChanged();
+    void useImessageBlueChanged();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

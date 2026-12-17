@@ -7,6 +7,7 @@
 #include "session_port.h"
 #include "tapback_ffi.hpp"
 
+#include <QColor>
 #include <QDateTime>
 #include <QHash>
 #include <QHashFunctions>
@@ -54,9 +55,14 @@ class SessionBridge : public QObject {
     Q_PROPERTY(bool hasActiveChat READ hasActiveChat NOTIFY hasActiveChatChanged)
     Q_PROPERTY(qint64 activeChatId READ activeChatId NOTIFY activeChatIdChanged)
     Q_PROPERTY(QString activeTitle READ activeTitle NOTIFY activeTitleChanged)
+    Q_PROPERTY(
+        QString activeAvatarInitials READ activeAvatarInitials NOTIFY activeAvatarInitialsChanged)
+    Q_PROPERTY(QColor activeAvatarColor READ activeAvatarColor NOTIFY activeAvatarColorChanged)
     Q_PROPERTY(bool activeIsGroup READ activeIsGroup NOTIFY activeIsGroupChanged)
     Q_PROPERTY(bool isDirect READ isDirect NOTIFY isDirectChanged)
     Q_PROPERTY(QString directTo READ directTo NOTIFY directToChanged)
+    Q_PROPERTY(
+        bool hasDismissibleStatus READ hasDismissibleStatus NOTIFY hasDismissibleStatusChanged)
     Q_PROPERTY(bool canSend READ canSend NOTIFY canSendChanged)
     Q_PROPERTY(bool hasOlder READ hasOlder NOTIFY hasOlderChanged)
     Q_PROPERTY(bool loadingOlder READ loadingOlder NOTIFY loadingOlderChanged)
@@ -93,6 +99,7 @@ public:
         Clock clock = [] { return QDateTime::currentDateTime(); },
         ClipboardImageReader clipboardReader = {},
         std::chrono::milliseconds searchDebounce = std::chrono::milliseconds(200),
+        std::chrono::milliseconds activityClearDelay = std::chrono::milliseconds(4000),
         QObject *parent = nullptr);
     ~SessionBridge() override;
 
@@ -111,9 +118,12 @@ public:
     bool hasActiveChat() const;
     qint64 activeChatId() const;
     QString activeTitle() const;
+    QString activeAvatarInitials() const;
+    QColor activeAvatarColor() const;
     bool activeIsGroup() const;
     bool isDirect() const;
     QString directTo() const;
+    bool hasDismissibleStatus() const;
     bool canSend() const;
     bool hasOlder() const;
     bool loadingOlder() const;
@@ -147,6 +157,8 @@ public:
     Q_INVOKABLE void retryFailedMessage(qint64 localId);
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void setKnownContactsOnly(bool on);
+    Q_INVOKABLE void setVisibleChatRange(int firstRow, int count);
+    Q_INVOKABLE void dismissTransientStatus();
     Q_INVOKABLE void quit();
     Q_INVOKABLE void setSearchQuery(const QString &query);
     Q_INVOKABLE void submitSearchNow();
@@ -176,9 +188,12 @@ signals:
     void hasActiveChatChanged();
     void activeChatIdChanged();
     void activeTitleChanged();
+    void activeAvatarInitialsChanged();
+    void activeAvatarColorChanged();
     void activeIsGroupChanged();
     void isDirectChanged();
     void directToChanged();
+    void hasDismissibleStatusChanged();
     void canSendChanged();
     void hasOlderChanged();
     void loadingOlderChanged();
@@ -227,6 +242,8 @@ private:
         bool hasActiveChat = false;
         qint64 activeChatId = 0;
         QString activeTitle;
+        QString activeAvatarInitials;
+        QColor activeAvatarColor{Qt::transparent};
         bool activeIsGroup = false;
         bool isDirect = false;
         QString directTo;
@@ -292,6 +309,8 @@ private:
 
     ActiveSnapshot captureSnapshot() const;
     void emitSnapshotChanges(const ActiveSnapshot &before);
+    void updateActiveAvatar();
+    void syncHasDismissibleStatus();
     std::optional<ComposeTarget> activeComposeTarget() const;
     bool computeCanSend() const;
     QDateTime now() const;
@@ -300,6 +319,7 @@ private:
     void setStatusText(const QString &text);
     void setNoticeText(const QString &text);
     void setActivityText(const QString &text);
+    void setErrorActivityText(const QString &text);
     void setFatalError(const QString &text);
 
     std::unique_ptr<SessionPort> port_;
@@ -308,6 +328,7 @@ private:
     Clock clock_;
     ClipboardImageReader clipboardReader_;
     std::chrono::milliseconds searchDebounce_;
+    std::chrono::milliseconds activityClearDelay_;
 
     ChatsModel *chats_ = nullptr;
     MessagesModel *messages_ = nullptr;
@@ -315,6 +336,7 @@ private:
     NewChatModel *newChat_ = nullptr;
 
     QTimer searchDebounceTimer_;
+    QTimer activityClearTimer_;
     std::optional<QString> submittedSearchQuery_;
     QString activeSearchQuery_;
     std::vector<qint64> searchMatchIds_;
@@ -328,12 +350,18 @@ private:
     QString noticeText_;
     std::optional<tapback_ffi::Notice> activeNotice_;
     QString activityText_;
+    bool activityFetching_ = false;
+    bool activityDismissible_ = false;
+    bool noticeDismissible_ = false;
+    bool lastHasDismissibleStatus_ = false;
     bool contactsLoading_ = false;
     QString fatalError_;
 
     bool hasActiveChat_ = false;
     int64_t activeChatId_ = 0;
     QString activeTitle_;
+    QString activeAvatarInitials_;
+    QColor activeAvatarColor_{Qt::transparent};
     bool activeIsGroup_ = false;
     bool isDirect_ = false;
     QString directTo_;
@@ -352,6 +380,8 @@ private:
     std::optional<QString> pendingDirectTo_;
     bool closingDirect_ = false;
     std::vector<int64_t> lastPrefetchIds_;
+    int visibleChatFirst_ = 0;
+    int visibleChatCount_ = 12;
     std::optional<SeenMarker> markedSeen_;
     std::map<std::pair<int64_t, uint64_t>, QString> attachmentNames_;
     std::optional<std::pair<int64_t, uint64_t>> lastAttachmentKey_;

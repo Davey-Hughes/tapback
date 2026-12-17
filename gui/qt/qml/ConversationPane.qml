@@ -9,8 +9,9 @@ Rectangle {
     id: root
 
     required property SessionBridge bridge
-
-    signal openSearchRequested()
+    required property color accentColor
+    required property color accentTextColor
+    required property bool darkTheme
 
     property bool stickToBottom: true
     property bool pendingBottomScroll: false
@@ -223,94 +224,120 @@ Rectangle {
 
         Rectangle {
             id: conversationHeader
+            objectName: "conversationHeader"
             Layout.fillWidth: true
-            implicitHeight: Math.max(44, titleRow.implicitHeight + 12)
+            implicitHeight: Math.max(
+                38,
+                Math.max(titleRow.implicitHeight,
+                         directControlsRow.visible ? directControlsRow.implicitHeight : 0) + 10)
             color: root.palette.window
 
-            RowLayout {
-                id: titleRow
+            Item {
+                id: headerContent
                 anchors.fill: parent
-                anchors.leftMargin: 16
+                anchors.leftMargin: 12
                 anchors.rightMargin: 12
-                spacing: 8
 
-                Label {
-                    id: conversationTitleLabel
-                    objectName: "conversationTitleLabel"
-                    text: root.hasConversation && root.bridge.activeTitle !== ""
-                          ? root.bridge.activeTitle
-                          : qsTr("Select a chat")
-                    font.bold: true
-                    elide: Text.ElideRight
-                    color: root.hasConversation
-                           ? root.palette.windowText
-                           : Qt.alpha(root.palette.windowText, 0.65)
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    Layout.maximumWidth: implicitWidth
-                }
+                RowLayout {
+                    id: titleRow
+                    readonly property real rightReserve: directControlsRow.visible
+                                                         ? directControlsRow.width + 8
+                                                         : 0
+                    readonly property real maxRowWidth: Math.max(0, headerContent.width - rightReserve)
 
-                Rectangle {
-                    id: groupChatBadge
-                    visible: root.hasConversation && !root.bridge.isDirect
-                             && root.bridge.activeIsGroup
-                    radius: 5
-                    color: Qt.alpha(root.palette.text, 0.08)
-                    implicitWidth: groupBadgeLabel.implicitWidth + 12
-                    implicitHeight: groupBadgeLabel.implicitHeight + 6
-                    Layout.alignment: Qt.AlignVCenter
+                    width: Math.min(implicitWidth, maxRowWidth)
+                    x: Math.max(0, Math.min((headerContent.width - width) / 2, maxRowWidth - width))
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 6
 
                     Label {
-                        id: groupBadgeLabel
-                        anchors.centerIn: parent
-                        text: qsTr("Group")
-                        font.pointSize: Math.max(8, conversationTitleLabel.font.pointSize * 0.85)
-                        color: Qt.alpha(root.palette.windowText, 0.78)
+                        id: toPrefixLabel
+                        visible: root.hasConversation
+                        text: qsTr("To:")
+                        color: Qt.alpha(root.palette.windowText, 0.55)
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    AvatarBadge {
+                        visible: root.hasConversation
+                        initials: root.bridge.activeAvatarInitials
+                        badgeColor: root.bridge.activeAvatarColor
+                        size: 22
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Label {
+                        id: conversationTitleLabel
+                        objectName: "conversationTitleLabel"
+                        text: root.hasConversation && root.bridge.activeTitle !== ""
+                              ? root.bridge.activeTitle
+                              : qsTr("Select a chat")
+                        font.bold: root.hasConversation
+                        elide: Text.ElideRight
+                        color: root.hasConversation
+                               ? root.palette.windowText
+                               : Qt.alpha(root.palette.windowText, 0.55)
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.maximumWidth: implicitWidth
+                        Layout.alignment: Qt.AlignVCenter
                     }
                 }
 
-                Rectangle {
-                    id: directChatBadge
-                    objectName: "directChatBadge"
+                RowLayout {
+                    id: directControlsRow
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
                     visible: root.bridge.isDirect
-                    radius: 5
-                    color: Qt.alpha(root.palette.highlight, 0.16)
-                    border.width: 1
-                    border.color: Qt.alpha(root.palette.highlight, 0.4)
-                    implicitWidth: directBadgeLabel.implicitWidth + 12
-                    implicitHeight: directBadgeLabel.implicitHeight + 6
-                    Layout.alignment: Qt.AlignVCenter
+                    spacing: 6
 
-                    Label {
-                        id: directBadgeLabel
-                        anchors.centerIn: parent
-                        text: qsTr("New chat")
-                        font.pointSize: Math.max(8, conversationTitleLabel.font.pointSize * 0.85)
-                        color: root.palette.windowText
+                    Rectangle {
+                        id: directChatBadge
+                        objectName: "directChatBadge"
+                        radius: 5
+                        color: Qt.alpha(root.accentColor, 0.16)
+                        border.width: 1
+                        border.color: Qt.alpha(root.accentColor, 0.4)
+                        implicitWidth: directBadgeLabel.implicitWidth + 12
+                        implicitHeight: directBadgeLabel.implicitHeight + 6
+                        Layout.alignment: Qt.AlignVCenter
+
+                        Label {
+                            id: directBadgeLabel
+                            anchors.centerIn: parent
+                            text: qsTr("New chat")
+                            font.pointSize: Math.max(8, conversationTitleLabel.font.pointSize * 0.85)
+                            color: root.palette.windowText
+                        }
                     }
-                }
 
-                Item {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                }
+                    Button {
+                        id: closeDirectButton
+                        objectName: "closeDirectButton"
+                        flat: true
+                        hoverEnabled: true
+                        padding: 0
+                        implicitWidth: Math.max(44, closeDirectLabel.implicitWidth + 14)
+                        implicitHeight: Math.max(24, closeDirectLabel.implicitHeight + 6)
+                        text: qsTr("Close")
+                        Layout.alignment: Qt.AlignVCenter
+                        onClicked: root.bridge.closeDirectChat()
 
-                Button {
-                    id: closeDirectButton
-                    objectName: "closeDirectButton"
-                    visible: root.bridge.isDirect
-                    flat: true
-                    text: qsTr("Close")
-                    onClicked: root.bridge.closeDirectChat()
-                }
+                        background: Rectangle {
+                            radius: 6
+                            color: closeDirectButton.hovered
+                                   ? Qt.alpha(root.palette.text, 0.08)
+                                   : "transparent"
+                        }
 
-                Button {
-                    id: findInChatButton
-                    objectName: "findInChatButton"
-                    visible: root.bridge.hasActiveChat && !root.bridge.isDirect
-                    flat: true
-                    text: qsTr("Find")
-                    onClicked: root.openSearchRequested()
+                        contentItem: Label {
+                            id: closeDirectLabel
+                            text: closeDirectButton.text
+                            color: root.palette.windowText
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
                 }
             }
 
@@ -328,8 +355,8 @@ Rectangle {
             objectName: "searchMatchBar"
             Layout.fillWidth: true
             visible: root.hasConversation && root.bridge.activeSearchQuery !== ""
-            implicitHeight: visible ? Math.max(38, searchMatchRow.implicitHeight + 8) : 0
-            color: Qt.alpha(root.palette.highlight, 0.1)
+            implicitHeight: visible ? Math.max(36, searchMatchRow.implicitHeight + 8) : 0
+            color: Qt.alpha(root.accentColor, 0.1)
 
             RowLayout {
                 id: searchMatchRow
@@ -366,35 +393,87 @@ Rectangle {
                     id: prevMatchButton
                     objectName: "prevMatchButton"
                     flat: true
+                    hoverEnabled: true
+                    padding: 0
+                    implicitWidth: 26
+                    implicitHeight: 24
                     text: "↑"
-                    leftPadding: 8
-                    rightPadding: 8
                     enabled: root.bridge.searchMatchCount > 0
                     Accessible.name: qsTr("Previous match")
                     onClicked: root.bridge.stepSearchMatch(false)
+
+                    background: Rectangle {
+                        radius: 6
+                        color: prevMatchButton.enabled && prevMatchButton.hovered
+                               ? Qt.alpha(root.palette.text, 0.08)
+                               : "transparent"
+                    }
+
+                    contentItem: Label {
+                        text: prevMatchButton.text
+                        color: prevMatchButton.enabled
+                               ? root.palette.windowText
+                               : Qt.alpha(root.palette.windowText, 0.35)
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
                 }
 
                 Button {
                     id: nextMatchButton
                     objectName: "nextMatchButton"
                     flat: true
+                    hoverEnabled: true
+                    padding: 0
+                    implicitWidth: 26
+                    implicitHeight: 24
                     text: "↓"
-                    leftPadding: 8
-                    rightPadding: 8
                     enabled: root.bridge.searchMatchCount > 0
                     Accessible.name: qsTr("Next match")
                     onClicked: root.bridge.stepSearchMatch(true)
+
+                    background: Rectangle {
+                        radius: 6
+                        color: nextMatchButton.enabled && nextMatchButton.hovered
+                               ? Qt.alpha(root.palette.text, 0.08)
+                               : "transparent"
+                    }
+
+                    contentItem: Label {
+                        text: nextMatchButton.text
+                        color: nextMatchButton.enabled
+                               ? root.palette.windowText
+                               : Qt.alpha(root.palette.windowText, 0.35)
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
                 }
 
                 Button {
                     id: clearSearchButton
                     objectName: "clearSearchButton"
                     flat: true
+                    hoverEnabled: true
+                    padding: 0
+                    implicitWidth: 26
+                    implicitHeight: 24
                     text: "×"
-                    leftPadding: 8
-                    rightPadding: 8
                     Accessible.name: qsTr("Clear search highlights")
                     onClicked: root.bridge.clearSearchHighlight()
+
+                    background: Rectangle {
+                        radius: 6
+                        color: clearSearchButton.hovered
+                               ? Qt.alpha(root.palette.text, 0.08)
+                               : "transparent"
+                    }
+
+                    contentItem: Label {
+                        text: clearSearchButton.text
+                        color: root.palette.windowText
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
                 }
             }
 
@@ -403,36 +482,7 @@ Rectangle {
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 height: 1
-                color: Qt.alpha(root.palette.highlight, 0.32)
-            }
-        }
-
-        Rectangle {
-            id: loadOlderBanner
-            objectName: "loadOlderBanner"
-            Layout.fillWidth: true
-            visible: root.hasConversation && root.bridge.hasOlder
-            implicitHeight: visible ? loadOlderButton.implicitHeight + 8 : 0
-            color: root.palette.alternateBase
-
-            Button {
-                id: loadOlderButton
-                objectName: "loadOlderButton"
-                anchors.centerIn: parent
-                flat: true
-                enabled: !root.bridge.loadingOlder
-                text: root.bridge.loadingOlder
-                      ? qsTr("Loading older messages…")
-                      : qsTr("Load older")
-                onClicked: root.bridge.loadOlder()
-            }
-
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 1
-                color: Qt.alpha(root.palette.text, 0.1)
+                color: Qt.alpha(root.accentColor, 0.32)
             }
         }
 
@@ -455,8 +505,71 @@ Rectangle {
                         visible: root.hasConversation
                         clip: true
                         model: root.bridge.messages
-                        spacing: 2
+                        spacing: 0
                         boundsBehavior: Flickable.StopAtBounds
+                        flickDeceleration: 800
+                        maximumFlickVelocity: 5000
+
+                        SmoothWheelHandler {
+                            flickable: messageListView
+                        }
+
+                        TapHandler {
+                            enabled: root.hasConversation && !root.bridge.readOnly
+                            onTapped: composeBar.focusInput()
+                        }
+
+                        header: Item {
+                            id: loadOlderHeader
+                            width: messageListView.width
+                            visible: root.hasConversation && root.bridge.hasOlder
+                            height: visible ? loadOlderButton.implicitHeight + 12 : 0
+
+                            Button {
+                                id: loadOlderButton
+                                objectName: "loadOlderButton"
+                                anchors.centerIn: parent
+                                enabled: !root.bridge.loadingOlder
+                                hoverEnabled: true
+                                padding: 0
+                                implicitWidth: loadOlderLabel.implicitWidth + 24
+                                implicitHeight: Math.max(24, loadOlderLabel.implicitHeight + 8)
+                                text: root.bridge.loadingOlder
+                                      ? qsTr("Loading older messages…")
+                                      : qsTr("Load older messages")
+                                onClicked: root.bridge.loadOlder()
+
+                                background: Rectangle {
+                                    radius: height / 2
+                                    color: loadOlderButton.hovered && loadOlderButton.enabled
+                                           ? Qt.alpha(root.palette.text, 0.1)
+                                           : (root.darkTheme
+                                              ? Qt.rgba(1, 1, 1, 0.06)
+                                              : Qt.rgba(0, 0, 0, 0.045))
+                                    border.width: 1
+                                    border.color: Qt.alpha(root.palette.text, 0.12)
+                                }
+
+                                contentItem: Label {
+                                    id: loadOlderLabel
+                                    text: loadOlderButton.text
+                                    font.pointSize: Math.max(8, conversationTitleLabel.font.pointSize * 0.88)
+                                    color: loadOlderButton.enabled
+                                           ? Qt.alpha(root.palette.windowText, 0.82)
+                                           : Qt.alpha(root.palette.windowText, 0.48)
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+
+                        // Keep breathing room between the latest bubble and the compose bar
+                        // as part of contentHeight so positionViewAtEnd() and atYEnd stay exact.
+                        footer: Item {
+                            objectName: "messageListBottomSpacer"
+                            width: messageListView.width
+                            height: 14
+                        }
 
                         ScrollBar.vertical: ScrollBar {
                             id: verticalScrollBar
@@ -560,6 +673,9 @@ Rectangle {
                         delegate: MessageBubble {
                             bridge: root.bridge
                             listWidth: messageListView.width
+                            accentColor: root.accentColor
+                            accentTextColor: root.accentTextColor
+                            darkTheme: root.darkTheme
                         }
                     }
 
@@ -636,6 +752,10 @@ Rectangle {
                             id: jumpToLatestButton
                             objectName: "jumpToLatestButton"
                             flat: true
+                            hoverEnabled: true
+                            padding: 0
+                            implicitWidth: jumpToLatestLabel.implicitWidth + 16
+                            implicitHeight: Math.max(24, jumpToLatestLabel.implicitHeight + 6)
                             enabled: !root.bridge.loadingNewer
                             text: root.bridge.loadingNewer
                                   ? qsTr("Loading newer…")
@@ -645,6 +765,24 @@ Rectangle {
                                 root.pendingBottomScroll = true
                                 root.bridge.jumpToLatest()
                             }
+
+                            background: Rectangle {
+                                radius: 6
+                                color: jumpToLatestButton.enabled && jumpToLatestButton.hovered
+                                       ? Qt.alpha(root.accentColor, 0.14)
+                                       : "transparent"
+                            }
+
+                            contentItem: Label {
+                                id: jumpToLatestLabel
+                                text: jumpToLatestButton.text
+                                font.bold: true
+                                color: jumpToLatestButton.enabled
+                                       ? root.accentColor
+                                       : Qt.alpha(root.palette.windowText, 0.48)
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
                         }
                     }
                 }
@@ -653,6 +791,8 @@ Rectangle {
                     id: composeBar
                     objectName: "composeBar"
                     bridge: root.bridge
+                    accentColor: root.accentColor
+                    accentTextColor: root.accentTextColor
                     Layout.fillWidth: true
                     visible: root.hasConversation
                 }
@@ -702,15 +842,15 @@ Rectangle {
                     visible: attachmentDropArea.containsDrag && attachmentDropArea.draggingUrls
                     color: Qt.alpha(root.palette.window, 0.88)
                     border.width: 2
-                    border.color: root.palette.highlight
+                    border.color: root.accentColor
                     z: 10
 
                     Rectangle {
                         anchors.centerIn: parent
                         radius: 10
-                        color: Qt.alpha(root.palette.highlight, 0.14)
+                        color: Qt.alpha(root.accentColor, 0.14)
                         border.width: 1
-                        border.color: Qt.alpha(root.palette.highlight, 0.45)
+                        border.color: Qt.alpha(root.accentColor, 0.45)
                         implicitWidth: dropOverlayLabel.implicitWidth + 32
                         implicitHeight: dropOverlayLabel.implicitHeight + 20
 

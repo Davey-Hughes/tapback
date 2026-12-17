@@ -3,6 +3,7 @@
 #include "formatters.h"
 #include "messages_model.h"
 #include "offscreen_main.h"
+#include "overloaded.h"
 #include "session_bridge.h"
 #include "session_port.h"
 #include "tapback_ffi.hpp"
@@ -22,8 +23,10 @@
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QMetaObject>
+#include <QPalette>
 #include <QPoint>
 #include <QPointer>
+#include <QPointingDevice>
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -53,6 +56,14 @@ namespace {
 
 class StubSessionPort final : public SessionPort {
 public:
+    struct RecordedSend {
+        QList<QString> searchQueries;
+        int clearSearchCount = 0;
+        int loadOlderCount = 0;
+        QList<QString> sentTexts;
+        int sentAttachmentCount = 0;
+    };
+
     void pushEvent(tapback_ffi::Event event) {
         {
             std::lock_guard lock(mutex_);
@@ -64,7 +75,30 @@ public:
         cv_.notify_all();
     }
 
-    void send(tapback_ffi::Action) override {}
+    void send(tapback_ffi::Action action) override {
+        std::lock_guard lock(mutex_);
+        std::visit(
+            tapback::overloaded{
+                [this](const tapback_ffi::Action::kSearchMessages &s) {
+                    sent_.searchQueries.append(QString::fromStdString(s.query));
+                },
+                [this](const tapback_ffi::Action::kClearSearch &) { ++sent_.clearSearchCount; },
+                [this](const tapback_ffi::Action::kLoadOlder &) { ++sent_.loadOlderCount; },
+                [this](const tapback_ffi::Action::kSendText &t) {
+                    sent_.sentTexts.append(QString::fromStdString(t.text));
+                },
+                [this](const tapback_ffi::Action::kSendAttachment &) {
+                    ++sent_.sentAttachmentCount;
+                },
+                [](const auto &) {},
+            },
+            action.get_variant());
+    }
+
+    RecordedSend recordedSend() const {
+        std::lock_guard lock(mutex_);
+        return sent_;
+    }
 
     std::optional<tapback_ffi::Event> nextEvent() override {
         std::unique_lock lock(mutex_);
@@ -85,8 +119,14 @@ public:
         cv_.notify_all();
     }
 
-    AttachmentInspectResult inspectAttachment(const std::string &) override {
-        return {std::nullopt, QStringLiteral("attachment inspection unavailable")};
+    AttachmentInspectResult inspectAttachment(const std::string &path) override {
+        try {
+            return {tapback_ffi::inspect_attachment(path), QString()};
+        } catch (const tapback_ffi::ffi_error::Message &err) {
+            return {std::nullopt, QString::fromStdString(err.detail)};
+        } catch (const tapback_ffi::FfiError &err) {
+            return {std::nullopt, QString::fromUtf8(err.what())};
+        }
     }
 
     AttachmentInspectResult saveClipboardImage(const std::vector<uint8_t> &,
@@ -103,9 +143,10 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<tapback_ffi::Event> events_;
+    RecordedSend sent_;
     bool closed_ = false;
 };
 
@@ -191,6 +232,37 @@ QQuickItem *findItem(QObject *root, const QString &objectName) {
         }
     }
     return root->findChild<QQuickItem *>(objectName);
+}
+
+QQuickItem *findAvatarBadge(QQuickItem *root) {
+    if (!root) {
+        return nullptr;
+    }
+    if (root->property("initials").isValid() && root->property("badgeColor").isValid()) {
+        return root;
+    }
+    for (QQuickItem *child : root->childItems()) {
+        if (QQuickItem *found = findAvatarBadge(child)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+QQuickItem *findChildWithText(QQuickItem *root, const QString &text) {
+    if (!root) {
+        return nullptr;
+    }
+    const QVariant textProp = root->property("text");
+    if (textProp.isValid() && textProp.toString() == text) {
+        return root;
+    }
+    for (QQuickItem *child : root->childItems()) {
+        if (QQuickItem *found = findChildWithText(child, text)) {
+            return found;
+        }
+    }
+    return nullptr;
 }
 
 void clickItem(QQuickWindow *window, QQuickItem *item) {
@@ -572,6 +644,15 @@ private slots:
                     (chatRow2 = findItem(session.window, QStringLiteral("chatRow_2"))) != nullptr &&
                     (chatRow3 = findItem(session.window, QStringLiteral("chatRow_3"))) != nullptr);
 
+        QQuickItem *avatar1 = findAvatarBadge(chatRow1);
+        QQuickItem *avatar2 = findAvatarBadge(chatRow2);
+        QQuickItem *preview1 = findItem(chatRow1, QStringLiteral("chatPreviewLabel"));
+        QVERIFY(avatar1 != nullptr && avatar2 != nullptr && preview1 != nullptr);
+        QCOMPARE(avatar1->property("initials").toString(), QStringLiteral("AE"));
+        QCOMPARE(avatar2->property("initials").toString(), QStringLiteral("WP"));
+        QVERIFY(findChildWithText(avatar1, QStringLiteral("AE")) != nullptr);
+        QVERIFY(findChildWithText(avatar2, QStringLiteral("WP")) != nullptr);
+
         QQuickItem *unread1 = findItem(chatRow1, QStringLiteral("unreadDot"));
         QQuickItem *unread2 = findItem(chatRow2, QStringLiteral("unreadDot"));
         QVERIFY(unread1 != nullptr && unread2 != nullptr);
@@ -603,8 +684,8 @@ private slots:
         QTRY_COMPARE(session.bridge->chats()->count(), 2);
         QCOMPARE(session.bridge->chats()->rowForChatId(3), -1);
 
-        // Clicking chat 1 opens the conversation and renders bubbles, day divider, quote,
-        // reactions, and delivery receipt.
+        // Clicking chat 1 opens the conversation and renders bubbles, time header, quote,
+        // reactions, and delivery receipt without per-message timestamp footers.
         chatRow1 = nullptr;
         QTRY_VERIFY((chatRow1 = findItem(session.window, QStringLiteral("chatRow_1"))) != nullptr);
         clickItem(session.window, chatRow1);
@@ -617,17 +698,25 @@ private slots:
         QVERIFY(titleLabel != nullptr);
         QCOMPARE(titleLabel->property("text").toString(), QStringLiteral("Alex Example"));
 
+        QQuickItem *bubble101 = nullptr;
         QQuickItem *bubble102 = nullptr;
         QQuickItem *bubble103 = nullptr;
-        QTRY_VERIFY((bubble102 = findItem(session.window,
-                                          QStringLiteral("messageBubble_row_102"))) != nullptr &&
-                    (bubble103 = findItem(session.window,
-                                          QStringLiteral("messageBubble_row_103"))) != nullptr);
+        QTRY_VERIFY(
+            (bubble101 = findItem(session.window, QStringLiteral("messageBubble_row_101"))) !=
+                nullptr &&
+            (bubble102 = findItem(session.window, QStringLiteral("messageBubble_row_102"))) !=
+                nullptr &&
+            (bubble103 = findItem(session.window, QStringLiteral("messageBubble_row_103"))) !=
+                nullptr);
 
-        QQuickItem *dayHeader102 = findItem(bubble102, QStringLiteral("dayHeaderLabel"));
-        QVERIFY(dayHeader102 != nullptr);
-        QTRY_VERIFY(dayHeader102->isVisible());
-        QVERIFY(!dayHeader102->property("text").toString().isEmpty());
+        QQuickItem *timeHeader102 = findItem(bubble102, QStringLiteral("timeHeaderLabel"));
+        QVERIFY(timeHeader102 != nullptr);
+        QTRY_VERIFY(timeHeader102->isVisible());
+        QVERIFY(!timeHeader102->property("text").toString().isEmpty());
+
+        QQuickItem *footer101 = findItem(bubble101, QStringLiteral("footerRow"));
+        QVERIFY(footer101 != nullptr);
+        QVERIFY(!footer101->isVisible());
 
         QQuickItem *reactionLabel = findItem(bubble102, QStringLiteral("reactionLabel"));
         QVERIFY(reactionLabel != nullptr);
@@ -691,8 +780,10 @@ private slots:
         clickItem(session.window, previewImg);
         QTRY_COMPARE(session.bridge->activityText(), QStringLiteral("Opened IMG_0001.heic"));
 
+        QQuickItem *statusBar = findItem(session.window, QStringLiteral("statusBar"));
         QQuickItem *activityLabel = findItem(session.window, QStringLiteral("activityTextLabel"));
-        QVERIFY(activityLabel != nullptr);
+        QVERIFY(statusBar != nullptr && activityLabel != nullptr);
+        QTRY_VERIFY(statusBar->isVisible());
         QCOMPARE(activityLabel->property("text").toString(),
                  QStringLiteral("Opened IMG_0001.heic"));
     }
@@ -714,6 +805,12 @@ private slots:
 
         QQuickItem *listView = findItem(session.window, QStringLiteral("messageListView"));
         QVERIFY(listView != nullptr);
+        QVERIFY(findItem(session.window, QStringLiteral("loadOlderBanner")) == nullptr);
+        QQuickItem *headerItem = listView->property("headerItem").value<QQuickItem *>();
+        QVERIFY(headerItem != nullptr);
+        QQuickItem *loadOlderBtn = findItem(headerItem, QStringLiteral("loadOlderButton"));
+        QVERIFY(loadOlderBtn != nullptr);
+        QTRY_VERIFY(loadOlderBtn->isVisible());
         QTRY_VERIFY(listView->property("contentHeight").toReal() >
                     listView->property("height").toReal());
         QTRY_VERIFY(session.bridge->atBottom());
@@ -771,6 +868,7 @@ private slots:
         session.bridge->loadOlder();
         QTRY_COMPARE(session.bridge->messages()->count(), 101);
         QTRY_VERIFY(!session.bridge->hasOlder());
+        QTRY_VERIFY(!loadOlderBtn->isVisible());
         QTest::qWait(100);
 
         QVERIFY(!session.bridge->atBottom());
@@ -793,9 +891,17 @@ private slots:
         QVERIFY(openFirstChatAndWait(session, 50));
         QTRY_VERIFY(session.bridge->canSend());
 
+        QQuickItem *composePill = findItem(session.window, QStringLiteral("composePill"));
+        QQuickItem *attachBtn = findItem(session.window, QStringLiteral("attachButton"));
+        QQuickItem *sendBtn = findItem(session.window, QStringLiteral("sendButton"));
         QQuickItem *composeScroll = findItem(session.window, QStringLiteral("composeScrollView"));
         QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
-        QVERIFY(composeScroll != nullptr && composeArea != nullptr);
+        QVERIFY(composePill != nullptr && attachBtn != nullptr && sendBtn != nullptr &&
+                composeScroll != nullptr && composeArea != nullptr);
+        QVERIFY(composePill->property("radius").toReal() >= 18.0);
+        QCOMPARE(attachBtn->width(), attachBtn->height());
+        QCOMPARE(sendBtn->width(), sendBtn->height());
+        QVERIFY(!sendBtn->isEnabled());
         clickItem(session.window, composeArea);
         QTRY_VERIFY(composeArea->property("activeFocus").toBool());
 
@@ -806,6 +912,7 @@ private slots:
             "compose area without overflowing horizontally");
         typeText(session.window, wrappedDraft);
         QTRY_VERIFY(composeArea->property("lineCount").toInt() > 1);
+        QVERIFY(sendBtn->isEnabled());
         QVERIFY(composeArea->width() <= composeScroll->width());
         QCOMPARE(session.bridge->draftText(), wrappedDraft);
         QTest::keyClick(session.window, Qt::Key_Return);
@@ -844,6 +951,9 @@ private slots:
                          session.window, QStringLiteral("messageBubble_local_%1").arg(localId))) !=
                         nullptr &&
                     (retryBtn = findItem(failedBubble, QStringLiteral("retryButton"))) != nullptr);
+        QQuickItem *failedTail = findItem(failedBubble, QStringLiteral("bubbleTail"));
+        QVERIFY(failedTail != nullptr);
+        QVERIFY(!failedTail->isVisible());
         QQuickItem *listView = findItem(session.window, QStringLiteral("messageListView"));
         QVERIFY(listView != nullptr);
         QTRY_VERIFY(retryBtn->isVisible());
@@ -1139,7 +1249,7 @@ private slots:
         QCOMPARE(topVisibleIndex(listView), anchoredTopIdx);
     }
 
-    void sidebarFilterAndUnifiedSearchJump() {
+    void unifiedInlineSidebarSearchNavigationAndJump() {
         QTemporaryDir scriptDir;
         QVERIFY(scriptDir.isValid());
         const QString baseScript = qEnvironmentVariable("TAPBACK_FAKE_IMSG_SCRIPT");
@@ -1150,60 +1260,81 @@ private slots:
         WindowSession session;
         QVERIFY(session.open(localOptions()));
         // Open chat 1 first so its 50 live-tail messages claim once.messages.history before
-        // sidebar filtering changes prefetch targets.
+        // sidebar search changes prefetch targets.
         QVERIFY(openFirstChatAndWait(session, 50, 3));
 
+        QVERIFY(session.window->findChild<QObject *>(QStringLiteral("searchDialog")) == nullptr);
+        QVERIFY(findItem(session.window, QStringLiteral("searchChatsButton")) == nullptr);
+        QVERIFY(findItem(session.window, QStringLiteral("findInChatButton")) == nullptr);
+        QVERIFY(findItem(session.window, QStringLiteral("chatFilterField")) == nullptr);
+        QVERIFY(findItem(session.window, QStringLiteral("clearChatFilterButton")) == nullptr);
+
         QQuickItem *chatListView = findItem(session.window, QStringLiteral("chatListView"));
-        QQuickItem *chatFilterField = findItem(session.window, QStringLiteral("chatFilterField"));
-        QVERIFY(chatListView != nullptr && chatFilterField != nullptr);
-        QCOMPARE(chatListView->property("count").toInt(), 3);
-
-        clickItem(session.window, chatFilterField);
-        QTRY_VERIFY(chatFilterField->property("activeFocus").toBool());
-        typeText(session.window, QStringLiteral("Weekend"));
-        QTRY_COMPARE(session.bridge->chats()->count(), 1);
-        QCOMPARE(chatListView->property("count").toInt(), 1);
-        QTRY_VERIFY(findItem(session.window, QStringLiteral("chatRow_2")) != nullptr);
-
-        QQuickItem *clearFilterBtn =
-            findItem(session.window, QStringLiteral("clearChatFilterButton"));
-        QVERIFY(clearFilterBtn != nullptr);
-        QTRY_VERIFY(clearFilterBtn->isVisible());
-        clickItem(session.window, clearFilterBtn);
-        QTRY_COMPARE(session.bridge->chats()->count(), 3);
-        QCOMPARE(chatListView->property("count").toInt(), 3);
-        QCOMPARE(chatFilterField->property("text").toString(), QString());
-
-        QTest::keyClick(session.window, Qt::Key_F, Qt::ControlModifier);
-        QObject *searchDialog =
-            session.window->findChild<QObject *>(QStringLiteral("searchDialog"));
-        QVERIFY(searchDialog != nullptr);
-        QTRY_VERIFY(searchDialog->property("opened").toBool());
-
-        QQuickItem *searchQueryField = findItem(session.window, QStringLiteral("searchQueryField"));
+        QQuickItem *chatSearchField = findItem(session.window, QStringLiteral("chatSearchField"));
         QQuickItem *searchResultsView =
             findItem(session.window, QStringLiteral("searchResultsView"));
-        QVERIFY(searchQueryField != nullptr && searchResultsView != nullptr);
-        QTRY_VERIFY(searchQueryField->property("activeFocus").toBool());
+        QObject *newChatDialog =
+            session.window->findChild<QObject *>(QStringLiteral("newChatDialog"));
+        QVERIFY(chatListView != nullptr && chatSearchField != nullptr &&
+                searchResultsView != nullptr && newChatDialog != nullptr);
+        QCOMPARE(chatListView->property("count").toInt(), 3);
+        QVERIFY(chatListView->isVisible());
+        QVERIFY(!searchResultsView->isVisible());
 
+        // 1. Ctrl+F focuses chatSearchField; typing switches chatListView -> searchResultsView,
+        //    and clicking a chat hit opens that chat and clears inline search.
+        QTest::keyClick(session.window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        typeText(session.window, QStringLiteral("Weekend"));
+        QTRY_VERIFY(!chatListView->isVisible());
+        QTRY_VERIFY(searchResultsView->isVisible());
+        QTRY_COMPARE(session.bridge->search()->chatMatchCount(), 1);
+        QCOMPARE(searchResultsView->property("count").toInt(), 1);
+
+        QQuickItem *chatHitRow = nullptr;
+        QTRY_VERIFY((chatHitRow = findItem(session.window, QStringLiteral("searchResultRow_0"))) !=
+                    nullptr);
+        clickItem(session.window, chatHitRow);
+        QTRY_COMPARE(session.bridge->activeChatId(), qint64(2));
+        QTRY_COMPARE(chatSearchField->property("text").toString(), QString());
+        QTRY_VERIFY(chatListView->isVisible());
+        QTRY_VERIFY(!searchResultsView->isVisible());
+
+        // 2. Ctrl+K also focuses chatSearchField; Ctrl+N / Ctrl+P step search rows without
+        //    opening newChatDialog, and clicking a message hit jumps while keeping
+        //    searchResultsView visible.
+        QTest::keyClick(session.window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
         typeText(session.window, QStringLiteral("archived"));
+        QTRY_VERIFY(!chatListView->isVisible());
+        QTRY_VERIFY(searchResultsView->isVisible());
         QTRY_COMPARE(session.bridge->search()->messageHitCount(), 2);
         QCOMPARE(searchResultsView->property("count").toInt(), 2);
+        QCOMPARE(searchResultsView->property("currentIndex").toInt(), 0);
+
+        QTest::keyClick(session.window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_COMPARE(searchResultsView->property("currentIndex").toInt(), 1);
+        QVERIFY(!newChatDialog->property("opened").toBool());
+
+        QTest::keyClick(session.window, Qt::Key_P, Qt::ControlModifier);
+        QTRY_COMPARE(searchResultsView->property("currentIndex").toInt(), 0);
+        QVERIFY(!newChatDialog->property("opened").toBool());
 
         QQuickItem *hitRow0 = nullptr;
         QTRY_VERIFY((hitRow0 = findItem(session.window, QStringLiteral("searchResultRow_0"))) !=
                     nullptr);
         clickItem(session.window, hitRow0);
-        QTRY_VERIFY(!searchDialog->property("opened").toBool());
 
         QTRY_VERIFY(session.bridge->hasActiveChat());
-        QCOMPARE(session.bridge->activeChatId(), qint64(1));
+        QTRY_COMPARE(session.bridge->activeChatId(), qint64(1));
         QTRY_VERIFY(session.bridge->hasNewer());
         QTRY_VERIFY(!session.bridge->loadingNewer());
         QTRY_COMPARE(session.bridge->messages()->count(), 21);
         QCOMPARE(session.bridge->activeSearchQuery(), QStringLiteral("archived"));
         QCOMPARE(session.bridge->searchMatchCount(), 21);
         QCOMPARE(session.bridge->currentSearchMatchIndex(), 9);
+        QVERIFY(searchResultsView->isVisible());
+        QCOMPARE(chatSearchField->property("text").toString(), QStringLiteral("archived"));
 
         QQuickItem *searchMatchBar = findItem(session.window, QStringLiteral("searchMatchBar"));
         QQuickItem *searchMatchLabel = findItem(session.window, QStringLiteral("searchMatchLabel"));
@@ -1246,6 +1377,20 @@ private slots:
         hitBubble = findItem(session.window, QStringLiteral("messageBubble_row_10"));
         QVERIFY(hitBubble != nullptr);
         QTRY_VERIFY(hitBubble->property("isCurrentSearchMatch").toBool());
+        QVERIFY(searchResultsView->isVisible());
+
+        // 3. First Esc clears inline search while keeping focus and match highlights; a second
+        //    Esc from the empty focused search field clears match highlights. Moving focus outside
+        //    search lets Ctrl+N open New Chat.
+        clickItem(session.window, chatSearchField);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_COMPARE(chatSearchField->property("text").toString(), QString());
+        QTRY_VERIFY(chatListView->isVisible());
+        QTRY_VERIFY(!searchResultsView->isVisible());
+        QVERIFY(searchMatchBar->isVisible());
+        QCOMPARE(session.bridge->activeSearchQuery(), QStringLiteral("archived"));
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
 
         QTest::keyClick(session.window, Qt::Key_Escape);
         QTRY_VERIFY(session.bridge->activeSearchQuery().isEmpty());
@@ -1253,6 +1398,17 @@ private slots:
         QTRY_VERIFY(!hitBubble->property("isCurrentSearchMatch").toBool());
         QTRY_VERIFY(!searchMatchBar->isVisible());
         QVERIFY(jumpBanner->isVisible());
+
+        QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
+        QVERIFY(composeArea != nullptr);
+        clickItem(session.window, composeArea);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+        QVERIFY(!chatSearchField->property("activeFocus").toBool());
+
+        QTest::keyClick(session.window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(newChatDialog->property("opened").toBool());
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(!newChatDialog->property("opened").toBool());
 
         QQuickItem *jumpLatestBtn = findItem(session.window, QStringLiteral("jumpToLatestButton"));
         QVERIFY(jumpLatestBtn != nullptr);
@@ -1533,28 +1689,98 @@ private slots:
         QCOMPARE(composeArea->property("text").toString(), QStringLiteral("pasted caption"));
     }
 
-    void menuBarFontZoomAndShortcutsDialog() {
+    void overflowMenuImessageBlueZoomAndShortcutsDialog() {
         WindowSession session;
         QVERIFY(session.open(localOptions()));
-        QTRY_VERIFY(session.bridge->linkConnected());
+        QVERIFY(openFirstChatAndWait(session, 50));
 
-        QQuickItem *menuBar = findItem(session.window, QStringLiteral("mainMenuBar"));
-        QVERIFY(menuBar != nullptr);
-        QCOMPARE(menuBar->property("count").toInt(), 5);
+        QVERIFY(findItem(session.window, QStringLiteral("mainMenuBar")) == nullptr);
+        QVERIFY(session.window->findChild<QObject *>(QStringLiteral("mainMenuBar")) == nullptr);
 
-        const struct {
-            const char *objectName;
-            const char *title;
-        } expectedMenus[] = {
-            {"fileMenu", "File"}, {"editMenu", "Edit"}, {"viewMenu", "View"},
-            {"chatMenu", "Chat"}, {"helpMenu", "Help"},
+        QQuickItem *chatListPane = findItem(session.window, QStringLiteral("chatListPane"));
+        QQuickItem *menuButton = findItem(session.window, QStringLiteral("menuButton"));
+        QObject *overflowMenu =
+            session.window->findChild<QObject *>(QStringLiteral("overflowMenu"));
+        QObject *blueAction =
+            session.window->findChild<QObject *>(QStringLiteral("imessageBlueAction"));
+        QVERIFY(chatListPane != nullptr && menuButton != nullptr && overflowMenu != nullptr &&
+                blueAction != nullptr);
+
+        const qreal baseMenuWidth = overflowMenu->property("width").toReal();
+        QVERIFY2(
+            baseMenuWidth >= 260.0,
+            qPrintable(
+                QStringLiteral("expected overflowMenu.width >= 260, got %1").arg(baseMenuWidth)));
+        QVERIFY(!chatListPane->property("menuOpen").toBool());
+
+        const char *expectedItems[] = {
+            "newChatMenuItem",      "attachFileMenuItem",   "knownContactsMenuItem",
+            "imessageBlueMenuItem", "zoomInMenuItem",       "zoomOutMenuItem",
+            "resetZoomMenuItem",    "jumpToLatestMenuItem", "closeDirectMenuItem",
+            "reconnectMenuItem",    "shortcutsMenuItem",    "quitMenuItem",
         };
-        for (const auto &spec : expectedMenus) {
-            QObject *menu =
-                session.window->findChild<QObject *>(QString::fromLatin1(spec.objectName));
-            QVERIFY(menu != nullptr);
-            QCOMPARE(menu->property("title").toString(), QString::fromLatin1(spec.title));
+        for (const char *itemName : expectedItems) {
+            QVERIFY(session.window->findChild<QObject *>(QString::fromLatin1(itemName)) != nullptr);
         }
+
+        QQuickItem *bubble102 = nullptr;
+        QQuickItem *bubbleRect102 = nullptr;
+        QTRY_VERIFY((bubble102 = findItem(session.window,
+                                          QStringLiteral("messageBubble_row_102"))) != nullptr &&
+                    (bubbleRect102 = findItem(bubble102, QStringLiteral("bubbleRect"))) != nullptr);
+
+        QVERIFY(!session.settings->useImessageBlue());
+        QVERIFY(!blueAction->property("checked").toBool());
+
+        // Open overflowMenu via menuButton and toggle Use iMessage Blue.
+        clickItem(session.window, menuButton);
+        QTRY_VERIFY(overflowMenu->property("opened").toBool());
+        QVERIFY(chatListPane->property("menuOpen").toBool());
+        QVERIFY(overflowMenu->property("width").toReal() >= 260.0);
+        QQuickItem *blueMenuItem = findItem(session.window, QStringLiteral("imessageBlueMenuItem"));
+        QVERIFY(blueMenuItem != nullptr);
+        clickItem(session.window, blueMenuItem);
+
+        QTRY_VERIFY(!overflowMenu->property("opened").toBool());
+        QTRY_VERIFY(!chatListPane->property("menuOpen").toBool());
+        QTRY_VERIFY(session.settings->useImessageBlue());
+        QVERIFY(blueAction->property("checked").toBool());
+
+        const QPalette originalPalette = QGuiApplication::palette();
+        const auto restorePalette =
+            qScopeGuard([originalPalette] { QGuiApplication::setPalette(originalPalette); });
+        const bool isDark = session.window->property("darkTheme").toBool();
+        const QColor expectedBlue(isDark ? QStringLiteral("#0A84FF") : QStringLiteral("#007AFF"));
+        QTRY_COMPARE(session.window->property("accentColor").value<QColor>(), expectedBlue);
+        QTRY_COMPARE(bubbleRect102->property("color").value<QColor>(), expectedBlue);
+
+        QPalette flippedPalette = originalPalette;
+        flippedPalette.setColor(QPalette::Window,
+                                isDark ? QColor(0xf5, 0xf5, 0xf5) : QColor(0x1e, 0x1e, 0x1e));
+        QGuiApplication::setPalette(flippedPalette);
+        const QColor expectedAltBlue(isDark ? QStringLiteral("#007AFF")
+                                            : QStringLiteral("#0A84FF"));
+        QTRY_COMPARE(session.window->property("darkTheme").toBool(), !isDark);
+        QTRY_COMPARE(session.window->property("accentColor").value<QColor>(), expectedAltBlue);
+        QTRY_COMPARE(bubbleRect102->property("color").value<QColor>(), expectedAltBlue);
+        QGuiApplication::setPalette(originalPalette);
+        QTRY_COMPARE(session.window->property("darkTheme").toBool(), isDark);
+
+        session.settings->keep();
+        QFile confFile(session.settingsDir.filePath(QStringLiteral("tapback-qt.conf")));
+        QVERIFY(confFile.open(QIODevice::ReadOnly));
+        QVERIFY(
+            QString::fromUtf8(confFile.readAll()).contains(QStringLiteral("useImessageBlue=true")));
+
+        clickItem(session.window, menuButton);
+        QTRY_VERIFY(overflowMenu->property("opened").toBool());
+        clickItem(session.window, blueMenuItem);
+        QTRY_VERIFY(!overflowMenu->property("opened").toBool());
+        QTRY_VERIFY(!session.settings->useImessageBlue());
+        QVERIFY(!blueAction->property("checked").toBool());
+        QTRY_VERIFY(bubbleRect102->property("color").value<QColor>() != expectedBlue);
+        QTRY_COMPARE(bubbleRect102->property("color").value<QColor>(),
+                     session.window->property("accentColor").value<QColor>());
 
         const qreal initialSize = session.settings->windowTextSize();
         QVERIFY(initialSize >= 8.0 && initialSize <= 24.0);
@@ -1572,24 +1798,29 @@ private slots:
         QTest::keyClick(session.window, Qt::Key_0, Qt::ControlModifier);
         QTRY_COMPARE(session.settings->windowTextSize(), initialSize);
 
-        QQuickItem *chatFilterField = findItem(session.window, QStringLiteral("chatFilterField"));
-        QQuickItem *clearFilterBtn =
-            findItem(session.window, QStringLiteral("clearChatFilterButton"));
-        QVERIFY(chatFilterField != nullptr && clearFilterBtn != nullptr);
-        clickItem(session.window, chatFilterField);
+        QQuickItem *chatSearchField = findItem(session.window, QStringLiteral("chatSearchField"));
+        QQuickItem *clearSearchBtn =
+            findItem(session.window, QStringLiteral("clearChatSearchButton"));
+        QVERIFY(chatSearchField != nullptr && clearSearchBtn != nullptr);
+        clickItem(session.window, chatSearchField);
         typeText(session.window, QStringLiteral("a"));
-        QTRY_VERIFY(clearFilterBtn->isVisible());
-        const qreal baseClearHeight = clearFilterBtn->height();
-        QVERIFY(baseClearHeight >= 22.0);
+        QTRY_VERIFY(clearSearchBtn->isVisible());
+        const qreal baseClearHeight = clearSearchBtn->height();
+        QVERIFY(baseClearHeight >= 18.0);
 
         session.settings->setWindowTextSize(24);
         QTRY_COMPARE(session.window->property("font").value<QFont>().pointSizeF(), 24.0);
-        QTRY_VERIFY(clearFilterBtn->height() > baseClearHeight);
-        QCOMPARE(clearFilterBtn->width(), clearFilterBtn->height());
-        QTRY_VERIFY(clearFilterBtn->height() <= chatFilterField->height() + 0.5);
+        QTRY_VERIFY(overflowMenu->property("width").toReal() > baseMenuWidth);
+        QTRY_VERIFY(clearSearchBtn->height() > baseClearHeight);
+        QCOMPARE(clearSearchBtn->width(), clearSearchBtn->height());
+        QTRY_VERIFY(clearSearchBtn->height() <= chatSearchField->height() + 0.5);
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_COMPARE(chatSearchField->property("text").toString(), QString());
 
         QTest::keyClick(session.window, Qt::Key_0, Qt::ControlModifier);
         QTRY_COMPARE(session.settings->windowTextSize(), initialSize);
+        QTRY_COMPARE(overflowMenu->property("width").toReal(), baseMenuWidth);
 
         QTest::keyClick(session.window, Qt::Key_F1);
         QObject *shortcutsDialog =
@@ -1718,6 +1949,874 @@ private slots:
         QTRY_VERIFY(pane->property("stickToBottom").toBool());
         QTRY_VERIFY(listView->property("atYEnd").toBool());
         QTRY_VERIFY(session.bridge->atBottom());
+    }
+
+    void statusBarAutoHidesAndDismissesTransientErrors() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        QQuickItem *statusBar = findItem(session.window, QStringLiteral("statusBar"));
+        QQuickItem *contactsLabel =
+            findItem(session.window, QStringLiteral("contactsLoadingLabel"));
+        QQuickItem *reconnectBtn = findItem(session.window, QStringLiteral("reconnectButton"));
+        QQuickItem *noticeLabel = findItem(session.window, QStringLiteral("noticeTextLabel"));
+        QQuickItem *activityLabel = findItem(session.window, QStringLiteral("activityTextLabel"));
+        QQuickItem *dismissBtn = findItem(session.window, QStringLiteral("dismissStatusButton"));
+        QVERIFY(statusBar != nullptr && contactsLabel != nullptr && reconnectBtn != nullptr &&
+                noticeLabel != nullptr && activityLabel != nullptr && dismissBtn != nullptr);
+
+        // Connecting initially keeps statusBar visible until kConnected arrives.
+        QTRY_VERIFY(statusBar->isVisible() && statusBar->height() > 0.0);
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        QTRY_VERIFY(!statusBar->isVisible());
+        QCOMPARE(statusBar->height(), 0.0);
+
+        // Disconnect shows statusBar; reconnecting hides it again.
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kReconnecting{1, 5000}}}});
+        QTRY_VERIFY(statusBar->isVisible() && statusBar->height() > 0.0);
+        QVERIFY(reconnectBtn->isVisible());
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        QTRY_VERIFY(!statusBar->isVisible());
+
+        // Contacts loading shows statusBar and clears when finished.
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kContactsLoading{true}});
+        QTRY_VERIFY(statusBar->isVisible() && contactsLabel->isVisible());
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kContactsLoading{false}});
+        QTRY_VERIFY(!statusBar->isVisible());
+
+        // UploadFailed notice shows statusBar and dismissStatusButton clears and hides it.
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kNotice{tapback_ffi::Notice::kUploadFailed}});
+        QTRY_VERIFY(statusBar->isVisible() && noticeLabel->isVisible() && dismissBtn->isVisible());
+        clickItem(session.window, dismissBtn);
+        QTRY_VERIFY(session.bridge->noticeText().isEmpty());
+        QTRY_VERIFY(!statusBar->isVisible());
+
+        // Attachment fetching shows statusBar without dismiss button; failure shows dismiss button.
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kAttachment{
+            .message_id = 101,
+            .index = 0,
+            .state = tapback_ffi::AttachmentState{tapback_ffi::AttachmentState::kFetching{
+                0, std::nullopt}},
+        }});
+        QTRY_VERIFY(statusBar->isVisible() && activityLabel->isVisible());
+        QVERIFY(!dismissBtn->isVisible());
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kAttachment{
+            .message_id = 101,
+            .index = 0,
+            .state =
+                tapback_ffi::AttachmentState{tapback_ffi::AttachmentState::kFailed{"read timeout"}},
+        }});
+        QTRY_VERIFY(statusBar->isVisible() && dismissBtn->isVisible());
+        clickItem(session.window, dismissBtn);
+        QTRY_VERIFY(session.bridge->activityText().isEmpty());
+        QTRY_VERIFY(!statusBar->isVisible());
+    }
+
+    void chatListRendersAvatarInitialsAndUpdatesPreview() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+
+        auto makeChat = [](int64_t id, const std::string &title,
+                           std::optional<std::string> preview) {
+            return tapback_ffi::ChatView{
+                .id = id,
+                .guid = "iMessage;-;" + std::to_string(id),
+                .title = title,
+                .last_message_at = 1797076800000LL,
+                .last_message_preview = std::move(preview),
+                .unread = false,
+                .is_group = false,
+                .known_contact = true,
+                .search_terms = title,
+            };
+        };
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{
+            makeChat(1, "Alex Example", "First preview line"),
+            makeChat(2, "+15555550199", std::nullopt),
+        }}});
+
+        QQuickItem *row1 = nullptr;
+        QQuickItem *row2 = nullptr;
+        QTRY_VERIFY((row1 = findItem(session.window, QStringLiteral("chatRow_1"))) != nullptr &&
+                    (row2 = findItem(session.window, QStringLiteral("chatRow_2"))) != nullptr);
+
+        QQuickItem *avatar1 = findAvatarBadge(row1);
+        QQuickItem *avatar2 = findAvatarBadge(row2);
+        QPointer<QQuickItem> preview1 = findItem(row1, QStringLiteral("chatPreviewLabel"));
+        QPointer<QQuickItem> preview2 = findItem(row2, QStringLiteral("chatPreviewLabel"));
+        QVERIFY(avatar1 != nullptr && avatar2 != nullptr && preview1 != nullptr &&
+                preview2 != nullptr);
+        QCOMPARE(avatar1->property("initials").toString(), QStringLiteral("AE"));
+        QCOMPARE(avatar2->property("initials").toString(), QStringLiteral("#"));
+        QVERIFY(findChildWithText(avatar1, QStringLiteral("AE")) != nullptr);
+        QVERIFY(findChildWithText(avatar2, QStringLiteral("#")) != nullptr);
+        QCOMPARE(preview1->property("text").toString(), QStringLiteral("First preview line"));
+        QCOMPARE(preview2->property("text").toString(), QString());
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{
+            makeChat(1, "Alex Example", "Updated preview text"),
+            makeChat(2, "+15555550199", "New incoming preview"),
+        }}});
+        QTRY_VERIFY(preview1 != nullptr && preview1->property("text").toString() ==
+                                               QStringLiteral("Updated preview text"));
+        QTRY_VERIFY(preview2 != nullptr && preview2->property("text").toString() ==
+                                               QStringLiteral("New incoming preview"));
+    }
+
+    void inlineSearchCancelDuringInFlightRpcIgnoresLateResults() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{{tapback_ffi::ChatView{
+            .id = 1,
+            .guid = "iMessage;-;+15555550101",
+            .title = "Alex Example",
+            .last_message_at = 1797076800000LL,
+            .last_message_preview = std::nullopt,
+            .unread = false,
+            .is_group = false,
+            .known_contact = true,
+            .search_terms = "Alex Example",
+        }}}});
+        QTRY_COMPARE(session.bridge->chats()->count(), 1);
+
+        QQuickItem *chatListView = findItem(session.window, QStringLiteral("chatListView"));
+        QQuickItem *chatSearchField = findItem(session.window, QStringLiteral("chatSearchField"));
+        QQuickItem *clearBtn = findItem(session.window, QStringLiteral("clearChatSearchButton"));
+        QQuickItem *searchResultsView =
+            findItem(session.window, QStringLiteral("searchResultsView"));
+        QQuickItem *searchStatusLabel =
+            findItem(session.window, QStringLiteral("searchStatusLabel"));
+        QVERIFY(chatListView != nullptr && chatSearchField != nullptr && clearBtn != nullptr &&
+                searchResultsView != nullptr && searchStatusLabel != nullptr);
+
+        // 1. Esc while SearchMessages RPC is still in flight clears UI and ignores late results.
+        QTest::keyClick(session.window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        typeText(session.window, QStringLiteral("alpha"));
+        QTRY_COMPARE(portPtr->recordedSend().searchQueries.size(), 1);
+        QVERIFY(session.bridge->search()->searching());
+        QTRY_VERIFY(searchStatusLabel->isVisible());
+        QCOMPARE(searchStatusLabel->property("text").toString(), QStringLiteral("Searching…"));
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_COMPARE(chatSearchField->property("text").toString(), QString());
+        QVERIFY(!session.bridge->search()->searching());
+        QTRY_VERIFY(chatListView->isVisible());
+        QTRY_VERIFY(!searchResultsView->isVisible());
+        QTRY_COMPARE(portPtr->recordedSend().clearSearchCount, 1);
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "alpha",
+            .results = {tapback_ffi::SearchHitView{
+                .chat_id = 1,
+                .chat_title = "Alex Example",
+                .message_id = 500,
+                .sender = "Alex Example",
+                .from_me = false,
+                .text = "Late alpha result",
+                .at = 1797076800000LL,
+            }},
+            .unsupported = false,
+            .error = std::nullopt,
+        }});
+        // FIFO sentinel guarantees handleSearchResults has run on the main thread before asserting.
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kContactsLoading{true}});
+        QTRY_VERIFY(session.bridge->contactsLoading());
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kContactsLoading{false}});
+        QTRY_VERIFY(!session.bridge->contactsLoading());
+        QVERIFY(!session.bridge->search()->searching());
+        QCOMPARE(session.bridge->search()->messageHitCount(), 0);
+        QCOMPARE(session.bridge->search()->count(), 1);
+        QCOMPARE(chatSearchField->property("text").toString(), QString());
+        QVERIFY(chatListView->isVisible());
+        QVERIFY(!searchResultsView->isVisible());
+
+        // 2. clearChatSearchButton while RPC is in flight clears UI and ignores late results.
+        typeText(session.window, QStringLiteral("beta"));
+        QTRY_COMPARE(portPtr->recordedSend().searchQueries.size(), 2);
+        QVERIFY(session.bridge->search()->searching());
+        QTRY_VERIFY(clearBtn->isVisible());
+
+        clickItem(session.window, clearBtn);
+        QTRY_COMPARE(chatSearchField->property("text").toString(), QString());
+        QVERIFY(!session.bridge->search()->searching());
+        QTRY_VERIFY(chatListView->isVisible());
+        QTRY_VERIFY(!searchResultsView->isVisible());
+        QTRY_COMPARE(portPtr->recordedSend().clearSearchCount, 2);
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kSearchResults{
+            .query = "beta",
+            .results = {tapback_ffi::SearchHitView{
+                .chat_id = 1,
+                .chat_title = "Alex Example",
+                .message_id = 501,
+                .sender = "Alex Example",
+                .from_me = false,
+                .text = "Late beta result",
+                .at = 1797076800000LL,
+            }},
+            .unsupported = false,
+            .error = std::nullopt,
+        }});
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kContactsLoading{true}});
+        QTRY_VERIFY(session.bridge->contactsLoading());
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kContactsLoading{false}});
+        QTRY_VERIFY(!session.bridge->contactsLoading());
+        QVERIFY(!session.bridge->search()->searching());
+        QCOMPARE(session.bridge->search()->messageHitCount(), 0);
+        QCOMPARE(session.bridge->search()->count(), 1);
+        QCOMPARE(chatSearchField->property("text").toString(), QString());
+        QVERIFY(chatListView->isVisible());
+        QVERIFY(!searchResultsView->isVisible());
+    }
+
+    void conversationPolishHeaderLoadOlderGroupingStandalonePhotoReactionsAndComposePill() {
+        QTemporaryDir imgDir;
+        QVERIFY(imgDir.isValid());
+        QImage photoImg(32, 24, QImage::Format_ARGB32);
+        photoImg.fill(Qt::darkCyan);
+        const QString photoPath = imgDir.filePath(QStringLiteral("standalone.png"));
+        QVERIFY(photoImg.save(photoPath, "PNG"));
+
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        constexpr qint64 baseMs = 1797076800000LL;
+        auto makeMsg = [baseMs](int id, bool fromMe, qint64 offsetSec, const std::string &text,
+                                std::vector<tapback_ffi::ReactionCount> reactions = {},
+                                std::vector<tapback_ffi::AttachmentView> attachments = {}) {
+            return tapback_ffi::MessageView{
+                .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{id}},
+                .from_me = fromMe,
+                .sender = fromMe ? std::nullopt : std::optional<std::string>{"Alex Example"},
+                .body = tapback_ffi::Body{tapback_ffi::Body::kText{text}},
+                .at = baseMs + offsetSec * 1000,
+                .edited = false,
+                .reply = std::nullopt,
+                .reactions = std::move(reactions),
+                .attachments = std::move(attachments),
+                .send_state = std::nullopt,
+                .delivery = std::nullopt,
+            };
+        };
+
+        const std::vector<tapback_ffi::MessageView> msgs{
+            makeMsg(1, true, 0, "Outgoing cluster start"),
+            makeMsg(2, true, 20, "Outgoing cluster middle"),
+            makeMsg(3, true, 40, "Outgoing cluster end",
+                    {tapback_ffi::ReactionCount{.kind = "like", .count = 1, .mine = false}}),
+            makeMsg(4, false, 1000, "Incoming cluster start"),
+            makeMsg(5, false, 1030, "Incoming cluster end"),
+            makeMsg(6, false, 2000, "",
+                    {tapback_ffi::ReactionCount{.kind = "love", .count = 1, .mine = true}},
+                    {tapback_ffi::AttachmentView{
+                        .kind = tapback_ffi::AttachmentKind::kPhoto,
+                        .name = "standalone.png",
+                        .bytes = 128,
+                        .preview = tapback_ffi::PreviewState{tapback_ffi::PreviewState::kReady{
+                            photoPath.toStdString()}},
+                    }}),
+        };
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Weekend plans",
+                .is_group = true,
+                .messages = msgs,
+                .has_older = true,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QTRY_COMPARE(session.bridge->messages()->count(), 6);
+
+        // 1. loadOlderButton lives in messageListView.header and triggers kLoadOlder on click.
+        QQuickItem *listView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(listView != nullptr);
+        QVERIFY(findItem(session.window, QStringLiteral("loadOlderBanner")) == nullptr);
+        QQuickItem *headerItem = listView->property("headerItem").value<QQuickItem *>();
+        QVERIFY(headerItem != nullptr);
+        QQuickItem *loadOlderBtn = findItem(headerItem, QStringLiteral("loadOlderButton"));
+        QVERIFY(loadOlderBtn != nullptr);
+        QTRY_VERIFY(loadOlderBtn->isVisible());
+        QMetaObject::invokeMethod(listView, "positionViewAtBeginning");
+        QTRY_VERIFY(loadOlderBtn->mapToScene(QPointF(0.0, 0.0)).y() >=
+                    listView->mapToScene(QPointF(0.0, 0.0)).y());
+        clickItem(session.window, loadOlderBtn);
+        QTRY_COMPARE(portPtr->recordedSend().loadOlderCount, 1);
+
+        // 2. Grouped bubbles share cluster radii, tail visibility, sender visibility, and hide
+        //    per-message timestamps.
+        QQuickItem *b1 = nullptr;
+        QQuickItem *b2 = nullptr;
+        QQuickItem *b3 = nullptr;
+        QQuickItem *b4 = nullptr;
+        QQuickItem *b5 = nullptr;
+        QQuickItem *b6 = nullptr;
+        QTRY_VERIFY(
+            (b1 = findItem(session.window, QStringLiteral("messageBubble_row_1"))) != nullptr &&
+            (b2 = findItem(session.window, QStringLiteral("messageBubble_row_2"))) != nullptr &&
+            (b3 = findItem(session.window, QStringLiteral("messageBubble_row_3"))) != nullptr &&
+            (b4 = findItem(session.window, QStringLiteral("messageBubble_row_4"))) != nullptr &&
+            (b5 = findItem(session.window, QStringLiteral("messageBubble_row_5"))) != nullptr &&
+            (b6 = findItem(session.window, QStringLiteral("messageBubble_row_6"))) != nullptr);
+
+        auto bubbleRect = [](QQuickItem *b) { return findItem(b, QStringLiteral("bubbleRect")); };
+        auto tail = [](QQuickItem *b) { return findItem(b, QStringLiteral("bubbleTail")); };
+        auto timeHeader = [](QQuickItem *b) {
+            return findItem(b, QStringLiteral("timeHeaderLabel"));
+        };
+        auto footer = [](QQuickItem *b) { return findItem(b, QStringLiteral("footerRow")); };
+        auto senderLbl = [](QQuickItem *b) { return findItem(b, QStringLiteral("senderLabel")); };
+
+        QVERIFY(timeHeader(b1)->isVisible());
+        QVERIFY(!timeHeader(b2)->isVisible());
+        QVERIFY(!timeHeader(b3)->isVisible());
+        QVERIFY(timeHeader(b4)->isVisible());
+        QVERIFY(!timeHeader(b5)->isVisible());
+        for (QQuickItem *b : {b1, b2, b3, b4, b5, b6}) {
+            QVERIFY(!footer(b)->isVisible());
+        }
+
+        QCOMPARE(bubbleRect(b1)->property("topRightRadius").toReal(), 17.0);
+        QCOMPARE(bubbleRect(b1)->property("bottomRightRadius").toReal(), 5.0);
+        QCOMPARE(bubbleRect(b2)->property("topRightRadius").toReal(), 5.0);
+        QCOMPARE(bubbleRect(b2)->property("bottomRightRadius").toReal(), 5.0);
+        QCOMPARE(bubbleRect(b3)->property("topRightRadius").toReal(), 5.0);
+        QCOMPARE(bubbleRect(b3)->property("bottomRightRadius").toReal(), 17.0);
+        QVERIFY(!tail(b1)->isVisible());
+        QVERIFY(!tail(b2)->isVisible());
+        QVERIFY(tail(b3)->isVisible());
+
+        QVERIFY(senderLbl(b4)->isVisible());
+        QVERIFY(!senderLbl(b5)->isVisible());
+        QCOMPARE(bubbleRect(b4)->property("topLeftRadius").toReal(), 17.0);
+        QCOMPARE(bubbleRect(b4)->property("bottomLeftRadius").toReal(), 5.0);
+        QCOMPARE(bubbleRect(b5)->property("topLeftRadius").toReal(), 5.0);
+        QCOMPARE(bubbleRect(b5)->property("bottomLeftRadius").toReal(), 17.0);
+        QVERIFY(!tail(b4)->isVisible());
+        QVERIFY(tail(b5)->isVisible());
+
+        // 3. Standalone photo renders standalonePhotoCard without bubbleRect or tail.
+        QQuickItem *photoCard6 = findItem(b6, QStringLiteral("standalonePhotoCard"));
+        QQuickItem *photoImg6 = findItem(b6, QStringLiteral("attachmentPreviewImage"));
+        QVERIFY(photoCard6 != nullptr && photoImg6 != nullptr);
+        QTRY_VERIFY(photoCard6->isVisible());
+        QVERIFY(!bubbleRect(b6)->isVisible());
+        QVERIFY(!tail(b6)->isVisible());
+        QTRY_COMPARE(photoImg6->property("status").toInt(), 1);
+
+        // 4. reactionsFlow overlaps the top edge of both text bubble and standalonePhotoCard.
+        auto verifyReactionsOverlapTop = [](QQuickItem *bubble, QQuickItem *targetBox) {
+            QQuickItem *flow = findItem(bubble, QStringLiteral("reactionsFlow"));
+            QVERIFY(flow != nullptr);
+            QTRY_VERIFY(flow->isVisible() && flow->height() > 0.0);
+            const qreal flowTop = flow->mapToScene(QPointF(0.0, 0.0)).y();
+            const qreal flowBottom = flow->mapToScene(QPointF(0.0, flow->height())).y();
+            const qreal boxTop = targetBox->mapToScene(QPointF(0.0, 0.0)).y();
+            QVERIFY(flowTop < boxTop);
+            QVERIFY(flowBottom > boxTop);
+        };
+        verifyReactionsOverlapTop(b3, bubbleRect(b3));
+        verifyReactionsOverlapTop(b6, photoCard6);
+
+        // 5. Pill ComposeBar + circular attachButton (+) + circular sendButton (↑) send drafts
+        //    and attachments.
+        QQuickItem *composePill = findItem(session.window, QStringLiteral("composePill"));
+        QQuickItem *attachBtn = findItem(session.window, QStringLiteral("attachButton"));
+        QQuickItem *sendBtn = findItem(session.window, QStringLiteral("sendButton"));
+        QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
+        QVERIFY(composePill != nullptr && attachBtn != nullptr && sendBtn != nullptr &&
+                composeArea != nullptr);
+        QCOMPARE(composePill->property("radius").toReal(), 18.0);
+        QCOMPARE(attachBtn->width(), attachBtn->height());
+        QCOMPARE(sendBtn->width(), sendBtn->height());
+        QCOMPARE(
+            attachBtn->property("background").value<QQuickItem *>()->property("radius").toReal(),
+            attachBtn->width() / 2.0);
+        QCOMPARE(sendBtn->property("background").value<QQuickItem *>()->property("radius").toReal(),
+                 sendBtn->width() / 2.0);
+        QCOMPARE(
+            attachBtn->property("contentItem").value<QQuickItem *>()->property("text").toString(),
+            QStringLiteral("+"));
+        QCOMPARE(
+            sendBtn->property("contentItem").value<QQuickItem *>()->property("text").toString(),
+            QStringLiteral("↑"));
+        QVERIFY(!sendBtn->isEnabled());
+
+        clickItem(session.window, composeArea);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+        typeText(session.window, QStringLiteral("Sent via pill"));
+        QTRY_VERIFY(sendBtn->isEnabled());
+        clickItem(session.window, sendBtn);
+        QTRY_COMPARE(portPtr->recordedSend().sentTexts,
+                     QList<QString>{QStringLiteral("Sent via pill")});
+        QTRY_VERIFY(!sendBtn->isEnabled());
+
+        QVERIFY(session.bridge->stageAttachmentUrl(QUrl::fromLocalFile(photoPath)));
+        QTRY_VERIFY(sendBtn->isEnabled());
+        clickItem(session.window, sendBtn);
+        QTRY_COMPARE(portPtr->recordedSend().sentAttachmentCount, 1);
+        QTRY_VERIFY(!sendBtn->isEnabled());
+
+        // 6. Bordered search-matched bubbles suppress bubbleTail and restore it when cleared.
+        QQuickItem *flow3 = findItem(b3, QStringLiteral("reactionsFlow"));
+        QVERIFY(flow3 != nullptr);
+        const qreal singleRowReactionsHeight = flow3->height();
+
+        session.bridge->openSearchHit(1, 3, baseMs + 40 * 1000, QStringLiteral("cluster end"));
+        QTRY_VERIFY(b3->property("isCurrentSearchMatch").toBool());
+        QTRY_VERIFY(!tail(b3)->isVisible());
+        session.bridge->clearSearchHighlight();
+        QTRY_VERIFY(!b3->property("isCurrentSearchMatch").toBool());
+        QTRY_VERIFY(tail(b3)->isVisible());
+
+        // 7. Many distinct reactions wrap within bubbleContainer width without overflowing.
+        std::vector<tapback_ffi::ReactionCount> manyReactions;
+        manyReactions.reserve(20);
+        for (int i = 0; i < 20; ++i) {
+            manyReactions.push_back(tapback_ffi::ReactionCount{
+                .kind = "👍",
+                .count = static_cast<uint64_t>(10 + i),
+                .mine = (i == 0),
+            });
+        }
+        std::vector<tapback_ffi::MessageView> crowdedMsgs = msgs;
+        crowdedMsgs[2].reactions = manyReactions;
+        crowdedMsgs[4].reactions = manyReactions;
+        session.settings->setWindowTextSize(18.0);
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Weekend plans",
+                .is_group = true,
+                .messages = crowdedMsgs,
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+        QMetaObject::invokeMethod(listView, "positionViewAtBeginning");
+
+        auto verifyReactionsBounded = [singleRowReactionsHeight](QQuickItem *bubble) {
+            QQuickItem *flow = findItem(bubble, QStringLiteral("reactionsFlow"));
+            QVERIFY(flow != nullptr);
+            QQuickItem *container = flow->parentItem();
+            QVERIFY(container != nullptr);
+            QTRY_VERIFY(flow->isVisible() && container->width() > 0.0);
+            QTRY_VERIFY(flow->height() > singleRowReactionsHeight);
+            QVERIFY(flow->width() <= container->width() + 0.5);
+            QVERIFY(flow->x() >= -0.5);
+            QVERIFY(flow->x() + flow->width() <= container->width() + 0.5);
+        };
+        QTRY_VERIFY(
+            (b3 = findItem(session.window, QStringLiteral("messageBubble_row_3"))) != nullptr &&
+            (b5 = findItem(session.window, QStringLiteral("messageBubble_row_5"))) != nullptr);
+        verifyReactionsBounded(b3);
+        verifyReactionsBounded(b5);
+
+        // 8. Bottom footer spacer keeps a visible gap below the latest message when overflowing.
+        session.window->resize(800, 440);
+        QTRY_VERIFY(listView->property("contentHeight").toReal() > listView->height() + 10.0);
+        QMetaObject::invokeMethod(listView, "positionViewAtEnd");
+        QTRY_VERIFY(listView->property("atYEnd").toBool());
+        QQuickItem *bottomSpacer = findItem(listView, QStringLiteral("messageListBottomSpacer"));
+        QVERIFY(bottomSpacer != nullptr);
+        QVERIFY(bottomSpacer->height() >= 12.0);
+        QTRY_VERIFY((b6 = findItem(session.window, QStringLiteral("messageBubble_row_6"))) !=
+                    nullptr);
+        const qreal b6Bottom = b6->mapToScene(QPointF(0.0, b6->height())).y();
+        const qreal spacerTop = bottomSpacer->mapToScene(QPointF(0.0, 0.0)).y();
+        const qreal spacerBottom =
+            bottomSpacer->mapToScene(QPointF(0.0, bottomSpacer->height())).y();
+        const qreal listBottom = listView->mapToScene(QPointF(0.0, listView->height())).y();
+        QVERIFY(std::abs(spacerTop - b6Bottom) <= 2.0);
+        QVERIFY(std::abs(listBottom - spacerBottom) <= 2.0);
+        QVERIFY(listBottom - b6Bottom >= 12.0);
+        QVERIFY(listBottom - b6Bottom <= bottomSpacer->height() + 4.0);
+    }
+
+    void smoothWheelScrollingDirectionAndGlide() {
+        static QStringList warnings;
+        static QtMessageHandler prevHandler = nullptr;
+        warnings.clear();
+        prevHandler = qInstallMessageHandler(
+            [](QtMsgType type, const QMessageLogContext &ctx, const QString &msg) {
+                if (type == QtWarningMsg || type == QtCriticalMsg) {
+                    warnings.append(msg);
+                }
+                if (prevHandler) {
+                    prevHandler(type, ctx, msg);
+                }
+            });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(prevHandler); });
+
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+
+        std::vector<tapback_ffi::ChatView> chats;
+        chats.reserve(30);
+        for (int i = 1; i <= 30; ++i) {
+            chats.push_back(tapback_ffi::ChatView{
+                .id = i,
+                .guid = "iMessage;-;+155555501" + std::to_string(i),
+                .title = "Contact " + std::to_string(i),
+                .last_message_at = 1797076800000LL - static_cast<int64_t>(i) * 60000,
+                .last_message_preview = "Preview message " + std::to_string(i),
+                .unread = false,
+                .is_group = false,
+                .known_contact = true,
+                .search_terms = "Contact " + std::to_string(i),
+            });
+        }
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kChats{chats}});
+
+        constexpr qint64 baseMs = 1797076800000LL;
+        std::vector<tapback_ffi::MessageView> msgs;
+        msgs.reserve(60);
+        for (int i = 1; i <= 60; ++i) {
+            const bool fromMe = (i % 2) == 0;
+            msgs.push_back(tapback_ffi::MessageView{
+                .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{i}},
+                .from_me = fromMe,
+                .sender = fromMe ? std::nullopt : std::optional<std::string>{"Contact 1"},
+                .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Scroll test line " +
+                                                                   std::to_string(i)}},
+                .at = baseMs + static_cast<int64_t>(i) * 60000,
+                .edited = false,
+                .reply = std::nullopt,
+                .reactions = {},
+                .attachments = {},
+                .send_state = std::nullopt,
+                .delivery = std::nullopt,
+            });
+        }
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Contact 1",
+                .is_group = false,
+                .messages = msgs,
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QQuickItem *chatListView = findItem(session.window, QStringLiteral("chatListView"));
+        QQuickItem *searchResultsView =
+            findItem(session.window, QStringLiteral("searchResultsView"));
+        QQuickItem *messageListView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(chatListView != nullptr && searchResultsView != nullptr &&
+                messageListView != nullptr);
+
+        for (QQuickItem *view : {chatListView, searchResultsView, messageListView}) {
+            QCOMPARE(view->property("flickDeceleration").toReal(), 800.0);
+            QCOMPARE(view->property("maximumFlickVelocity").toReal(), 5000.0);
+        }
+
+        QTRY_COMPARE(chatListView->property("count").toInt(), 30);
+        QTRY_VERIFY(chatListView->property("contentHeight").toReal() >
+                    chatListView->height() * 2.0);
+        QTRY_VERIFY(chatListView->property("atYBeginning").toBool());
+
+        const QPointF chatCenter = chatListView->mapToScene(
+            QPointF(chatListView->width() / 2.0, chatListView->height() / 2.0));
+        const QPointF chatGlobal = session.window->mapToGlobal(chatCenter);
+
+        // Wheel up at top stays clamped at beginning without flicking.
+        QWheelEvent chatUpAtTop(chatCenter, chatGlobal, QPoint(0, 0), QPoint(0, 120), Qt::NoButton,
+                                Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &chatUpAtTop);
+        QTest::qWait(50);
+        QVERIFY(chatListView->property("atYBeginning").toBool());
+        QVERIFY(!chatListView->property("moving").toBool());
+
+        // Discrete wheel down increases contentY smoothly with low-friction glide (> 100 px),
+        // and consecutive wheel notches accumulate velocity for an even longer glide.
+        const qreal startChatY = chatListView->property("contentY").toReal();
+        QWheelEvent chatDown1(chatCenter, chatGlobal, QPoint(0, 0), QPoint(0, -120), Qt::NoButton,
+                              Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &chatDown1);
+        QTRY_VERIFY(qAbs(chatListView->property("verticalVelocity").toReal()) > 0.0);
+        QWheelEvent chatDown2(chatCenter, chatGlobal, QPoint(0, 0), QPoint(0, -120), Qt::NoButton,
+                              Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &chatDown2);
+        QTRY_VERIFY(!chatListView->property("moving").toBool());
+        const qreal afterTwoDownY = chatListView->property("contentY").toReal();
+        QVERIFY2(afterTwoDownY - startChatY >= 200.0,
+                 qPrintable(QStringLiteral("expected accumulated glide >= 200 px, got %1")
+                                .arg(afterTwoDownY - startChatY)));
+
+        // Wheel up decreases contentY back toward the top.
+        QWheelEvent chatUp1(chatCenter, chatGlobal, QPoint(0, 0), QPoint(0, 120), Qt::NoButton,
+                            Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &chatUp1);
+        QTRY_VERIFY(!chatListView->property("moving").toBool());
+        const qreal afterUpY = chatListView->property("contentY").toReal();
+        QVERIFY2(afterTwoDownY - afterUpY >= 90.0,
+                 qPrintable(QStringLiteral("expected wheel up to return >= 90 px, got %1")
+                                .arg(afterTwoDownY - afterUpY)));
+
+        // Pixel-delta touchpad events pass straight through to Flickable untouched.
+        // Start from mid-list (afterOneDownY) so neither bound blocks scrolling.
+        QWheelEvent chatDownMid(chatCenter, chatGlobal, QPoint(0, 0), QPoint(0, -120), Qt::NoButton,
+                                Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &chatDownMid);
+        QTRY_VERIFY(!chatListView->property("moving").toBool());
+        const qreal midY = chatListView->property("contentY").toReal();
+        QVERIFY(midY >= 100.0);
+
+        QPointingDevice touchpad(
+            QStringLiteral("test-touchpad"), 1, QInputDevice::DeviceType::TouchPad,
+            QPointingDevice::PointerType::Finger,
+            QInputDevice::Capability::Position | QInputDevice::Capability::PixelScroll |
+                QInputDevice::Capability::Scroll,
+            2, 0);
+        QWheelEvent tp1(chatCenter, chatGlobal, QPoint(0, 0), QPoint(0, 0), Qt::NoButton,
+                        Qt::NoModifier, Qt::ScrollBegin, false, Qt::MouseEventSynthesizedBySystem,
+                        &touchpad);
+        tp1.setTimestamp(1000);
+        QCoreApplication::sendEvent(session.window, &tp1);
+        QTest::qWait(25);
+        QWheelEvent tp2(chatCenter, chatGlobal, QPoint(0, -60), QPoint(0, -120), Qt::NoButton,
+                        Qt::NoModifier, Qt::ScrollUpdate, false, Qt::MouseEventSynthesizedBySystem,
+                        &touchpad);
+        tp2.setTimestamp(1025);
+        QCoreApplication::sendEvent(session.window, &tp2);
+        QTest::qWait(25);
+        QWheelEvent tp3(chatCenter, chatGlobal, QPoint(0, -60), QPoint(0, -120), Qt::NoButton,
+                        Qt::NoModifier, Qt::ScrollUpdate, false, Qt::MouseEventSynthesizedBySystem,
+                        &touchpad);
+        tp3.setTimestamp(1050);
+        QCoreApplication::sendEvent(session.window, &tp3);
+        QTest::qWait(25);
+        QWheelEvent tp4(chatCenter, chatGlobal, QPoint(0, -60), QPoint(0, -120), Qt::NoButton,
+                        Qt::NoModifier, Qt::ScrollUpdate, false, Qt::MouseEventSynthesizedBySystem,
+                        &touchpad);
+        tp4.setTimestamp(1075);
+        QCoreApplication::sendEvent(session.window, &tp4);
+        QTest::qWait(25);
+        QWheelEvent tp5(chatCenter, chatGlobal, QPoint(0, 0), QPoint(0, 0), Qt::NoButton,
+                        Qt::NoModifier, Qt::ScrollEnd, false, Qt::MouseEventSynthesizedBySystem,
+                        &touchpad);
+        tp5.setTimestamp(1100);
+        QCoreApplication::sendEvent(session.window, &tp5);
+        QTRY_VERIFY(chatListView->property("contentY").toReal() > midY + 10.0);
+        QTRY_VERIFY(!chatListView->property("moving").toBool());
+        QTRY_VERIFY(!chatListView->property("moving").toBool());
+
+        // Verify messageListView wheel sign convention and glide from bottom as well.
+        QTRY_COMPARE(messageListView->property("count").toInt(), 60);
+        QTRY_VERIFY(messageListView->property("contentHeight").toReal() >
+                    messageListView->height() * 2.0);
+        QTRY_VERIFY(messageListView->property("atYEnd").toBool());
+        const qreal bottomMsgY = messageListView->property("contentY").toReal();
+
+        const QPointF msgCenter = messageListView->mapToScene(
+            QPointF(messageListView->width() / 2.0, messageListView->height() / 2.0));
+        const QPointF msgGlobal = session.window->mapToGlobal(msgCenter);
+
+        QWheelEvent msgUp(msgCenter, msgGlobal, QPoint(0, 0), QPoint(0, 120), Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &msgUp);
+        QTRY_VERIFY(!messageListView->property("moving").toBool());
+        const qreal afterMsgUpY = messageListView->property("contentY").toReal();
+        QVERIFY2(bottomMsgY - afterMsgUpY >= 100.0,
+                 qPrintable(QStringLiteral("expected messageListView glide up >= 100 px, got %1")
+                                .arg(bottomMsgY - afterMsgUpY)));
+
+        QWheelEvent msgDown(msgCenter, msgGlobal, QPoint(0, 0), QPoint(0, -120), Qt::NoButton,
+                            Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(session.window, &msgDown);
+        QTRY_VERIFY(!messageListView->property("moving").toBool());
+        const qreal afterMsgDownY = messageListView->property("contentY").toReal();
+        QVERIFY2(afterMsgDownY - afterMsgUpY >= 90.0,
+                 qPrintable(QStringLiteral("expected messageListView glide down >= 90 px, got %1")
+                                .arg(afterMsgDownY - afterMsgUpY)));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(QStringLiteral("Unexpected Qt/QML warnings: %1")
+                                                    .arg(warnings.join(QStringLiteral(" | ")))));
+    }
+
+    void clickingBlankConversationSpaceFocusesComposeWithoutStealingSelection() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        constexpr qint64 baseMs = 1797076800000LL;
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = {tapback_ffi::MessageView{
+                    .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{1}},
+                    .from_me = true,
+                    .sender = std::nullopt,
+                    .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Short outgoing message"}},
+                    .at = baseMs,
+                    .edited = false,
+                    .reply = std::nullopt,
+                    .reactions = {},
+                    .attachments = {},
+                    .send_state = std::nullopt,
+                    .delivery = std::nullopt,
+                }},
+                .has_older = true,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QQuickItem *chatSearchField = findItem(session.window, QStringLiteral("chatSearchField"));
+        QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
+        QQuickItem *messageListView = findItem(session.window, QStringLiteral("messageListView"));
+        QQuickItem *bubble1 = nullptr;
+        QTRY_VERIFY((bubble1 = findItem(session.window, QStringLiteral("messageBubble_row_1"))) !=
+                    nullptr);
+        QVERIFY(chatSearchField != nullptr && composeArea != nullptr && messageListView != nullptr);
+
+        // 1. Clicking empty area below messages in messageListView focuses composeTextArea.
+        clickItem(session.window, chatSearchField);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        QVERIFY(!composeArea->property("activeFocus").toBool());
+
+        const QPoint blankListPt = messageListView
+                                       ->mapToScene(QPointF(messageListView->width() / 2.0,
+                                                            messageListView->height() - 24.0))
+                                       .toPoint();
+        QTest::mouseClick(session.window, Qt::LeftButton, Qt::NoModifier, blankListPt);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+
+        // 2. Clicking blank horizontal space beside an outgoing bubble focuses composeTextArea.
+        clickItem(session.window, chatSearchField);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        QVERIFY(!composeArea->property("activeFocus").toBool());
+
+        const QPoint besideBubblePt =
+            bubble1->mapToScene(QPointF(20.0, bubble1->height() / 2.0)).toPoint();
+        QTest::mouseClick(session.window, Qt::LeftButton, Qt::NoModifier, besideBubblePt);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+
+        // 3. Dragging across bodyTextEdit selects text without stealing focus to composeTextArea.
+        QQuickItem *bodyEdit = findItem(bubble1, QStringLiteral("bodyTextEdit"));
+        QVERIFY(bodyEdit != nullptr);
+        QTRY_VERIFY(bodyEdit->width() > 20.0 && bodyEdit->height() > 8.0);
+        const QPoint dragStart =
+            bodyEdit->mapToScene(QPointF(4.0, bodyEdit->height() / 2.0)).toPoint();
+        const QPoint dragEnd =
+            bodyEdit->mapToScene(QPointF(bodyEdit->width() - 4.0, bodyEdit->height() / 2.0))
+                .toPoint();
+        QTest::mousePress(session.window, Qt::LeftButton, Qt::NoModifier, dragStart);
+        QTest::mouseMove(session.window, dragEnd);
+        QTest::mouseRelease(session.window, Qt::LeftButton, Qt::NoModifier, dragEnd);
+        QTRY_VERIFY(!bodyEdit->property("selectedText").toString().isEmpty());
+        QVERIFY(!composeArea->property("activeFocus").toBool());
+
+        // 4. loadOlderButton and searchMatchBar still trigger without shifting focus to compose.
+        QQuickItem *headerItem = messageListView->property("headerItem").value<QQuickItem *>();
+        QVERIFY(headerItem != nullptr);
+        QQuickItem *loadOlderBtn = findItem(headerItem, QStringLiteral("loadOlderButton"));
+        QVERIFY(loadOlderBtn != nullptr);
+        QTRY_VERIFY(loadOlderBtn->isVisible());
+        clickItem(session.window, loadOlderBtn);
+        QTRY_COMPARE(portPtr->recordedSend().loadOlderCount, 1);
+        QVERIFY(!composeArea->property("activeFocus").toBool());
+
+        session.bridge->openSearchHit(1, 1, baseMs, QStringLiteral("Short"));
+        QQuickItem *searchMatchBar = findItem(session.window, QStringLiteral("searchMatchBar"));
+        QQuickItem *clearMatchBtn = findItem(session.window, QStringLiteral("clearSearchButton"));
+        QVERIFY(searchMatchBar != nullptr && clearMatchBtn != nullptr);
+        QTRY_VERIFY(searchMatchBar->isVisible());
+        clickItem(session.window, clearMatchBtn);
+        QTRY_VERIFY(!searchMatchBar->isVisible());
+        QVERIFY(!composeArea->property("activeFocus").toBool());
+
+        // 5. Clicking directEmptyPlaceholder in an empty direct chat focuses composeTextArea.
+        portPtr->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kDirectConversation{tapback_ffi::DirectConversationView{
+                .to = "+15555550199",
+                .messages = {},
+                .can_send = true,
+            }}});
+        QQuickItem *directPlaceholder =
+            findItem(session.window, QStringLiteral("directEmptyPlaceholder"));
+        QVERIFY(directPlaceholder != nullptr);
+        QTRY_VERIFY(directPlaceholder->isVisible());
+
+        clickItem(session.window, chatSearchField);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        clickItem(session.window, directPlaceholder);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+
+        // 6. Read-only mode never focuses the disabled compose input on blank clicks.
+        auto roPort = std::make_unique<StubSessionPort>();
+        auto *roPortPtr = roPort.get();
+        WindowSession roSession;
+        QVERIFY(roSession.openPort(std::move(roPort), true));
+        roPortPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        roPortPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = {},
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = false,
+            }}});
+        QQuickItem *roSearch = findItem(roSession.window, QStringLiteral("chatSearchField"));
+        QQuickItem *roList = findItem(roSession.window, QStringLiteral("messageListView"));
+        QQuickItem *roCompose = findItem(roSession.window, QStringLiteral("composeTextArea"));
+        QVERIFY(roSearch != nullptr && roList != nullptr && roCompose != nullptr);
+        QTRY_VERIFY(roList->isVisible());
+        clickItem(roSession.window, roSearch);
+        QTRY_VERIFY(roSearch->property("activeFocus").toBool());
+        clickItem(roSession.window, roList);
+        QTest::qWait(50);
+        QVERIFY(!roCompose->property("activeFocus").toBool());
     }
 };
 

@@ -30,6 +30,7 @@ tapback_ffi::ChatView makeChat(int64_t id, const std::string &guid, const std::s
         .guid = guid,
         .title = title,
         .last_message_at = lastMessageAt,
+        .last_message_preview = std::nullopt,
         .unread = false,
         .is_group = isGroup,
         .known_contact = true,

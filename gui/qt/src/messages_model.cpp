@@ -14,6 +14,9 @@
 
 namespace {
 
+constexpr qint64 kGroupGapMs = 5 * 60 * 1000;
+constexpr qint64 kTimeHeaderGapMs = 15 * 60 * 1000;
+
 std::pair<bool, qint64> keyParts(const tapback_ffi::MessageKey &key) {
     return std::visit(tapback::overloaded{
                           [](const tapback_ffi::MessageKey::kRow &row) {
@@ -131,10 +134,14 @@ QVariant MessagesModel::data(const QModelIndex &index, int role) const {
         return row.sender;
     case ShowSenderRole:
         return row.showSender;
-    case ShowDayHeaderRole:
-        return row.showDayHeader;
-    case DayHeaderTextRole:
-        return row.dayHeaderText;
+    case ShowTimeHeaderRole:
+        return row.showTimeHeader;
+    case TimeHeaderTextRole:
+        return row.timeHeaderText;
+    case IsGroupStartRole:
+        return row.isGroupStart;
+    case IsGroupEndRole:
+        return row.isGroupEnd;
     case Qt::DisplayRole:
     case BodyTextRole:
         return row.bodyText;
@@ -182,8 +189,10 @@ QHash<int, QByteArray> MessagesModel::roleNames() const {
         {FromMeRole, QByteArrayLiteral("fromMe")},
         {SenderRole, QByteArrayLiteral("sender")},
         {ShowSenderRole, QByteArrayLiteral("showSender")},
-        {ShowDayHeaderRole, QByteArrayLiteral("showDayHeader")},
-        {DayHeaderTextRole, QByteArrayLiteral("dayHeaderText")},
+        {ShowTimeHeaderRole, QByteArrayLiteral("showTimeHeader")},
+        {TimeHeaderTextRole, QByteArrayLiteral("timeHeaderText")},
+        {IsGroupStartRole, QByteArrayLiteral("isGroupStart")},
+        {IsGroupEndRole, QByteArrayLiteral("isGroupEnd")},
         {BodyTextRole, QByteArrayLiteral("bodyText")},
         {IsUnsentRole, QByteArrayLiteral("isUnsent")},
         {IsUnsupportedRole, QByteArrayLiteral("isUnsupported")},
@@ -472,21 +481,23 @@ MessagesModel::buildRows(const std::vector<tapback_ffi::MessageView> &messages, 
                          const QDateTime &now) const {
     std::vector<RowData> result;
     result.reserve(messages.size());
+    std::vector<QDate> localDates;
+    localDates.reserve(messages.size());
 
     for (size_t i = 0; i < messages.size(); ++i) {
         const tapback_ffi::MessageView &msg = messages[i];
         const auto [isLocal, messageId] = keyParts(msg.key);
 
         const QDate localDate = QDateTime::fromMSecsSinceEpoch(msg.at, now.timeZone()).date();
-        const bool showDayHeader = (i == 0) || (localDate != result[i - 1].localDate);
-        const QString dayHeaderText =
-            showDayHeader ? tapback::fmt::formatDayHeader(msg.at, now) : QString();
+        localDates.push_back(localDate);
+        const bool dateChanged = (i == 0) || (localDate != localDates[i - 1]);
+        const bool showTimeHeader =
+            dateChanged || (i > 0 && msg.at - messages[i - 1].at >= kTimeHeaderGapMs);
+        const QString timeHeaderText =
+            showTimeHeader ? tapback::fmt::formatTimeHeader(msg.at, dateChanged, now) : QString();
 
         const QString sender =
             msg.sender.has_value() ? QString::fromStdString(*msg.sender) : QString();
-        const bool showSender =
-            isGroup && !msg.from_me && !sender.isEmpty() &&
-            (i == 0 || showDayHeader || result[i - 1].fromMe || result[i - 1].sender != sender);
 
         QString bodyText;
         bool isUnsent = false;
@@ -546,10 +557,11 @@ MessagesModel::buildRows(const std::vector<tapback_ffi::MessageView> &messages, 
             .messageId = messageId,
             .fromMe = msg.from_me,
             .sender = sender,
-            .showSender = showSender,
-            .localDate = localDate,
-            .showDayHeader = showDayHeader,
-            .dayHeaderText = dayHeaderText,
+            .showSender = false,
+            .showTimeHeader = showTimeHeader,
+            .timeHeaderText = timeHeaderText,
+            .isGroupStart = false,
+            .isGroupEnd = false,
             .bodyText = std::move(bodyText),
             .isUnsent = isUnsent,
             .isUnsupported = isUnsupported,
@@ -568,6 +580,23 @@ MessagesModel::buildRows(const std::vector<tapback_ffi::MessageView> &messages, 
             .isSearchMatch = isSearchMatch,
             .isCurrentSearchMatch = isCurrentSearchMatch,
         });
+    }
+
+    const auto canCluster = [&](size_t prevIdx, size_t nextIdx) {
+        const RowData &prev = result[prevIdx];
+        const RowData &next = result[nextIdx];
+        return !next.showTimeHeader && prev.fromMe == next.fromMe &&
+               (prev.fromMe || prev.sender == next.sender) &&
+               (messages[nextIdx].at - messages[prevIdx].at <= kGroupGapMs);
+    };
+
+    for (size_t i = 0; i < result.size(); ++i) {
+        const bool clusteredWithPrev = (i > 0) && canCluster(i - 1, i);
+        const bool clusteredWithNext = (i + 1 < result.size()) && canCluster(i, i + 1);
+        result[i].isGroupStart = !clusteredWithPrev;
+        result[i].isGroupEnd = !clusteredWithNext;
+        result[i].showSender =
+            isGroup && !result[i].fromMe && !result[i].sender.isEmpty() && result[i].isGroupStart;
     }
 
     return result;

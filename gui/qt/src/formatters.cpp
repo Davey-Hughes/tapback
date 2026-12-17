@@ -7,6 +7,8 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <limits>
 #include <variant>
 
@@ -127,6 +129,19 @@ QString formatDayHeader(qint64 epochMs, const QDateTime &now) {
         return QLocale::c().toString(dt, QStringLiteral("ddd, MMM d"));
     }
     return QLocale::c().toString(dt, QStringLiteral("ddd, MMM d, yyyy"));
+}
+
+QString formatTimeHeader(qint64 epochMs, bool includeDate, const QDateTime &now) {
+    const QDateTime dt = QDateTime::fromMSecsSinceEpoch(epochMs, now.timeZone());
+    const QString time = QLocale::c().toString(dt, QStringLiteral("HH:mm"));
+    if (!includeDate) {
+        return time;
+    }
+    const QString day = formatDayHeader(epochMs, now);
+    if (day == QLatin1String("Today") || day == QLatin1String("Yesterday")) {
+        return QStringLiteral("%1 %2").arg(day, time);
+    }
+    return QStringLiteral("%1 · %2").arg(day, time);
 }
 
 QString formatMessageTime(qint64 epochMs) {
@@ -275,6 +290,62 @@ QString formatAttachmentActivity(const QString &name, const tapback_ffi::Attachm
             },
         },
         state.get_variant());
+}
+
+QString avatarInitials(const QString &title) {
+    QString trimmed = title.trimmed();
+    const qsizetype at = trimmed.indexOf(QLatin1Char('@'));
+    // Strip email domains so addresses derive initials from the local part.
+    if (at > 0 && !trimmed.contains(QLatin1Char(' '))) {
+        trimmed = trimmed.left(at);
+    }
+
+    QString first;
+    QString last;
+    bool inWord = false;
+    bool hasDigit = false;
+    const QList<uint> codePoints = trimmed.toUcs4();
+    for (const uint cp : codePoints) {
+        if (QChar::isLetter(cp)) {
+            if (!inWord) {
+                const char32_t c32 = static_cast<char32_t>(cp);
+                const QString upper = QString::fromUcs4(&c32, 1).toUpper();
+                if (first.isEmpty()) {
+                    first = upper;
+                } else {
+                    last = upper;
+                }
+                inWord = true;
+            }
+        } else if (!QChar::isMark(cp)) {
+            // Preserve inWord across NFD combining marks so decomposed letters stay one word.
+            inWord = false;
+            if (QChar::isDigit(cp)) {
+                hasDigit = true;
+            }
+        }
+    }
+
+    if (!first.isEmpty()) {
+        return last.isEmpty() ? first : first + last;
+    }
+    return hasDigit ? QStringLiteral("#") : QStringLiteral("?");
+}
+
+QColor avatarColor(const QString &key) {
+    // FNV-1a 32-bit hash over UTF-8 bytes keeps avatar hues deterministic per key.
+    uint32_t hash = 2166136261u;
+    const QByteArray utf8 = key.toUtf8();
+    for (const char raw : utf8) {
+        hash ^= static_cast<uint8_t>(raw);
+        hash *= 16777619u;
+    }
+    constexpr std::array<float, 10> kAvatarHues = {
+        210.0f / 360.0f, 190.0f / 360.0f, 165.0f / 360.0f, 140.0f / 360.0f, 25.0f / 360.0f,
+        350.0f / 360.0f, 320.0f / 360.0f, 275.0f / 360.0f, 240.0f / 360.0f, 40.0f / 360.0f,
+    };
+    const float hue = kAvatarHues[hash % kAvatarHues.size()];
+    return QColor::fromHslF(hue, 0.42f, 0.46f).toRgb();
 }
 
 } // namespace tapback::fmt

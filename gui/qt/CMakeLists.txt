@@ -184,9 +184,10 @@ qt_add_qml_module(tapback_window
         qml/ConversationPane.qml
         qml/MessageBubble.qml
         qml/ComposeBar.qml
-        qml/SearchDialog.qml
+        qml/AvatarBadge.qml
         qml/NewChatDialog.qml
         qml/ShortcutsDialog.qml
+        qml/SmoothWheelHandler.qml
 )
 target_include_directories(tapback_window PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(tapback_window PUBLIC tapback_bindings Qt6::Quick)

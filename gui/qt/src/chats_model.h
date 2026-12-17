@@ -3,6 +3,7 @@
 #include "tapback_ffi.hpp"
 
 #include <QAbstractListModel>
+#include <QColor>
 #include <QDateTime>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
@@ -27,11 +28,14 @@ public:
         ChatIdRole = Qt::UserRole + 1,
         GuidRole,
         TitleRole,
+        PreviewTextRole,
         TimeTextRole,
         UnreadRole,
         IsGroupRole,
         KnownContactRole,
         SearchTermsRole,
+        AvatarInitialsRole,
+        AvatarColorRole,
     };
     Q_ENUM(Role)
 
@@ -52,6 +56,7 @@ public:
 
     Q_INVOKABLE int rowForChatId(qint64 chatId) const;
     std::vector<int64_t> topChatIds(size_t limit) const;
+    std::vector<int64_t> prefetchChatIds(int firstVisibleRow, int visibleCount, size_t limit) const;
     const std::vector<tapback_ffi::ChatView> &allChats() const;
 
 signals:
@@ -65,11 +70,14 @@ private:
         int64_t id = 0;
         QString guid;
         QString title;
+        QString previewText;
         QString timeText;
         bool unread = false;
         bool isGroup = false;
         bool knownContact = false;
         QString searchTerms;
+        QString avatarInitials;
+        QColor avatarColor;
 
         bool operator==(const Entry &) const = default;
     };

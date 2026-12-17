@@ -2,6 +2,7 @@
 #include "formatters.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <utility>
 
 ChatsModel::ChatsModel(QObject *parent)
@@ -27,6 +28,8 @@ QVariant ChatsModel::data(const QModelIndex &index, int role) const {
     case Qt::DisplayRole:
     case TitleRole:
         return entry.title;
+    case PreviewTextRole:
+        return entry.previewText;
     case TimeTextRole:
         return entry.timeText;
     case UnreadRole:
@@ -37,6 +40,10 @@ QVariant ChatsModel::data(const QModelIndex &index, int role) const {
         return entry.knownContact;
     case SearchTermsRole:
         return entry.searchTerms;
+    case AvatarInitialsRole:
+        return entry.avatarInitials;
+    case AvatarColorRole:
+        return entry.avatarColor;
     default:
         return {};
     }
@@ -47,11 +54,14 @@ QHash<int, QByteArray> ChatsModel::roleNames() const {
         {ChatIdRole, QByteArrayLiteral("chatId")},
         {GuidRole, QByteArrayLiteral("guid")},
         {TitleRole, QByteArrayLiteral("title")},
+        {PreviewTextRole, QByteArrayLiteral("previewText")},
         {TimeTextRole, QByteArrayLiteral("timeText")},
         {UnreadRole, QByteArrayLiteral("unread")},
         {IsGroupRole, QByteArrayLiteral("isGroup")},
         {KnownContactRole, QByteArrayLiteral("knownContact")},
         {SearchTermsRole, QByteArrayLiteral("searchTerms")},
+        {AvatarInitialsRole, QByteArrayLiteral("avatarInitials")},
+        {AvatarColorRole, QByteArrayLiteral("avatarColor")},
     };
 }
 
@@ -110,6 +120,49 @@ std::vector<int64_t> ChatsModel::topChatIds(size_t limit) const {
     return ids;
 }
 
+std::vector<int64_t> ChatsModel::prefetchChatIds(int firstVisibleRow, int visibleCount,
+                                                 size_t limit) const {
+    if (limit == 0 || visible_.empty()) {
+        return {};
+    }
+    const size_t total = visible_.size();
+    const size_t takeLimit = std::min(limit, total);
+    std::vector<int64_t> ids;
+    ids.reserve(takeLimit);
+    std::unordered_set<int64_t> seen;
+    seen.reserve(takeLimit);
+
+    const auto appendRow = [&](size_t row) {
+        const int64_t chatId = visible_[row].id;
+        if (seen.insert(chatId).second) {
+            ids.push_back(chatId);
+        }
+    };
+
+    const int totalInt = static_cast<int>(total);
+    const size_t start = static_cast<size_t>(std::clamp(firstVisibleRow, 0, totalInt));
+    size_t windowEnd = start;
+    if (visibleCount > 0) {
+        const int64_t rawEnd =
+            static_cast<int64_t>(firstVisibleRow) + static_cast<int64_t>(visibleCount) + 4;
+        windowEnd =
+            static_cast<size_t>(std::clamp<int64_t>(rawEnd, static_cast<int64_t>(start), totalInt));
+    }
+
+    for (size_t i = start; i < windowEnd && ids.size() < takeLimit; ++i) {
+        if (visible_[i].unread) {
+            appendRow(i);
+        }
+    }
+    for (size_t i = start; i < windowEnd && ids.size() < takeLimit; ++i) {
+        appendRow(i);
+    }
+    for (size_t i = 0; i < total && ids.size() < takeLimit; ++i) {
+        appendRow(i);
+    }
+    return ids;
+}
+
 const std::vector<tapback_ffi::ChatView> &ChatsModel::allChats() const { return chats_; }
 
 void ChatsModel::rebuildVisible() {
@@ -127,18 +180,27 @@ void ChatsModel::rebuildVisible() {
             !searchTerms.contains(needle, Qt::CaseInsensitive)) {
             continue;
         }
+        QString guid = QString::fromStdString(chat.guid);
+        QString previewText = chat.last_message_preview.has_value()
+                                  ? QString::fromStdString(*chat.last_message_preview)
+                                  : QString();
         QString timeText = chat.last_message_at.has_value()
                                ? tapback::fmt::formatChatTime(*chat.last_message_at, now_)
                                : QString();
+        QString avatarInitials = tapback::fmt::avatarInitials(title);
+        QColor avatarColor = tapback::fmt::avatarColor(guid);
         nextVisible.push_back(Entry{
             .id = chat.id,
-            .guid = QString::fromStdString(chat.guid),
+            .guid = std::move(guid),
             .title = std::move(title),
+            .previewText = std::move(previewText),
             .timeText = std::move(timeText),
             .unread = chat.unread,
             .isGroup = chat.is_group,
             .knownContact = chat.known_contact,
             .searchTerms = std::move(searchTerms),
+            .avatarInitials = std::move(avatarInitials),
+            .avatarColor = std::move(avatarColor),
         });
     }
 

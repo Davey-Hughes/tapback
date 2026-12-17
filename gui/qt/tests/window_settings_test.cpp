@@ -85,6 +85,7 @@ private slots:
         QCOMPARE(settings.sidebarWidth(), 280);
         QCOMPARE(settings.windowTextSize(), platformPointSize());
         QVERIFY(!settings.knownContactsOnly());
+        QVERIFY(!settings.useImessageBlue());
 
         // Null window is a safe no-op.
         settings.show(nullptr);
@@ -119,6 +120,12 @@ private slots:
             settings.setKnownContactsOnly(true);
             QCOMPARE(knownSpy.count(), 1);
 
+            QSignalSpy blueSpy(&settings, &WindowSettings::useImessageBlueChanged);
+            settings.setUseImessageBlue(true);
+            QCOMPARE(blueSpy.count(), 1);
+            settings.setUseImessageBlue(true);
+            QCOMPARE(blueSpy.count(), 1);
+
             settings.keep();
 
             // After keep(), closing/moving the disconnected window must not overwrite saved state.
@@ -132,6 +139,7 @@ private slots:
             const QByteArray text = file.readAll();
             QVERIFY2(text.contains("size=@Size(820 540)"), text.constData());
             QVERIFY2(text.contains("sidebarWidth=340"), text.constData());
+            QVERIFY2(text.contains("useImessageBlue=true"), text.constData());
         }
 
         WindowSettings reopened(storeIn(dir), QStringLiteral("offscreen"));
@@ -142,6 +150,7 @@ private slots:
         QCOMPARE(reopened.sidebarWidth(), 340);
         QCOMPARE(reopened.windowTextSize(), 14.5);
         QVERIFY(reopened.knownContactsOnly());
+        QVERIFY(reopened.useImessageBlue());
 
         QSignalSpy fontSpy(&reopened, &WindowSettings::windowTextSizeChanged);
         reopened.resetWindowTextSize();
@@ -152,6 +161,9 @@ private slots:
 
         reopened.setKnownContactsOnly(false);
         QVERIFY(!WindowSettings(storeIn(dir), QStringLiteral("offscreen")).knownContactsOnly());
+
+        reopened.setUseImessageBlue(false);
+        QVERIFY(!WindowSettings(storeIn(dir), QStringLiteral("offscreen")).useImessageBlue());
     }
 
     void clampsOffscreenAndCorruptValues() {
@@ -167,6 +179,7 @@ private slots:
             s->setValue(QStringLiteral("ui/sidebarWidth"), QStringLiteral("wide"));
             s->setValue(QStringLiteral("ui/windowTextSize"), QStringLiteral("huge"));
             s->setValue(QStringLiteral("ui/knownContactsOnly"), QStringLiteral("yes"));
+            s->setValue(QStringLiteral("appearance/useImessageBlue"), QStringLiteral("yes"));
             s->sync();
         }
         {
@@ -180,6 +193,7 @@ private slots:
             QCOMPARE(settings.sidebarWidth(), 280);
             QCOMPARE(settings.windowTextSize(), platformPointSize());
             QVERIFY(!settings.knownContactsOnly());
+            QVERIFY(!settings.useImessageBlue());
         }
 
         // 2. Huge window size clamps to screen availableSize; out-of-range sidebar & font size

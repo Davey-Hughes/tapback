@@ -17,7 +17,7 @@ Dialog {
                 { keys: "Shift+F3", label: qsTr("Previous search match") },
                 { keys: "Esc", label: qsTr("Clear active search highlights") },
                 { keys: "Ctrl+T / Ctrl+N", label: qsTr("Start a new chat") },
-                { keys: "Up / Down, Ctrl+P / Ctrl+N", label: qsTr("Navigate dialog results") }
+                { keys: "Up / Down, Ctrl+P / Ctrl+N", label: qsTr("Navigate inline search / dialog results") }
             ]
         },
         {
