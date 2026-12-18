@@ -41,6 +41,8 @@ tapback_ffi::MessageView makeRowMessage(int64_t id, bool fromMe, std::optional<s
         .attachments = {},
         .send_state = std::nullopt,
         .delivery = std::nullopt,
+        .thread_id = std::nullopt,
+        .thread_reply_count = 0,
     };
 }
 
@@ -58,6 +60,8 @@ tapback_ffi::MessageView makeLocalMessage(uint64_t localId, std::string text, in
         .attachments = {},
         .send_state = state,
         .delivery = std::nullopt,
+        .thread_id = std::nullopt,
+        .thread_reply_count = 0,
     };
 }
 
@@ -1152,6 +1156,231 @@ private slots:
         QVERIFY(model.index(10, 0).data(MessagesModel::IsGroupEndRole).toBool());
         QVERIFY(model.index(11, 0).data(MessagesModel::IsGroupStartRole).toBool());
         QVERIFY(!model.index(11, 0).data(MessagesModel::ShowTimeHeaderRole).toBool());
+    }
+
+    void threadClusteringDeduplicatesQuotesAndSetsFooters() {
+        MessagesModel model;
+        QAbstractItemModelTester tester(&model,
+                                        QAbstractItemModelTester::FailureReportingMode::QtTest);
+        const QDateTime now(QDate(2026, 12, 12), QTime(15, 30), QTimeZone::utc());
+
+        const QHash<int, QByteArray> roles = model.roleNames();
+        QCOMPARE(roles.value(MessagesModel::ThreadIdRole), QByteArrayLiteral("threadId"));
+        QCOMPARE(roles.value(MessagesModel::ThreadReplyCountRole),
+                 QByteArrayLiteral("threadReplyCount"));
+        QCOMPARE(roles.value(MessagesModel::IsThreadRootRole), QByteArrayLiteral("isThreadRoot"));
+        QCOMPARE(roles.value(MessagesModel::ShowReplyQuoteRole),
+                 QByteArrayLiteral("showReplyQuote"));
+        QCOMPARE(roles.value(MessagesModel::ShowThreadFooterRole),
+                 QByteArrayLiteral("showThreadFooter"));
+        QCOMPARE(roles.value(MessagesModel::ThreadFooterTextRole),
+                 QByteArrayLiteral("threadFooterText"));
+
+        const qint64 t0 = utcMs(2026, 12, 12, 10, 0);
+        auto m0 = makeRowMessage(1, false, "Alex Example",
+                                 tapback_ffi::Body{tapback_ffi::Body::kText{"Root"}}, t0);
+        m0.thread_id = "M0";
+        m0.thread_reply_count = 2;
+
+        auto m1 =
+            makeRowMessage(2, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Normal"}}, t0 + 10 * 1000);
+
+        auto m2 =
+            makeRowMessage(3, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Reply 1"}}, t0 + 20 * 1000);
+        m2.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Root"}};
+        m2.thread_id = "M0";
+        m2.thread_reply_count = 2;
+
+        auto m3 =
+            makeRowMessage(4, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Reply 2"}}, t0 + 30 * 1000);
+        m3.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Root needle"}};
+        m3.thread_id = "M0";
+        m3.thread_reply_count = 2;
+
+        auto m4 = makeRowMessage(5, false, "Alex Example",
+                                 tapback_ffi::Body{tapback_ffi::Body::kText{"Other reply"}},
+                                 t0 + 40 * 1000);
+        m4.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Other root"}};
+        m4.thread_id = "M9";
+        m4.thread_reply_count = 1;
+
+        model.setConversation(makeConversation(1, true, {m0, m1, m2, m3, m4}), now);
+        QCOMPARE(model.count(), 5);
+
+        const QModelIndex r0 = model.index(0, 0);
+        QCOMPARE(r0.data(MessagesModel::ThreadIdRole).toString(), QStringLiteral("M0"));
+        QCOMPARE(r0.data(MessagesModel::ThreadReplyCountRole).toInt(), 2);
+        QVERIFY(r0.data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(r0.data(MessagesModel::IsThreadRootRole).toBool());
+        QVERIFY(!r0.data(MessagesModel::ShowReplyQuoteRole).toBool());
+        QVERIFY(r0.data(MessagesModel::ShowThreadFooterRole).toBool());
+        QCOMPARE(r0.data(MessagesModel::ThreadFooterTextRole).toString(),
+                 QStringLiteral("2 replies"));
+
+        const QModelIndex r1 = model.index(1, 0);
+        QCOMPARE(r1.data(MessagesModel::ThreadIdRole).toString(), QString());
+        QCOMPARE(r1.data(MessagesModel::ThreadReplyCountRole).toInt(), 0);
+        QVERIFY(r1.data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!r1.data(MessagesModel::IsThreadRootRole).toBool());
+        QVERIFY(!r1.data(MessagesModel::ShowThreadFooterRole).toBool());
+
+        const QModelIndex r2 = model.index(2, 0);
+        QVERIFY(r2.data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!r2.data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(r2.data(MessagesModel::ShowReplyQuoteRole).toBool());
+        QVERIFY(!r2.data(MessagesModel::ShowThreadFooterRole).toBool());
+
+        const QModelIndex r3 = model.index(3, 0);
+        QVERIFY(!r3.data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(r3.data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(!r3.data(MessagesModel::ShowReplyQuoteRole).toBool());
+        QVERIFY(r3.data(MessagesModel::ShowThreadFooterRole).toBool());
+        QCOMPARE(r3.data(MessagesModel::ThreadFooterTextRole).toString(),
+                 QStringLiteral("2 replies"));
+
+        const QModelIndex r4 = model.index(4, 0);
+        QVERIFY(r4.data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(r4.data(MessagesModel::ShowReplyQuoteRole).toBool());
+        QVERIFY(r4.data(MessagesModel::ShowThreadFooterRole).toBool());
+        QCOMPARE(r4.data(MessagesModel::ThreadFooterTextRole).toString(),
+                 QStringLiteral("1 reply"));
+
+        // Search matching still matches M3's reply quote text even though showReplyQuote is false.
+        const std::vector<qint64> matches = model.matchingMessageIds(QStringLiteral("needle"));
+        QCOMPARE(matches, std::vector<qint64>{4});
+
+        // Single reply directly beneath its parent: parent shows footer, reply does not.
+        auto singleRoot =
+            makeRowMessage(10, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Single root"}}, t0);
+        singleRoot.thread_id = "M10";
+        singleRoot.thread_reply_count = 1;
+        auto singleReply = makeRowMessage(
+            11, false, "Alex Example", tapback_ffi::Body{tapback_ffi::Body::kText{"Single reply"}},
+            t0 + 10 * 1000);
+        singleReply.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Single root"}};
+        singleReply.thread_id = "M10";
+        singleReply.thread_reply_count = 1;
+        model.setConversation(makeConversation(2, true, {singleRoot, singleReply}), now);
+        QVERIFY(model.index(0, 0).data(MessagesModel::ShowThreadFooterRole).toBool());
+        QCOMPARE(model.index(0, 0).data(MessagesModel::ThreadFooterTextRole).toString(),
+                 QStringLiteral("1 reply"));
+        QVERIFY(!model.index(1, 0).data(MessagesModel::ShowThreadFooterRole).toBool());
+        QVERIFY(model.index(1, 0).data(MessagesModel::ShowReplyQuoteRole).toBool());
+
+        // Consecutive replies with empty thread_id must not cluster together.
+        auto emptyTid1 = makeRowMessage(20, false, "Alex Example",
+                                        tapback_ffi::Body{tapback_ffi::Body::kText{"Empty 1"}}, t0);
+        emptyTid1.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}};
+        auto emptyTid2 =
+            makeRowMessage(21, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Empty 2"}}, t0 + 10 * 1000);
+        emptyTid2.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}};
+        model.setConversation(makeConversation(3, true, {emptyTid1, emptyTid2}), now);
+        QVERIFY(model.index(0, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(1, 0).data(MessagesModel::IsGroupStartRole).toBool());
+    }
+
+    void threadModeSuppressesQuotesFootersAndParentReplyClustering() {
+        MessagesModel model(nullptr, true);
+        QAbstractItemModelTester tester(&model,
+                                        QAbstractItemModelTester::FailureReportingMode::QtTest);
+        const QDateTime now(QDate(2026, 12, 12), QTime(15, 30), QTimeZone::utc());
+        const qint64 t0 = utcMs(2026, 12, 12, 10, 0);
+
+        auto parent = makeRowMessage(1, false, "Alex Example",
+                                     tapback_ffi::Body{tapback_ffi::Body::kText{"Parent"}}, t0);
+        parent.thread_id = "M1";
+        parent.thread_reply_count = 2;
+
+        auto reply1 =
+            makeRowMessage(2, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Reply 1"}}, t0 + 10 * 1000);
+        reply1.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent"}};
+        reply1.thread_id = "M1";
+        reply1.thread_reply_count = 2;
+
+        auto reply2 =
+            makeRowMessage(3, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Reply 2"}}, t0 + 20 * 1000);
+        reply2.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent"}};
+        reply2.thread_id = "M1";
+        reply2.thread_reply_count = 2;
+
+        model.setThreadMessages({parent, reply1, reply2}, true, true, now);
+        QCOMPARE(model.count(), 3);
+        QCOMPARE(model.rawMessages().size(), size_t{3});
+
+        for (int row = 0; row < 3; ++row) {
+            const QModelIndex idx = model.index(row, 0);
+            QVERIFY(!idx.data(MessagesModel::ShowReplyQuoteRole).toBool());
+            QVERIFY(!idx.data(MessagesModel::ShowThreadFooterRole).toBool());
+            QCOMPARE(idx.data(MessagesModel::ThreadFooterTextRole).toString(), QString());
+        }
+
+        QVERIFY(model.index(0, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(model.index(1, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!model.index(1, 0).data(MessagesModel::IsGroupEndRole).toBool());
+        QVERIFY(!model.index(2, 0).data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(model.index(2, 0).data(MessagesModel::IsGroupEndRole).toBool());
+    }
+
+    void unsentThreadParentKeepsRootFooterAndSplitsCluster() {
+        MessagesModel model;
+        QAbstractItemModelTester tester(&model,
+                                        QAbstractItemModelTester::FailureReportingMode::QtTest);
+        const QDateTime now(QDate(2026, 12, 12), QTime(15, 30), QTimeZone::utc());
+        const qint64 t0 = utcMs(2026, 12, 12, 10, 0);
+
+        auto unsentParent = makeRowMessage(1, false, "Alex Example",
+                                           tapback_ffi::Body{tapback_ffi::Body::kUnsent{}}, t0);
+        unsentParent.thread_id = "M0";
+        unsentParent.thread_reply_count = 1;
+
+        auto nonReply = makeRowMessage(2, false, "Alex Example",
+                                       tapback_ffi::Body{tapback_ffi::Body::kText{"Follow-up"}},
+                                       t0 + 60 * 1000);
+
+        auto reply =
+            makeRowMessage(3, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kText{"Reply"}}, t0 + 120 * 1000);
+        reply.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}};
+        reply.thread_id = "M0";
+        reply.thread_reply_count = 1;
+
+        auto unsentReply =
+            makeRowMessage(4, false, "Alex Example",
+                           tapback_ffi::Body{tapback_ffi::Body::kUnsent{}}, t0 + 180 * 1000);
+        unsentReply.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Origin"}};
+        unsentReply.thread_id = "M0";
+        unsentReply.thread_reply_count = 1;
+
+        model.setConversation(
+            makeConversation(1, true, {unsentParent, nonReply, reply, unsentReply}), now);
+        QCOMPARE(model.count(), 4);
+
+        const QModelIndex r0 = model.index(0, 0);
+        QVERIFY(r0.data(MessagesModel::IsUnsentRole).toBool());
+        QCOMPARE(r0.data(MessagesModel::BodyTextRole).toString(), QStringLiteral("Message unsent"));
+        QVERIFY(r0.data(MessagesModel::IsThreadRootRole).toBool());
+        QVERIFY(r0.data(MessagesModel::ShowThreadFooterRole).toBool());
+        QCOMPARE(r0.data(MessagesModel::ThreadFooterTextRole).toString(),
+                 QStringLiteral("1 reply"));
+        QVERIFY(r0.data(MessagesModel::IsGroupEndRole).toBool());
+
+        const QModelIndex r1 = model.index(1, 0);
+        QVERIFY(r1.data(MessagesModel::IsGroupStartRole).toBool());
+        QVERIFY(!r1.data(MessagesModel::IsThreadRootRole).toBool());
+        QVERIFY(!r1.data(MessagesModel::ShowThreadFooterRole).toBool());
+
+        const QModelIndex r3 = model.index(3, 0);
+        QVERIFY(r3.data(MessagesModel::IsUnsentRole).toBool());
+        QVERIFY(!r3.data(MessagesModel::HasReplyRole).toBool());
+        QVERIFY(!r3.data(MessagesModel::IsThreadRootRole).toBool());
+        QVERIFY(!r3.data(MessagesModel::ShowThreadFooterRole).toBool());
     }
 };
 

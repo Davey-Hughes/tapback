@@ -88,6 +88,10 @@ class SessionBridge : public QObject {
         QString stagedAttachmentPath READ stagedAttachmentPath NOTIFY stagedAttachmentChanged)
     Q_PROPERTY(QUrl stagedAttachmentPreviewUrl READ stagedAttachmentPreviewUrl NOTIFY
                    stagedAttachmentChanged)
+    Q_PROPERTY(bool threadOpen READ threadOpen NOTIFY threadChanged)
+    Q_PROPERTY(QString threadTitle READ threadTitle NOTIFY threadChanged)
+    Q_PROPERTY(bool threadParentMissing READ threadParentMissing NOTIFY threadChanged)
+    Q_PROPERTY(MessagesModel *threadMessages READ threadMessages CONSTANT)
 
 public:
     using Clock = std::function<QDateTime()>;
@@ -142,6 +146,10 @@ public:
     QString stagedAttachmentKind() const;
     QString stagedAttachmentPath() const;
     QUrl stagedAttachmentPreviewUrl() const;
+    bool threadOpen() const;
+    QString threadTitle() const;
+    bool threadParentMissing() const;
+    MessagesModel *threadMessages() const;
 
     void setDraftText(const QString &text);
     void setWindowActive(bool active);
@@ -176,6 +184,8 @@ public:
     Q_INVOKABLE bool stageDroppedUrls(const QList<QUrl> &urls);
     Q_INVOKABLE bool pasteClipboardImage();
     Q_INVOKABLE void clearStagedAttachment();
+    Q_INVOKABLE void openThread(const QString &threadId);
+    Q_INVOKABLE void closeThread();
 
 signals:
     void linkConnectedChanged();
@@ -209,6 +219,7 @@ signals:
     void scrollToBottomRequested();
     void finished(int exitCode);
     void focusComposeRequested();
+    void threadChanged();
 
 private:
     struct ComposeTarget {
@@ -306,6 +317,8 @@ private:
     int resolvePendingSearchJump(bool loadingNewer, bool isEmpty, bool hasNewer);
     void syncSearchHighlights(std::optional<qint64> preferredCurrentId = std::nullopt);
     void clearSearchHighlightState();
+    bool projectThread(const QString &threadId, const QDateTime &now, bool forceEmit = false);
+    void refreshThreadModel(const QDateTime &now);
 
     ActiveSnapshot captureSnapshot() const;
     void emitSnapshotChanges(const ActiveSnapshot &before);
@@ -332,8 +345,13 @@ private:
 
     ChatsModel *chats_ = nullptr;
     MessagesModel *messages_ = nullptr;
+    MessagesModel *threadMessages_ = nullptr;
     SearchModel *search_ = nullptr;
     NewChatModel *newChat_ = nullptr;
+
+    QString openThreadId_;
+    QString threadTitle_;
+    bool threadParentMissing_ = false;
 
     QTimer searchDebounceTimer_;
     QTimer activityClearTimer_;

@@ -100,6 +100,10 @@ pub struct MessageView {
     pub send_state: Option<SendState>,
     /// Delivery or read receipt for the latest outgoing stored row in the open live-tail chat.
     pub delivery: Option<DeliveryStatus>,
+    /// Root message GUID for messages belonging to a thread; `None` for standalone messages.
+    pub thread_id: Option<String>,
+    /// Number of non-unsent replies in the thread (`0` when `thread_id` is `None`).
+    pub thread_reply_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

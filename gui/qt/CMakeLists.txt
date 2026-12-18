@@ -183,6 +183,7 @@ qt_add_qml_module(tapback_window
         qml/ChatListPane.qml
         qml/ConversationPane.qml
         qml/MessageBubble.qml
+        qml/ThreadOverlay.qml
         qml/ComposeBar.qml
         qml/AvatarBadge.qml
         qml/NewChatDialog.qml

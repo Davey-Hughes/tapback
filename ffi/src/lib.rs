@@ -618,6 +618,8 @@ pub struct MessageView {
     pub attachments: Vec<AttachmentView>,
     pub send_state: Option<SendState>,
     pub delivery: Option<DeliveryStatus>,
+    pub thread_id: Option<String>,
+    pub thread_reply_count: u32,
 }
 
 /// FFI mirror of [`tapback_core::session::Body`].
@@ -999,6 +1001,8 @@ impl From<core::MessageView> for MessageView {
             attachments,
             send_state,
             delivery,
+            thread_id,
+            thread_reply_count,
         } = msg;
         Self {
             key: key.into(),
@@ -1012,6 +1016,8 @@ impl From<core::MessageView> for MessageView {
             attachments: attachments.into_iter().map(Into::into).collect(),
             send_state: send_state.map(Into::into),
             delivery: delivery.map(Into::into),
+            thread_id,
+            thread_reply_count,
         }
     }
 }
@@ -1180,6 +1186,8 @@ mod tests {
             delivery: Some(core::DeliveryStatus::Read {
                 at: Some(sample_ts()),
             }),
+            thread_id: Some("M1".to_owned()),
+            thread_reply_count: 3,
         }
     }
 
@@ -1470,6 +1478,8 @@ mod tests {
                     view.messages[0].delivery,
                     Some(DeliveryStatus::Read { at: Some(ms) })
                 );
+                assert_eq!(view.messages[0].thread_id.as_deref(), Some("M1"));
+                assert_eq!(view.messages[0].thread_reply_count, 3);
 
                 assert_eq!(view.messages[1].key, MessageKey::Local(9));
                 assert_eq!(view.messages[1].body, Body::Unsent);

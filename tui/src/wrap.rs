@@ -38,6 +38,7 @@ const NOT_SENT: Style = Style::new().fg(Color::Red);
 const MAYBE_SENT: Style = Style::new().fg(Color::Yellow);
 const EDITED: &str = "(edited)";
 const REPLY_MARKER: &str = "↪ │ ";
+const THREAD_FOOTER_MARKER: &str = "↳ ";
 
 const SENDER_COLORS: [Color; 6] = [
     Color::Cyan,
@@ -155,6 +156,7 @@ pub fn wrap_message(view: &MessageView, width: u16) -> WrappedMessage {
         |_| false,
         None,
         (Timestamp::UNIX_EPOCH, &TimeZone::UTC),
+        true,
     )
 }
 
@@ -168,6 +170,7 @@ pub(crate) fn wrap_message_with(
     decode_failed: impl Fn(usize) -> bool,
     highlight: Option<(&str, Style)>,
     clock: (Timestamp, &TimeZone),
+    show_reply: bool,
 ) -> WrappedMessage {
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
@@ -187,7 +190,7 @@ pub(crate) fn wrap_message_with(
             Body::Text(text) => text_lines(text, view.edited, width, content_highlight),
             Body::Unsupported => fill("[message tapback can't show]", width, NOTE),
         };
-    if let Some(reply) = &view.reply {
+    if show_reply && let Some(reply) = &view.reply {
         lines.push(WrappedLine {
             line: reply_line(reply, width, content_highlight),
             kind: LineKind::Reply,
@@ -242,6 +245,16 @@ pub(crate) fn wrap_message_with(
         );
     }
     WrappedMessage { lines }
+}
+
+/// Formats a thread reply-count footer (`↳ 1 reply` or `↳ N replies`), cut to `width` cells.
+#[must_use]
+pub(crate) fn thread_footer_line(reply_count: u32, width: usize) -> Line<'static> {
+    let label = format!(
+        "{THREAD_FOOTER_MARKER}{}",
+        crate::ui::format_reply_count(reply_count)
+    );
+    styled_line(cut(&label, width), REPLY_PREFIX)
 }
 
 fn reply_line(reply: &ReplyView, width: usize, highlight: Option<(&str, Style)>) -> Line<'static> {
@@ -1532,20 +1545,20 @@ mod tests {
 
         // Wrapped match across line break and across URL boundary.
         let clock = (Timestamp::UNIX_EPOCH, &TimeZone::UTC);
+        let wrap = |m, w, inline, needle| {
+            wrap_message_with(m, w, inline, |_| false, Some((needle, hi)), clock, true)
+        };
         let mut msg = message(1, "visit https://example.com today");
         msg.edited = true;
-        let wrapped_wide =
-            wrap_message_with(&msg, 40, false, |_| false, Some(("visit https", hi)), clock);
+        let wrapped_wide = wrap(&msg, 40, false, "visit https");
         assert_eq!(highlighted_text(&wrapped_wide.lines[0].line), "visit https");
-        let wrapped =
-            wrap_message_with(&msg, 12, false, |_| false, Some(("visit https", hi)), clock);
+        let wrapped = wrap(&msg, 12, false, "visit https");
         assert_eq!(highlighted_text(&wrapped.lines[0].line), "visit");
         assert_eq!(highlighted_text(&wrapped.lines[1].line), "https");
 
         // Multi-word wrapped match highlights both lines even across the wrap break.
         let msg2 = message(2, "dinner at seven");
-        let wrapped2 =
-            wrap_message_with(&msg2, 10, false, |_| false, Some(("at seven", hi)), clock);
+        let wrapped2 = wrap(&msg2, 10, false, "at seven");
         assert_eq!(text(&wrapped2), ["dinner at", "seven"]);
         assert_eq!(highlighted_text(&wrapped2.lines[0].line), "at");
         assert_eq!(highlighted_text(&wrapped2.lines[1].line), "seven");
@@ -1570,14 +1583,7 @@ mod tests {
             "missing",
             "attachment",
         ] {
-            let w = wrap_message_with(
-                &chrome,
-                50,
-                true,
-                |_| false,
-                Some((chrome_needle, hi)),
-                clock,
-            );
+            let w = wrap(&chrome, 50, true, chrome_needle);
             for line in &w.lines {
                 assert_eq!(
                     highlighted_text(&line.line),
@@ -1589,18 +1595,18 @@ mod tests {
         }
 
         // Attachment name itself IS highlighted without highlighting surrounding chrome.
-        let w = wrap_message_with(&chrome, 50, true, |_| false, Some(("sunset", hi)), clock);
+        let w = wrap(&chrome, 50, true, "sunset");
         assert_eq!(highlighted_text(&w.lines[1].line), "sunset");
         // Narrow attachment caption still highlights only the name, never "[photo ".
-        let w_narrow = wrap_message_with(&chrome, 10, true, |_| false, Some(("photo", hi)), clock);
+        let w_narrow = wrap(&chrome, 10, true, "photo");
         assert_eq!(highlighted_text(&w_narrow.lines[1].line), "");
 
         // Quote text is highlighted, but enclosing quotes and prefix are not.
         let mut quoted = message(4, "ok");
         quoted.reply = Some(ReplyView::Quote("meet at noon".to_owned()));
-        let wq = wrap_message_with(&quoted, 40, false, |_| false, Some(("\"", hi)), clock);
+        let wq = wrap(&quoted, 40, false, "\"");
         assert_eq!(highlighted_text(&wq.lines[0].line), "");
-        let wq2 = wrap_message_with(&quoted, 40, false, |_| false, Some(("noon", hi)), clock);
+        let wq2 = wrap(&quoted, 40, false, "noon");
         assert_eq!(highlighted_text(&wq2.lines[0].line), "noon");
 
         // Header highlights sender name, never the timestamp suffix, even when narrow.
@@ -1715,7 +1721,8 @@ mod tests {
             let mut view = mine(1, "hi");
             view.delivery = Some(status);
             for width in [1u16, 4u16] {
-                let wrapped = wrap_message_with(&view, width, false, |_| false, None, (now, &tz));
+                let wrapped =
+                    wrap_message_with(&view, width, false, |_| false, None, (now, &tz), true);
                 let state_lines: Vec<_> = wrapped
                     .lines
                     .iter()
@@ -1731,5 +1738,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wrap_message_with_suppresses_reply_line_when_show_reply_is_false() {
+        use super::{thread_footer_line, wrap_message_with};
+
+        let mut view = mine(1, "sounds good");
+        view.reply = Some(ReplyView::Quote("earlier note".to_owned()));
+        view.reactions = vec![ReactionCount {
+            kind: "love".to_owned(),
+            count: 1,
+            mine: false,
+        }];
+        view.delivery = Some(DeliveryStatus::Delivered { at: None });
+
+        let wrapped = wrap_message_with(
+            &view,
+            40,
+            false,
+            |_| false,
+            None,
+            (Timestamp::UNIX_EPOCH, &TimeZone::UTC),
+            false,
+        );
+        assert!(!wrapped.lines.iter().any(|l| l.kind == LineKind::Reply));
+        assert_eq!(text(&wrapped), ["sounds good", "❤", "Delivered"]);
+
+        let one = thread_footer_line(1, 40);
+        assert_eq!(one.to_string(), "↳ 1 reply");
+        assert_eq!(one.spans[0].style, REPLY_PREFIX);
+
+        let many = thread_footer_line(3, 40);
+        assert_eq!(many.to_string(), "↳ 3 replies");
+        assert_eq!(many.spans[0].style, REPLY_PREFIX);
+
+        let narrow = thread_footer_line(12, 8);
+        assert!(line_cells(&narrow) <= 8);
     }
 }

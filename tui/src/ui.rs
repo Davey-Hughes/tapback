@@ -24,7 +24,7 @@ use crate::compose::Draft;
 use crate::images::{ImageStore, MAX_IMAGE_COLS, PhotoKey, visible_image_rect};
 use crate::wrap::{
     LineKind, META, WrappedLine, cells, cut, find_matches, graphemes, header_line_with,
-    highlight_line, line_cells, one_line, size, wrap_message_with,
+    highlight_line, line_cells, one_line, size, thread_footer_line, wrap_message_with,
 };
 
 /// The most rows the compose box grows to; a longer draft scrolls inside it.
@@ -78,11 +78,16 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         draw_new_chat(app, frame, frame.area());
     } else if app.attach_prompt.open {
         draw_attach_prompt(app, frame, frame.area());
+    } else if app.thread.open_thread_id.is_some() {
+        draw_thread(app, frame, frame.area());
     }
 }
 
 fn modal_open(app: &App) -> bool {
-    app.search.open || app.new_chat.open || app.attach_prompt.open
+    app.search.open
+        || app.new_chat.open
+        || app.attach_prompt.open
+        || app.thread.open_thread_id.is_some()
 }
 
 /// The chat list's width: three tenths of the window, at least 24 cells or half a narrow window,
@@ -220,6 +225,23 @@ fn list_time(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
     at.strftime(format).to_string()
 }
 
+/// Formats a reply count for thread footers and overlay titles (`"1 reply"` / `"{count} replies"`).
+#[must_use]
+pub(crate) fn format_reply_count(count: u32) -> String {
+    if count == 1 {
+        "1 reply".to_owned()
+    } else {
+        format!("{count} replies")
+    }
+}
+
+/// Which view is laying out message rows, controlling reply quote deduplication and footers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderContext {
+    Timeline,
+    Thread,
+}
+
 /// One row of the conversation, laid out before it is scrolled.
 struct Row {
     line: Line<'static>,
@@ -232,6 +254,8 @@ struct Row {
     select_width: u16,
     /// Attachment placeholder hit-box: `(x_in_inner, width, message_id, attachment_index)`.
     opens: Option<(u16, u16, i64, usize)>,
+    /// Thread trigger hit-box: `(x_in_inner, width, thread_id, message_index)`.
+    thread_trigger: Option<(u16, u16, String, usize)>,
     /// Reserved row belonging to an inline photo (never reversed by `SELECTED`).
     is_image: bool,
 }
@@ -245,6 +269,7 @@ impl Row {
             select_x: 0,
             select_width: 0,
             opens: None,
+            thread_trigger: None,
             is_image: false,
         }
     }
@@ -257,6 +282,7 @@ impl Row {
             select_x: 0,
             select_width: 0,
             opens: None,
+            thread_trigger: None,
             is_image: false,
         }
     }
@@ -326,7 +352,9 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         return;
     }
     let chrome = frame_chrome(app.message_style, inner.width);
-    if let Some(images) = &mut app.images {
+    if !modal_open(app)
+        && let Some(images) = &mut app.images
+    {
         images.ensure_max_cols(MAX_IMAGE_COLS.min(inner.width.saturating_sub(chrome)));
     }
     let conversation = app.conversation.as_ref().expect("checked above");
@@ -355,20 +383,22 @@ fn draw_conversation(app: &mut App, frame: &mut Frame, area: Rect) {
         .message_cursor
         .filter(|_| focused)
         .and_then(|index| spans.get(index));
-    draw_visible_rows(app, frame, inner, first_y, &rows, top, height, selected);
+    let viewport = Viewport::new(inner, first_y, top, bottom);
+    draw_visible_rows(
+        &mut app.areas.placeholders,
+        Some(&mut app.areas.thread_triggers),
+        frame,
+        viewport,
+        &rows,
+        selected,
+    );
     if modal_open(app) {
         clear_visible_photos(app);
     } else {
-        draw_photos(app, frame, inner, first_y, top, bottom, &photos);
+        let images = app.images.as_mut();
+        draw_photos(images, &mut app.areas.photos, frame, viewport, &photos);
     }
-    for (index, span) in spans.iter().enumerate() {
-        let (from, to) = (span.start.max(top), span.end.min(bottom));
-        if from < to {
-            let y = first_y + to_u16(from - top);
-            let rect = Rect::new(inner.x, y, inner.width, to_u16(to - from));
-            app.areas.message_rows.push((rect, index));
-        }
-    }
+    push_visible_spans(&spans, viewport, &mut app.areas.message_rows);
     app.areas.newest_on_screen = spans
         .last()
         .is_some_and(|span| span.end > top && span.end <= bottom);
@@ -446,6 +476,8 @@ fn draw_direct_conversation(
         app.message_style,
         None,
         None,
+        RenderContext::Timeline,
+        None,
     );
     let height = usize::from(inner.height);
     let total = rows.len();
@@ -465,13 +497,46 @@ fn draw_direct_conversation(
         .message_cursor
         .filter(|_| focused)
         .and_then(|index| spans.get(index));
-    draw_visible_rows(app, frame, inner, first_y, &rows, top, height, selected);
+    let viewport = Viewport::new(inner, first_y, top, bottom);
+    draw_visible_rows(
+        &mut app.areas.placeholders,
+        Some(&mut app.areas.thread_triggers),
+        frame,
+        viewport,
+        &rows,
+        selected,
+    );
+    push_visible_spans(&spans, viewport, &mut app.areas.message_rows);
+}
+
+#[derive(Clone, Copy)]
+struct Viewport {
+    inner: Rect,
+    first_y: u16,
+    top: usize,
+    bottom: usize,
+}
+
+impl Viewport {
+    const fn new(inner: Rect, first_y: u16, top: usize, bottom: usize) -> Self {
+        Self {
+            inner,
+            first_y,
+            top,
+            bottom,
+        }
+    }
+}
+
+fn push_visible_spans(spans: &[Range<usize>], vp: Viewport, out: &mut Vec<(Rect, usize)>) {
     for (index, span) in spans.iter().enumerate() {
-        let (from, to) = (span.start.max(top), span.end.min(bottom));
+        let (from, to) = (span.start.max(vp.top), span.end.min(vp.bottom));
         if from < to {
-            let y = first_y + to_u16(from - top);
-            let rect = Rect::new(inner.x, y, inner.width, to_u16(to - from));
-            app.areas.message_rows.push((rect, index));
+            let y = vp.first_y + to_u16(from - vp.top);
+            out.push((
+                Rect::new(vp.inner.x, y, vp.inner.width, to_u16(to - from)),
+                index,
+            ));
         }
     }
 }
@@ -482,23 +547,27 @@ fn clear_visible_photos(app: &mut App) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_visible_rows(
-    app: &mut App,
+    placeholders_out: &mut Vec<(Rect, i64, usize)>,
+    mut triggers_out: Option<&mut Vec<(Rect, String, usize)>>,
     frame: &mut Frame,
-    inner: Rect,
-    first_y: u16,
+    vp: Viewport,
     rows: &[Row],
-    top: usize,
-    height: usize,
     selected: Option<&Range<usize>>,
 ) {
-    for (offset, (index, row)) in rows.iter().enumerate().skip(top).take(height).enumerate() {
-        let y = first_y + to_u16(offset);
+    let height = vp.bottom.saturating_sub(vp.top);
+    for (offset, (index, row)) in rows
+        .iter()
+        .enumerate()
+        .skip(vp.top)
+        .take(height)
+        .enumerate()
+    {
+        let y = vp.first_y + to_u16(offset);
         let rect = Rect::new(
-            inner.x + row.x,
+            vp.inner.x + row.x,
             y,
-            row.width.min(inner.width.saturating_sub(row.x)),
+            row.width.min(vp.inner.width.saturating_sub(row.x)),
             1,
         );
         frame.render_widget(&row.line, rect);
@@ -507,18 +576,36 @@ fn draw_visible_rows(
             && selected.is_some_and(|span| span.contains(&index))
         {
             let sel = Rect::new(
-                inner.x + row.select_x,
+                vp.inner.x + row.select_x,
                 y,
                 row.select_width
-                    .min(inner.width.saturating_sub(row.select_x)),
+                    .min(vp.inner.width.saturating_sub(row.select_x)),
                 1,
             );
             frame.buffer_mut().set_style(sel, SELECTED);
         }
         if let Some((ox, ow, message_id, attachment)) = row.opens {
-            let hit = Rect::new(inner.x + ox, y, ow.min(inner.width.saturating_sub(ox)), 1);
+            let hit = Rect::new(
+                vp.inner.x + ox,
+                y,
+                ow.min(vp.inner.width.saturating_sub(ox)),
+                1,
+            );
             if hit.width > 0 {
-                app.areas.placeholders.push((hit, message_id, attachment));
+                placeholders_out.push((hit, message_id, attachment));
+            }
+        }
+        if let Some(triggers) = triggers_out.as_deref_mut()
+            && let Some((tx, tw, thread_id, msg_index)) = &row.thread_trigger
+        {
+            let hit = Rect::new(
+                vp.inner.x + *tx,
+                y,
+                (*tw).min(vp.inner.width.saturating_sub(*tx)),
+                1,
+            );
+            if hit.width > 0 {
+                triggers.push((hit, thread_id.clone(), *msg_index));
             }
         }
     }
@@ -608,29 +695,27 @@ fn top_scroll_anchor(
 }
 
 fn draw_photos(
-    app: &mut App,
+    images: Option<&mut ImageStore>,
+    photos_out: &mut Vec<(Rect, i64, usize)>,
     frame: &mut Frame,
-    inner: Rect,
-    first_y: u16,
-    top: usize,
-    bottom: usize,
+    vp: Viewport,
     photos: &[PhotoSlot],
 ) {
-    let Some(images) = &mut app.images else {
+    let Some(images) = images else {
         return;
     };
     let buf_area = *frame.buffer_mut().area();
-    let Ok(top_offset) = isize::try_from(first_y.saturating_sub(inner.y)) else {
+    let Ok(top_offset) = isize::try_from(vp.first_y.saturating_sub(vp.inner.y)) else {
         return;
     };
     let mut visible = Vec::new();
     for slot in photos {
-        if slot.rows.end <= top || slot.rows.start >= bottom {
+        if slot.rows.end <= vp.top || slot.rows.start >= vp.bottom {
             continue;
         }
         let Some(rel_y) = isize::try_from(slot.rows.start)
             .ok()
-            .zip(isize::try_from(top).ok())
+            .zip(isize::try_from(vp.top).ok())
             .and_then(|(start, top)| i16::try_from(top_offset + (start - top)).ok())
         else {
             continue;
@@ -638,10 +723,10 @@ fn draw_photos(
         let Ok(x) = i16::try_from(slot.x) else {
             continue;
         };
-        if let Some(rect) = visible_image_rect(inner, (x, rel_y), slot.size, buf_area) {
+        if let Some(rect) = visible_image_rect(vp.inner, (x, rel_y), slot.size, buf_area) {
             visible.push(slot.key);
-            images.render(slot.key, inner, (x, rel_y), frame.buffer_mut());
-            app.areas.photos.push((rect, slot.key.0, slot.key.1));
+            images.render(slot.key, vp.inner, (x, rel_y), frame.buffer_mut());
+            photos_out.push((rect, slot.key.0, slot.key.1));
         }
     }
     images.set_visible(visible);
@@ -677,10 +762,19 @@ fn revealing(span: &Range<usize>, total: usize, height: usize, scroll: usize) ->
     }
 }
 
-/// Whether `next` joins `prev`'s visual sender group: same side, matching sender, same local
-/// calendar day, and within five minutes.
+/// Whether `next` joins `prev`'s visual sender group: same side, matching sender, same reply
+/// thread state, same local calendar day, and within five minutes (splitting after thread roots).
 fn same_group(prev: &MessageView, next: &MessageView, tz: &TimeZone, is_group: bool) -> bool {
     if prev.from_me != next.from_me {
+        return false;
+    }
+    if prev.reply.is_some() != next.reply.is_some() {
+        return false;
+    }
+    if prev.reply.is_some() && prev.thread_id != next.thread_id {
+        return false;
+    }
+    if prev.reply.is_none() && prev.thread_reply_count > 0 {
         return false;
     }
     if !next.from_me {
@@ -708,6 +802,8 @@ fn is_framed(kind: LineKind) -> bool {
 
 struct PreparedMessage {
     message_id: Option<i64>,
+    msg_index: usize,
+    thread_id: Option<String>,
     from_me: bool,
     lines: Vec<WrappedLine>,
     photo_sizes: Vec<Option<Size>>,
@@ -720,12 +816,14 @@ fn prepare_group_messages(
     images: Option<&ImageStore>,
     highlight: Option<(&str, Option<usize>)>,
     clock: (Timestamp, &TimeZone),
+    context: RenderContext,
 ) -> Vec<PreparedMessage> {
     group
         .iter()
         .enumerate()
         .map(|(offset, message)| {
             let msg_index = start_index + offset;
+            let show_reply = context == RenderContext::Timeline && offset == 0;
             let message_id = match message.key {
                 MessageKey::Row(id) => Some(id),
                 MessageKey::Local(_) => None,
@@ -746,10 +844,20 @@ fn prepare_group_messages(
                     |idx| message_id.is_some_and(|id| store.failed((id, idx))),
                     msg_highlight,
                     clock,
+                    show_reply,
                 )
                 .lines
             } else {
-                wrap_message_with(message, wrap_width, false, |_| false, msg_highlight, clock).lines
+                wrap_message_with(
+                    message,
+                    wrap_width,
+                    false,
+                    |_| false,
+                    msg_highlight,
+                    clock,
+                    show_reply,
+                )
+                .lines
             };
             // A message always has a row, so a cursor on it has somewhere to be.
             if lines.is_empty() {
@@ -777,12 +885,80 @@ fn prepare_group_messages(
             };
             PreparedMessage {
                 message_id,
+                msg_index,
+                thread_id: message.thread_id.clone(),
                 from_me: message.from_me,
                 lines,
                 photo_sizes,
             }
         })
         .collect()
+}
+
+fn timeline_group_footer(
+    messages: &[MessageView],
+    start: usize,
+    end: usize,
+) -> Option<(String, u32, usize)> {
+    let last_idx = end - 1;
+    let last = &messages[last_idx];
+    let tid = last.thread_id.as_ref()?;
+    if last.thread_reply_count == 0 {
+        return None;
+    }
+    if last.reply.is_none() {
+        return Some((tid.clone(), last.thread_reply_count, last_idx));
+    }
+    let direct_after_root = start.checked_sub(1).is_some_and(|prev_idx| {
+        let prev = &messages[prev_idx];
+        prev.reply.is_none() && prev.thread_id == last.thread_id
+    });
+    if last.thread_reply_count >= 2 || !direct_after_root {
+        Some((tid.clone(), last.thread_reply_count, last_idx))
+    } else {
+        None
+    }
+}
+
+fn reply_trigger(
+    kind: LineKind,
+    thread_id: Option<&str>,
+    x: usize,
+    width: usize,
+    msg_index: usize,
+) -> Option<(u16, u16, String, usize)> {
+    match (kind, thread_id) {
+        (LineKind::Reply, Some(tid)) => Some((to_u16(x), to_u16(width), tid.to_owned(), msg_index)),
+        _ => None,
+    }
+}
+
+fn push_thread_footer_row(
+    rows: &mut Vec<Row>,
+    from_me: bool,
+    width: u16,
+    max_block: u16,
+    (tid, count, anchor_msg_index): (String, u32, usize),
+) {
+    let footer = thread_footer_line(count, usize::from(max_block.max(1)));
+    let footer_width = line_cells(&footer).min(usize::from(width));
+    let footer_x = if from_me {
+        usize::from(width).saturating_sub(footer_width)
+    } else {
+        0
+    };
+    let fx = to_u16(footer_x);
+    let fw = to_u16(footer_width);
+    rows.push(Row {
+        line: footer,
+        x: fx,
+        width: fw,
+        select_x: 0,
+        select_width: 0,
+        opens: None,
+        thread_trigger: Some((fx, fw, tid, anchor_msg_index)),
+        is_image: false,
+    });
 }
 
 /// The conversation's rows at `width` cells, oldest first, and the rows each message and inline
@@ -807,6 +983,8 @@ fn conversation_rows(
         style,
         images,
         highlight,
+        RenderContext::Timeline,
+        None,
     )
 }
 
@@ -822,6 +1000,8 @@ fn messages_rows(
     style: MessageStyle,
     images: Option<&ImageStore>,
     highlight: Option<(&str, Option<usize>)>,
+    context: RenderContext,
+    initial_last_day: Option<Date>,
 ) -> (Vec<Row>, Vec<Range<usize>>, Vec<PhotoSlot>) {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(messages.len());
@@ -836,7 +1016,7 @@ fn messages_rows(
     let chrome = frame_chrome(style, width);
     let wrap_width = max_block.saturating_sub(chrome).max(1);
     let today = tz.to_datetime(now).date();
-    let mut last_day = None;
+    let mut last_day = initial_last_day;
     let mut start = 0;
     while start < messages.len() {
         let mut end = start + 1;
@@ -877,8 +1057,15 @@ fn messages_rows(
             0
         };
         rows.push(Row::plain(header, to_u16(header_x), to_u16(header_width)));
-        let prepared =
-            prepare_group_messages(group, start, wrap_width, images, highlight, (now, tz));
+        let prepared = prepare_group_messages(
+            group,
+            start,
+            wrap_width,
+            images,
+            highlight,
+            (now, tz),
+            context,
+        );
         match (style, chrome) {
             (MessageStyle::Rail, 2) => {
                 push_rail_group(prepared, width, &mut rows, &mut spans, &mut photos);
@@ -894,6 +1081,11 @@ fn messages_rows(
                 );
             }
             _ => push_unframed_group(prepared, width, &mut rows, &mut spans, &mut photos),
+        }
+        if context == RenderContext::Timeline
+            && let Some(footer_spec) = timeline_group_footer(messages, start, end)
+        {
+            push_thread_footer_row(&mut rows, group[0].from_me, width, max_block, footer_spec);
         }
         start = end;
     }
@@ -983,6 +1175,13 @@ fn push_rail_group(
                     }
                     _ => None,
                 };
+                let thread_trigger = reply_trigger(
+                    kind,
+                    msg.thread_id.as_deref(),
+                    content_x,
+                    orig_cells,
+                    msg.msg_index,
+                );
                 rows.push(Row {
                     line: framed,
                     x: to_u16(block_x),
@@ -990,6 +1189,7 @@ fn push_rail_group(
                     select_x: to_u16(content_x),
                     select_width: to_u16(content_width),
                     opens,
+                    thread_trigger,
                     is_image: false,
                 });
                 if let Some((_, _, id, idx)) = opens
@@ -1007,6 +1207,7 @@ fn push_rail_group(
                         select_x: 0,
                         select_width: 0,
                         opens: None,
+                        thread_trigger: None,
                         is_image: true,
                     });
                 }
@@ -1024,6 +1225,7 @@ fn push_rail_group(
                     select_x: to_u16(x),
                     select_width: to_u16(wide),
                     opens: None,
+                    thread_trigger: None,
                     is_image: false,
                 });
             }
@@ -1092,6 +1294,13 @@ fn push_boxed_group(
                 }
                 _ => None,
             };
+            let thread_trigger = reply_trigger(
+                kind,
+                msg.thread_id.as_deref(),
+                content_x,
+                orig_cells,
+                msg.msg_index,
+            );
             rows.push(Row {
                 line: Line::from(spans_vec),
                 x: to_u16(box_x),
@@ -1099,6 +1308,7 @@ fn push_boxed_group(
                 select_x: to_u16(box_x + 1),
                 select_width: to_u16(content_width + 2),
                 opens,
+                thread_trigger,
                 is_image: false,
             });
             if let Some((_, _, id, idx)) = opens
@@ -1115,6 +1325,7 @@ fn push_boxed_group(
                     select_x: 0,
                     select_width: 0,
                     opens: None,
+                    thread_trigger: None,
                     is_image: true,
                 });
             }
@@ -1169,6 +1380,8 @@ fn push_unframed_group(
                 (LineKind::Attachment(idx), Some(id)) => Some((to_u16(x), to_u16(wide), id, idx)),
                 _ => None,
             };
+            let thread_trigger =
+                reply_trigger(kind, msg.thread_id.as_deref(), x, wide, msg.msg_index);
             rows.push(Row {
                 line,
                 x: to_u16(x),
@@ -1176,6 +1389,7 @@ fn push_unframed_group(
                 select_x: to_u16(x),
                 select_width: to_u16(row_width),
                 opens,
+                thread_trigger,
                 is_image: false,
             });
             if let Some((_, _, id, idx)) = opens
@@ -1188,6 +1402,7 @@ fn push_unframed_group(
                     select_x: 0,
                     select_width: 0,
                     opens: None,
+                    thread_trigger: None,
                     is_image: true,
                 });
             }
@@ -1870,6 +2085,244 @@ fn draw_new_chat(app: &mut App, frame: &mut Frame, area: Rect) {
         }
     }
     app.areas.new_chat_rows = new_chat_rows;
+}
+
+/// Centered rect for the read-only Thread overlay (~82% width capped to 100, ~82% height),
+/// clamped to `screen`.
+fn thread_overlay_area(screen: Rect) -> Rect {
+    let width = (screen.width.saturating_mul(82) / 100)
+        .clamp(36, 100)
+        .min(screen.width);
+    let height = (screen.height.saturating_mul(82) / 100)
+        .max(10)
+        .min(screen.height);
+    let x = screen.x + screen.width.saturating_sub(width) / 2;
+    let y = screen.y + screen.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
+}
+
+fn thread_divider(reply_count: u32, width: u16) -> Line<'static> {
+    let label = format_reply_count(reply_count);
+    let room = usize::from(width);
+    let padded = format!(" {label} ");
+    let padded_cells = cells(&padded);
+    let text = if padded_cells + 2 <= room {
+        let dashes = room - padded_cells;
+        let left = dashes / 2;
+        let right = dashes - left;
+        format!("{}{padded}{}", "─".repeat(left), "─".repeat(right))
+    } else {
+        cut(&label, room)
+    };
+    Line::styled(text, HINT).centered()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thread_rows(
+    parent: Option<&MessageView>,
+    replies: &[MessageView],
+    is_group: bool,
+    width: u16,
+    now: Timestamp,
+    tz: &TimeZone,
+    style: MessageStyle,
+    images: Option<&ImageStore>,
+) -> (Vec<Row>, Vec<Range<usize>>, Vec<PhotoSlot>, Vec<MessageKey>) {
+    let mut rows = Vec::new();
+    let mut spans = Vec::new();
+    let mut photos = Vec::new();
+    let mut projected_keys = Vec::new();
+
+    if let Some(parent_msg) = parent {
+        let (p_rows, p_spans, p_photos) = messages_rows(
+            std::slice::from_ref(parent_msg),
+            is_group,
+            false,
+            false,
+            width,
+            now,
+            tz,
+            style,
+            images,
+            None,
+            RenderContext::Thread,
+            None,
+        );
+        rows.extend(p_rows);
+        spans.extend(p_spans);
+        photos.extend(p_photos);
+        projected_keys.push(parent_msg.key);
+    } else {
+        let missing = cut("Original message not in loaded history", usize::from(width));
+        rows.push(Row::across(Line::styled(missing, HINT).centered(), width));
+    }
+
+    rows.push(Row::across(Line::default(), width));
+    let reply_count = u32::try_from(replies.len()).unwrap_or(u32::MAX);
+    rows.push(Row::across(thread_divider(reply_count, width), width));
+
+    if !replies.is_empty() {
+        rows.push(Row::across(Line::default(), width));
+        let row_offset = rows.len();
+        let parent_day = parent.map(|p| tz.to_datetime(p.at).date());
+        let (r_rows, r_spans, r_photos) = messages_rows(
+            replies,
+            is_group,
+            false,
+            false,
+            width,
+            now,
+            tz,
+            style,
+            images,
+            None,
+            RenderContext::Thread,
+            parent_day,
+        );
+        rows.extend(r_rows);
+        spans.extend(
+            r_spans
+                .into_iter()
+                .map(|r| (r.start + row_offset)..(r.end + row_offset)),
+        );
+        photos.extend(r_photos.into_iter().map(|mut p| {
+            p.rows = (p.rows.start + row_offset)..(p.rows.end + row_offset);
+            p
+        }));
+        projected_keys.extend(replies.iter().map(|msg| msg.key));
+    }
+
+    (rows, spans, photos, projected_keys)
+}
+
+fn compute_thread_scroll(
+    app: &App,
+    projected_keys: &[MessageKey],
+    spans: &[Range<usize>],
+    selected: Option<&Range<usize>>,
+    total: usize,
+    height: usize,
+    reveal: bool,
+) -> (usize, Option<(MessageKey, isize)>) {
+    let max_scroll = total.saturating_sub(height);
+    let mut scroll = if let Some((key, delta)) = app.thread.scroll_anchor
+        && let Some(index) = projected_keys.iter().position(|&k| k == key)
+        && let Some(span) = spans.get(index)
+    {
+        let start = isize::try_from(span.start).unwrap_or(isize::MAX);
+        let anchored_top = usize::try_from(start.saturating_add(delta)).unwrap_or(0);
+        total.saturating_sub(anchored_top.saturating_add(height))
+    } else {
+        app.thread.scroll_from_bottom
+    }
+    .min(max_scroll);
+    if reveal && let Some(span) = selected {
+        scroll = revealing(span, total, height, scroll);
+    }
+    let bottom = total - scroll;
+    let top = bottom.saturating_sub(height);
+    let anchor = if scroll == 0 {
+        None
+    } else {
+        spans
+            .iter()
+            .enumerate()
+            .find(|(_, span)| span.end > top)
+            .and_then(|(index, span)| {
+                let key = *projected_keys.get(index)?;
+                let top = isize::try_from(top).ok()?;
+                let start = isize::try_from(span.start).ok()?;
+                Some((key, top - start))
+            })
+    };
+    (scroll, anchor)
+}
+
+fn draw_thread(app: &mut App, frame: &mut Frame, area: Rect) {
+    let reveal = std::mem::take(&mut app.thread.reveal_cursor);
+    let popup = thread_overlay_area(area);
+    app.areas.thread_overlay = popup;
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+    let (is_group, parent, replies) = {
+        let is_group = app.conversation.as_ref().is_some_and(|c| c.is_group);
+        let (parent, replies) = app.thread_messages();
+        (
+            is_group,
+            parent.cloned(),
+            replies.into_iter().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let reply_count = u32::try_from(replies.len()).unwrap_or(u32::MAX);
+    frame.render_widget(Clear, popup);
+    let mut block = pane(
+        Some(format!(" Thread · {} ", format_reply_count(reply_count))),
+        true,
+    );
+    if popup.width >= 12 {
+        block = block.title_top(Line::styled(" Esc ", HINT).right_aligned());
+    }
+    let inner = block.inner(popup);
+    app.areas.thread_inner = inner;
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let chrome = frame_chrome(app.message_style, inner.width);
+    if let Some(images) = &mut app.images {
+        images.ensure_max_cols(MAX_IMAGE_COLS.min(inner.width.saturating_sub(chrome)));
+    }
+    let now = (app.clock)();
+    let (rows, spans, photos, projected_keys) = build_thread_rows(
+        parent.as_ref(),
+        &replies,
+        is_group,
+        inner.width,
+        now,
+        &app.tz,
+        app.message_style,
+        app.images.as_ref(),
+    );
+    let cursor = if spans.is_empty() {
+        0
+    } else {
+        app.thread.cursor.min(spans.len() - 1)
+    };
+    app.thread.cursor = cursor;
+    let selected = spans.get(cursor);
+    let height = usize::from(inner.height);
+    let total = rows.len();
+    let (scroll, anchor) = compute_thread_scroll(
+        app,
+        &projected_keys,
+        &spans,
+        selected,
+        total,
+        height,
+        reveal,
+    );
+    app.thread.scroll_from_bottom = scroll;
+    app.thread.scroll_anchor = anchor;
+    let bottom = total - scroll;
+    let viewport = Viewport::new(inner, inner.y, bottom.saturating_sub(height), bottom);
+    draw_visible_rows(
+        &mut app.areas.thread_placeholders,
+        None,
+        frame,
+        viewport,
+        &rows,
+        selected,
+    );
+    let images = app.images.as_mut();
+    draw_photos(
+        images,
+        &mut app.areas.thread_photos,
+        frame,
+        viewport,
+        &photos,
+    );
+    push_visible_spans(&spans, viewport, &mut app.areas.thread_rows);
 }
 
 fn search_hit_date(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
@@ -4986,5 +5439,653 @@ mod tests {
         for (w, h) in [(12, 6), (4, 4), (20, 4)] {
             draw(&mut app, w, h);
         }
+    }
+
+    #[test]
+    fn reply_grouping_splits_on_reply_target_and_after_thread_root() {
+        for style in [MessageStyle::Box, MessageStyle::Rail] {
+            let mut app = app();
+            app.message_style = style;
+
+            let mut m0 = mine(10, "parent message");
+            m0.at = at("2026-12-09T14:00:00Z");
+            m0.thread_id = Some("M0".to_owned());
+            m0.thread_reply_count = 2;
+
+            let mut m1 = mine(11, "normal followup");
+            m1.at = at("2026-12-09T14:00:10Z");
+
+            let mut m2 = mine(12, "first reply");
+            m2.at = at("2026-12-09T14:00:20Z");
+            m2.reply = Some(ReplyView::Quote("parent message".to_owned()));
+            m2.thread_id = Some("M0".to_owned());
+            m2.thread_reply_count = 2;
+
+            let mut m3 = mine(13, "second reply");
+            m3.at = at("2026-12-09T14:00:30Z");
+            m3.reply = Some(ReplyView::Quote("parent message".to_owned()));
+            m3.thread_id = Some("M0".to_owned());
+            m3.thread_reply_count = 2;
+
+            let mut m4 = mine(14, "other thread reply");
+            m4.at = at("2026-12-09T14:00:40Z");
+            m4.reply = Some(ReplyView::Quote("other topic".to_owned()));
+            m4.thread_id = Some("M9".to_owned());
+            m4.thread_reply_count = 1;
+
+            app.on_session(Event::Conversation(Some(conversation(
+                1,
+                vec![m0, m1, m2, m3, m4],
+            ))));
+
+            let terminal = draw(&mut app, 100, 40);
+            let pane: Vec<String> = content(&terminal, app.areas.messages)
+                .into_iter()
+                .map(|r| r.trim().to_owned())
+                .collect();
+
+            // Quote headers: once for M0 reply group (m2+m3), once for m4.
+            assert_eq!(
+                pane.iter()
+                    .filter(|r| r.contains("↪ │ \"parent message\""))
+                    .count(),
+                1,
+                "{style:?}: {pane:#?}"
+            );
+            assert_eq!(
+                pane.iter()
+                    .filter(|r| r.contains("↪ │ \"other topic\""))
+                    .count(),
+                1,
+                "{style:?}: {pane:#?}"
+            );
+            assert_eq!(
+                pane.iter().filter(|r| r.contains("↳ 2 replies")).count(),
+                2,
+                "{style:?}: {pane:#?}"
+            );
+            assert_eq!(
+                pane.iter().filter(|r| r.contains("↳ 1 reply")).count(),
+                1,
+                "{style:?}: {pane:#?}"
+            );
+
+            // 4 visual groups -> 4 headers and (in Box mode) 4 boxes.
+            assert_eq!(
+                pane.iter().filter(|r| r.contains("14:00 · You")).count(),
+                4,
+                "{style:?}: {pane:#?}"
+            );
+            if style == MessageStyle::Box {
+                assert_eq!(
+                    pane.iter().filter(|r| r.contains('╭')).count(),
+                    4,
+                    "{pane:#?}"
+                );
+                assert_eq!(
+                    pane.iter().filter(|r| r.contains('╰')).count(),
+                    4,
+                    "{pane:#?}"
+                );
+                let p_parent = pane
+                    .iter()
+                    .position(|r| r.contains("parent message") && !r.contains("↪"))
+                    .unwrap();
+                assert!(pane[p_parent + 1].contains('╰'), "{pane:#?}");
+                assert_eq!(pane[p_parent + 2], "↳ 2 replies", "{pane:#?}");
+
+                let p_second = pane
+                    .iter()
+                    .position(|r| r.contains("second reply"))
+                    .unwrap();
+                assert!(pane[p_second + 1].contains('╰'), "{pane:#?}");
+                assert_eq!(pane[p_second + 2], "↳ 2 replies", "{pane:#?}");
+            } else {
+                let p_parent = pane
+                    .iter()
+                    .position(|r| r.contains("parent message") && !r.contains("↪"))
+                    .unwrap();
+                assert_eq!(pane[p_parent + 1], "↳ 2 replies", "{pane:#?}");
+                let p_first = pane.iter().position(|r| r.contains("first reply")).unwrap();
+                let p_second = pane
+                    .iter()
+                    .position(|r| r.contains("second reply"))
+                    .unwrap();
+                assert_eq!(p_second, p_first + 1, "{pane:#?}");
+                assert_eq!(pane[p_second + 1], "↳ 2 replies", "{pane:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_reply_directly_below_parent_does_not_repeat_footer() {
+        for style in [MessageStyle::Box, MessageStyle::Rail] {
+            let mut app = app();
+            app.message_style = style;
+
+            let mut m0 = message(10, "root msg");
+            m0.at = at("2026-12-09T14:00:00Z");
+            m0.thread_id = Some("M0".to_owned());
+            m0.thread_reply_count = 1;
+
+            let mut m1 = mine(11, "single reply");
+            m1.at = at("2026-12-09T14:00:10Z");
+            m1.reply = Some(ReplyView::Quote("root msg".to_owned()));
+            m1.thread_id = Some("M0".to_owned());
+            m1.thread_reply_count = 1;
+
+            app.on_session(Event::Conversation(Some(conversation(
+                1,
+                vec![m0.clone(), m1.clone()],
+            ))));
+            let terminal = draw(&mut app, 100, 30);
+            let pane: Vec<String> = content(&terminal, app.areas.messages)
+                .into_iter()
+                .map(|r| r.trim().to_owned())
+                .collect();
+            assert_eq!(
+                pane.iter().filter(|r| r.contains("↳ 1 reply")).count(),
+                1,
+                "{style:?}: {pane:#?}"
+            );
+
+            // When another message separates parent and reply, footer appears under both.
+            let mut sep = mine(12, "unrelated message");
+            sep.at = at("2026-12-09T14:00:05Z");
+            app.on_session(Event::Conversation(Some(conversation(
+                1,
+                vec![m0, sep, m1],
+            ))));
+            let terminal = draw(&mut app, 100, 30);
+            let pane: Vec<String> = content(&terminal, app.areas.messages)
+                .into_iter()
+                .map(|r| r.trim().to_owned())
+                .collect();
+            assert_eq!(
+                pane.iter().filter(|r| r.contains("↳ 1 reply")).count(),
+                2,
+                "{style:?}: {pane:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_match_on_deduplicated_reply_still_highlights_row() {
+        for style in [MessageStyle::Box, MessageStyle::Rail] {
+            let mut app = app();
+            app.message_style = style;
+            app.focus = Focus::Messages;
+
+            let mut r1 = mine(10, "sounds good");
+            r1.at = at("2026-12-09T14:00:00Z");
+            r1.reply = Some(ReplyView::Quote("dinner plans".to_owned()));
+            r1.thread_id = Some("M0".to_owned());
+            r1.thread_reply_count = 2;
+
+            let mut r2 = mine(11, "count me in");
+            r2.at = at("2026-12-09T14:00:10Z");
+            r2.reply = Some(ReplyView::Quote("dinner plans".to_owned()));
+            r2.thread_id = Some("M0".to_owned());
+            r2.thread_reply_count = 2;
+
+            app.on_session(Event::Conversation(Some(conversation(1, vec![r1, r2]))));
+            app.active_message_search = Some("dinner".to_owned());
+            assert_eq!(app.message_search_matches(), vec![0, 1]);
+            app.message_search_match = Some(1);
+            app.message_cursor = Some(1);
+
+            let terminal = draw(&mut app, 100, 24);
+            let indices: Vec<usize> = app.areas.message_rows.iter().map(|(_, idx)| *idx).collect();
+            assert_eq!(indices, vec![0, 1], "{style:?}");
+
+            let r2_rect = app.areas.message_rows[1].0;
+            let row_text = text_in(&terminal, r2_rect).join("\n");
+            assert!(row_text.contains("count me in"), "{row_text}");
+            // Cursor selection on deduplicated second reply still reverses its text cells.
+            let buf = terminal.backend().buffer();
+            let reversed = (r2_rect.left()..r2_rect.right())
+                .any(|x| buf[(x, r2_rect.y)].modifier.contains(Modifier::REVERSED));
+            assert!(reversed, "{style:?}");
+        }
+    }
+
+    #[test]
+    fn thread_trigger_rects_cover_quote_and_footer_lines() {
+        for style in [MessageStyle::Box, MessageStyle::Rail] {
+            let mut app = app();
+            app.message_style = style;
+
+            let mut m0 = message(10, "thread root");
+            m0.at = at("2026-12-09T14:00:00Z");
+            m0.thread_id = Some("M0".to_owned());
+            m0.thread_reply_count = 2;
+
+            let mut m1 = mine(11, "reply one");
+            m1.at = at("2026-12-09T14:00:10Z");
+            m1.reply = Some(ReplyView::Quote("thread root".to_owned()));
+            m1.thread_id = Some("M0".to_owned());
+            m1.thread_reply_count = 2;
+
+            let mut m2 = mine(12, "reply two");
+            m2.at = at("2026-12-09T14:00:20Z");
+            m2.reply = Some(ReplyView::Quote("thread root".to_owned()));
+            m2.thread_id = Some("M0".to_owned());
+            m2.thread_reply_count = 2;
+
+            app.on_session(Event::Conversation(Some(conversation(1, vec![m0, m1, m2]))));
+
+            let terminal = draw(&mut app, 100, 30);
+            assert_eq!(app.areas.thread_triggers.len(), 3, "{style:?}");
+            assert_eq!(app.areas.thread_triggers[0].1, "M0");
+            assert_eq!(app.areas.thread_triggers[0].2, 0);
+            assert_eq!(app.areas.thread_triggers[1].1, "M0");
+            assert_eq!(app.areas.thread_triggers[1].2, 1);
+            assert_eq!(app.areas.thread_triggers[2].1, "M0");
+            assert_eq!(app.areas.thread_triggers[2].2, 2);
+
+            let parent_footer = text_in(&terminal, app.areas.thread_triggers[0].0);
+            assert_eq!(parent_footer, vec!["↳ 2 replies".to_owned()], "{style:?}");
+            let quote_line = text_in(&terminal, app.areas.thread_triggers[1].0);
+            assert_eq!(
+                quote_line,
+                vec!["↪ │ \"thread root\"".to_owned()],
+                "{style:?}"
+            );
+            let reply_footer = text_in(&terminal, app.areas.thread_triggers[2].0);
+            assert_eq!(reply_footer, vec!["↳ 2 replies".to_owned()], "{style:?}");
+        }
+    }
+
+    #[test]
+    fn thread_context_suppresses_reply_quotes_and_footers() {
+        let mut r1 = mine(10, "first reply");
+        r1.at = at("2026-12-09T14:00:10Z");
+        r1.reply = Some(ReplyView::Quote("thread root".to_owned()));
+        r1.thread_id = Some("M0".to_owned());
+        r1.thread_reply_count = 2;
+
+        let mut r2 = mine(11, "second reply");
+        r2.at = at("2026-12-09T14:00:20Z");
+        r2.reply = Some(ReplyView::Quote("thread root".to_owned()));
+        r2.thread_id = Some("M0".to_owned());
+        r2.thread_reply_count = 2;
+
+        for style in [MessageStyle::Box, MessageStyle::Rail] {
+            let (rows, spans, _) = super::messages_rows(
+                &[r1.clone(), r2.clone()],
+                false,
+                false,
+                false,
+                80,
+                now(),
+                &TimeZone::UTC,
+                style,
+                None,
+                None,
+                super::RenderContext::Thread,
+                None,
+            );
+            assert_eq!(spans.len(), 2, "{style:?}");
+            let rendered: Vec<String> = rows.iter().map(|r| r.line.to_string()).collect();
+            assert!(
+                !rendered.iter().any(|l| l.contains("↪ │")),
+                "{style:?}: {rendered:#?}"
+            );
+            assert!(
+                !rendered.iter().any(|l| l.contains("↳ ")),
+                "{style:?}: {rendered:#?}"
+            );
+            assert!(
+                rows.iter().all(|r| r.thread_trigger.is_none()),
+                "{style:?}: thread triggers must not appear inside thread context"
+            );
+        }
+    }
+
+    fn thread_overlay_sample_messages()
+    -> (super::MessageView, super::MessageView, super::MessageView) {
+        let mut parent = message(10, "parent body text");
+        parent.at = at("2026-12-09T14:00:00Z");
+        parent.thread_id = Some("M1".to_owned());
+        parent.thread_reply_count = 2;
+
+        let mut r1 = mine(11, "first reply text");
+        r1.at = at("2026-12-09T14:00:10Z");
+        r1.reply = Some(ReplyView::Quote("parent body text".to_owned()));
+        r1.thread_id = Some("M1".to_owned());
+        r1.thread_reply_count = 2;
+
+        let mut r2 = message(12, "second reply text");
+        r2.at = at("2026-12-09T14:00:20Z");
+        r2.reply = Some(ReplyView::Quote("parent body text".to_owned()));
+        r2.thread_id = Some("M1".to_owned());
+        r2.thread_reply_count = 2;
+
+        (parent, r1, r2)
+    }
+
+    #[test]
+    fn renders_thread_overlay_for_loaded_and_missing_parent_in_box_and_rail_and_narrow_widths() {
+        for style in [MessageStyle::Box, MessageStyle::Rail] {
+            let (parent, r1, r2) = thread_overlay_sample_messages();
+
+            // Loaded parent case.
+            let mut app_loaded = app();
+            app_loaded.message_style = style;
+            app_loaded.on_session(Event::Conversation(Some(conversation(
+                1,
+                vec![parent, r1.clone(), r2.clone()],
+            ))));
+            app_loaded.open_thread("M1".to_owned(), Some(MessageKey::Row(10)));
+
+            let term = draw(&mut app_loaded, 100, 30);
+            let modal = text_in(&term, app_loaded.areas.thread_overlay);
+            assert!(
+                modal[0].contains("Thread · 2 replies"),
+                "{style:?}: {:?}",
+                modal[0]
+            );
+            assert!(modal[0].contains("Esc"), "{style:?}: {:?}", modal[0]);
+
+            let inner = text_in(&term, app_loaded.areas.thread_inner);
+            let p_parent = inner
+                .iter()
+                .position(|r| r.contains("parent body text"))
+                .unwrap();
+            let p_div = inner
+                .iter()
+                .position(|r| r.contains("─── 2 replies ───"))
+                .unwrap();
+            let p_r1 = inner
+                .iter()
+                .position(|r| r.contains("first reply text"))
+                .unwrap();
+            let p_r2 = inner
+                .iter()
+                .position(|r| r.contains("second reply text"))
+                .unwrap();
+            assert!(
+                p_parent < p_div && p_div < p_r1 && p_r1 < p_r2,
+                "{inner:#?}"
+            );
+            assert!(
+                !inner.iter().any(|r| r.contains("↪ │")),
+                "{style:?}: {inner:#?}"
+            );
+            assert!(
+                !inner.iter().any(|r| r.contains("↳ ")),
+                "{style:?}: {inner:#?}"
+            );
+
+            let narrow = draw(&mut app_loaded, 30, 12);
+            assert!(app_loaded.areas.thread_overlay.width <= 30);
+            assert!(app_loaded.areas.thread_overlay.height <= 12);
+            assert_eq!(screen(&narrow).len(), 12);
+
+            // Missing parent case.
+            let mut app_missing = app();
+            app_missing.message_style = style;
+            let mut mr1 = r1;
+            mr1.reply = Some(ReplyView::Unknown);
+            mr1.thread_id = Some("M404".to_owned());
+            let mut mr2 = r2;
+            mr2.reply = Some(ReplyView::Unknown);
+            mr2.thread_id = Some("M404".to_owned());
+
+            app_missing.on_session(Event::Conversation(Some(conversation(1, vec![mr1, mr2]))));
+            app_missing.open_thread("M404".to_owned(), Some(MessageKey::Row(11)));
+
+            let term = draw(&mut app_missing, 100, 30);
+            let inner = text_in(&term, app_missing.areas.thread_inner);
+            let p_missing = inner
+                .iter()
+                .position(|r| r.contains("Original message not in loaded history"))
+                .unwrap();
+            let p_div = inner
+                .iter()
+                .position(|r| r.contains("─── 2 replies ───"))
+                .unwrap();
+            let p_r1 = inner
+                .iter()
+                .position(|r| r.contains("first reply text"))
+                .unwrap();
+            let p_r2 = inner
+                .iter()
+                .position(|r| r.contains("second reply text"))
+                .unwrap();
+            assert!(
+                p_missing < p_div && p_div < p_r1 && p_r1 < p_r2,
+                "{style:?}: {inner:#?}"
+            );
+            assert!(!inner.iter().any(|r| r.contains("↪ │")));
+            assert!(!inner.iter().any(|r| r.contains("↳ ")));
+
+            for (w, h) in [(30, 12), (12, 6), (4, 4), (0, 0)] {
+                draw(&mut app_missing, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn thread_overlay_skips_main_pane_inline_photos_and_draws_thread_photos() {
+        let (mut app, backend) = app_with_images();
+        let mut bg = message(10, "background photo");
+        let mut bg_photo = photo("bg.jpg");
+        bg_photo.preview = PreviewState::Ready(PathBuf::from("/tmp/bg.jpg"));
+        bg.attachments = vec![bg_photo];
+
+        let mut parent = message(11, "parent with no photo");
+        parent.thread_id = Some("M1".to_owned());
+        parent.thread_reply_count = 1;
+
+        let mut reply = mine(12, "reply with photo");
+        reply.reply = Some(ReplyView::Quote("parent with no photo".to_owned()));
+        reply.thread_id = Some("M1".to_owned());
+        reply.thread_reply_count = 1;
+        let mut r_photo = photo("reply.jpg");
+        r_photo.preview = PreviewState::Ready(PathBuf::from("/tmp/reply.jpg"));
+        reply.attachments = vec![r_photo];
+
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![bg, parent, reply],
+        ))));
+        draw(&mut app, 100, 30);
+        finish_decodes(&mut app, &backend);
+
+        // Open thread overlay: main pane photos are skipped, thread reply photo draws inside modal.
+        app.open_thread("M1".to_owned(), Some(MessageKey::Row(12)));
+        draw(&mut app, 100, 30);
+        finish_decodes(&mut app, &backend);
+        let term = draw(&mut app, 100, 30);
+        assert_eq!(app.areas.photos, []);
+        assert_eq!(app.areas.thread_photos.len(), 1);
+        let (photo_rect, msg_id, idx) = app.areas.thread_photos[0];
+        assert_eq!((msg_id, idx), (12, 0));
+        assert!(
+            app.areas
+                .thread_inner
+                .contains((photo_rect.x, photo_rect.y).into())
+        );
+        assert!(text_in(&term, photo_rect).join("\n").contains('▓'));
+    }
+
+    #[test]
+    fn thread_overlay_missing_parent_top_stays_pinned_across_redraws() {
+        let mut app = app();
+        let replies: Vec<super::MessageView> = (0..10_i64)
+            .map(|i| {
+                let mut reply = if i % 2 == 0 {
+                    mine(100 + i, &format!("reply row {i}"))
+                } else {
+                    message(100 + i, &format!("reply row {i}"))
+                };
+                reply.at = at(&format!("2026-12-09T14:{:02}:00Z", 1 + i));
+                reply.reply = Some(ReplyView::Unknown);
+                reply.thread_id = Some("M404".to_owned());
+                reply.thread_reply_count = 10;
+                reply
+            })
+            .collect();
+        app.on_session(Event::Conversation(Some(conversation(1, replies))));
+        app.open_thread("M404".to_owned(), Some(MessageKey::Row(109)));
+
+        // Simulate `Home`: jump to top of scrollable missing-parent thread (`top == 0 < span.start`).
+        app.thread.cursor = 0;
+        app.thread.scroll_from_bottom = usize::MAX;
+        app.thread.scroll_anchor = None;
+        app.thread.reveal_cursor = false;
+
+        let first = draw(&mut app, 80, 14);
+        let first_inner = text_in(&first, app.areas.thread_inner);
+        assert!(
+            first_inner
+                .iter()
+                .any(|row| row.contains("Original message not in loaded history")),
+            "{first_inner:#?}"
+        );
+        let scroll_after_first = app.thread.scroll_from_bottom;
+        assert!(scroll_after_first > 0);
+
+        // Second draw must preserve `top == 0` instead of shifting down to `spans[0].start`.
+        let second = draw(&mut app, 80, 14);
+        let second_inner = text_in(&second, app.areas.thread_inner);
+        assert_eq!(app.thread.scroll_from_bottom, scroll_after_first);
+        assert!(
+            second_inner
+                .iter()
+                .any(|row| row.contains("Original message not in loaded history")),
+            "{second_inner:#?}"
+        );
+    }
+
+    #[test]
+    fn thread_overlay_does_not_clobber_image_max_cols_across_frames() {
+        let (mut app, backend) = app_with_images();
+
+        let mut parent = message(11, "parent topic");
+        parent.thread_id = Some("M1".to_owned());
+        parent.thread_reply_count = 1;
+
+        let mut reply = mine(12, "reply with photo");
+        reply.reply = Some(ReplyView::Quote("parent topic".to_owned()));
+        reply.thread_id = Some("M1".to_owned());
+        reply.thread_reply_count = 1;
+        let mut r_photo = photo("reply.jpg");
+        r_photo.preview = PreviewState::Ready(PathBuf::from("/tmp/reply.jpg"));
+        reply.attachments = vec![r_photo];
+
+        app.on_session(Event::Conversation(Some(conversation(
+            1,
+            vec![parent, reply],
+        ))));
+
+        // Width 48 makes main pane inner width (~20) smaller than both MAX_IMAGE_COLS (36) and
+        // thread overlay inner width (~35), verifying the thread overlay adapts to its own width
+        // without clobbering/churning across subsequent frames.
+        draw(&mut app, 48, 24);
+        finish_decodes(&mut app, &backend);
+        assert_eq!(backend.prepare_calls().len(), 1);
+        let main_decode_width = backend.prepare_calls()[0].1.width;
+
+        app.open_thread("M1".to_owned(), Some(MessageKey::Row(12)));
+        draw(&mut app, 48, 24);
+        finish_decodes(&mut app, &backend);
+        assert_eq!(backend.prepare_calls().len(), 2);
+        let thread_decode_width = backend.prepare_calls()[1].1.width;
+        assert!(
+            thread_decode_width > main_decode_width,
+            "expected thread modal width ({thread_decode_width}) > main pane width ({main_decode_width})"
+        );
+
+        draw(&mut app, 48, 24);
+        assert_eq!(app.visible_decode_jobs().len(), 0);
+        draw(&mut app, 48, 24);
+        assert_eq!(app.visible_decode_jobs().len(), 0);
+        assert_eq!(backend.prepare_calls().len(), 2);
+    }
+
+    #[test]
+    fn thread_overlay_deduplicates_same_day_separator_and_keeps_different_day_separator() {
+        // Same-day parent + replies: date separator appears once above parent, not repeated
+        // beneath the thread divider.
+        let (parent, r1, r2) = thread_overlay_sample_messages();
+        let (rows, _, _, _) = super::build_thread_rows(
+            Some(&parent),
+            &[r1.clone(), r2.clone()],
+            false,
+            80,
+            now(),
+            &TimeZone::UTC,
+            MessageStyle::Box,
+            None,
+        );
+        let rendered: Vec<String> = rows.iter().map(|r| r.line.to_string()).collect();
+        let div_idx = rendered
+            .iter()
+            .position(|l| l.contains("─── 2 replies ───"))
+            .unwrap();
+        let today_before = rendered[..div_idx]
+            .iter()
+            .filter(|l| l.contains("Today"))
+            .count();
+        let today_after = rendered[div_idx + 1..]
+            .iter()
+            .filter(|l| l.contains("Today"))
+            .count();
+        assert_eq!(today_before, 1, "{rendered:#?}");
+        assert_eq!(today_after, 0, "{rendered:#?}");
+
+        // Different-day parent (Yesterday) + reply (Today): reply still gets its Today separator.
+        let mut earlier_parent = parent;
+        earlier_parent.at = at("2026-12-08T14:00:00Z");
+        earlier_parent.thread_reply_count = 1;
+        let mut next_day_reply = r1;
+        next_day_reply.thread_reply_count = 1;
+        let (diff_rows, _, _, _) = super::build_thread_rows(
+            Some(&earlier_parent),
+            &[next_day_reply.clone()],
+            false,
+            80,
+            now(),
+            &TimeZone::UTC,
+            MessageStyle::Box,
+            None,
+        );
+        let diff_rendered: Vec<String> = diff_rows.iter().map(|r| r.line.to_string()).collect();
+        let diff_div = diff_rendered
+            .iter()
+            .position(|l| l.contains("─── 1 reply ───"))
+            .unwrap();
+        assert!(
+            diff_rendered[..diff_div]
+                .iter()
+                .any(|l| l.contains("Yesterday")),
+            "{diff_rendered:#?}"
+        );
+        assert!(
+            diff_rendered[diff_div + 1..]
+                .iter()
+                .any(|l| l.contains("Today")),
+            "{diff_rendered:#?}"
+        );
+
+        // Missing parent: first reply still shows its date separator.
+        let (missing_rows, _, _, _) = super::build_thread_rows(
+            None,
+            &[next_day_reply],
+            false,
+            80,
+            now(),
+            &TimeZone::UTC,
+            MessageStyle::Box,
+            None,
+        );
+        let missing_rendered: Vec<String> =
+            missing_rows.iter().map(|r| r.line.to_string()).collect();
+        assert!(
+            missing_rendered.iter().any(|l| l.contains("Today")),
+            "{missing_rendered:#?}"
+        );
     }
 }

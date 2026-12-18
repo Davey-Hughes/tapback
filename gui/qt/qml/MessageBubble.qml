@@ -41,6 +41,12 @@ Item {
     required property bool deliveryFailed
     required property bool isSearchMatch
     required property bool isCurrentSearchMatch
+    required property string threadId
+    required property int threadReplyCount
+    required property bool isThreadRoot
+    required property bool showReplyQuote
+    required property bool showThreadFooter
+    required property string threadFooterText
 
     readonly property real maxBubbleWidth: Math.max(180, (root.listWidth - 32) * 0.72)
     readonly property real maxContentWidth: Math.max(156, maxBubbleWidth - 24)
@@ -54,7 +60,7 @@ Item {
         return root.bodyText
     }
     readonly property bool isStandalonePhoto: {
-        if (root.bodyDisplayText !== "" || root.hasReply
+        if (root.bodyDisplayText !== "" || root.showReplyQuote
                 || !root.attachments || root.attachments.length !== 1) {
             return false
         }
@@ -277,7 +283,7 @@ Item {
                     Rectangle {
                         id: replyStrip
                         objectName: "replyStrip"
-                        visible: root.hasReply
+                        visible: root.showReplyQuote
                         Layout.maximumWidth: root.maxContentWidth
                         implicitWidth: Math.min(root.maxContentWidth, replyRow.implicitWidth + 14)
                         implicitHeight: replyRow.implicitHeight + 8
@@ -310,6 +316,17 @@ Item {
                                 color: root.bubbleTextColor
                                 opacity: 0.88
                                 Layout.maximumWidth: root.maxContentWidth - 20
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            acceptedButtons: root.threadId !== "" ? Qt.LeftButton : Qt.NoButton
+                            cursorShape: root.threadId !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            onClicked: {
+                                if (root.threadId !== "") {
+                                    root.bridge.openThread(root.threadId)
+                                }
                             }
                         }
                     }
@@ -728,6 +745,45 @@ Item {
                 ToolTip.visible: bubbleHoverHandler.hovered && root.timeText !== ""
                 ToolTip.delay: 400
                 ToolTip.text: root.timeText
+            }
+        }
+
+        Button {
+            id: threadFooterButton
+            objectName: "threadFooterButton"
+            visible: root.showThreadFooter
+            text: "↳ " + root.threadFooterText
+            flat: true
+            hoverEnabled: true
+            padding: 0
+            implicitWidth: threadFooterLabel.implicitWidth + 12
+            implicitHeight: Math.max(20, threadFooterLabel.implicitHeight + 4)
+            Layout.alignment: root.fromMe ? Qt.AlignRight : Qt.AlignLeft
+            onClicked: {
+                if (root.threadId !== "") {
+                    root.bridge.openThread(root.threadId)
+                }
+            }
+
+            HoverHandler {
+                cursorShape: Qt.PointingHandCursor
+            }
+
+            background: Rectangle {
+                radius: 6
+                color: threadFooterButton.hovered
+                       ? Qt.alpha(root.accentColor, 0.14)
+                       : "transparent"
+            }
+
+            contentItem: Label {
+                id: threadFooterLabel
+                text: threadFooterButton.text
+                font.pointSize: Math.max(8, bodyTextEdit.font.pointSize * 0.85)
+                font.bold: true
+                color: root.accentColor
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
             }
         }
 

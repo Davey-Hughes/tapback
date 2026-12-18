@@ -12,6 +12,8 @@ Rectangle {
     required property color accentColor
     required property color accentTextColor
     required property bool darkTheme
+    property bool modalDialogOpen: false
+    property bool searchCapturingEsc: false
 
     property bool stickToBottom: true
     property bool pendingBottomScroll: false
@@ -798,10 +800,22 @@ Rectangle {
                 }
             }
 
+            ThreadOverlay {
+                id: threadOverlay
+                anchors.fill: parent
+                bridge: root.bridge
+                accentColor: root.accentColor
+                accentTextColor: root.accentTextColor
+                darkTheme: root.darkTheme
+                modalDialogOpen: root.modalDialogOpen
+                searchCapturingEsc: root.searchCapturingEsc
+            }
+
             DropArea {
                 id: attachmentDropArea
                 objectName: "attachmentDropArea"
                 anchors.fill: parent
+                z: 10
                 enabled: root.hasConversation && root.bridge.canSend && !root.bridge.readOnly
                 keys: ["text/uri-list"]
 

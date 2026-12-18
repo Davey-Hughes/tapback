@@ -1053,6 +1053,8 @@ private slots:
                     }},
                     .send_state = std::nullopt,
                     .delivery = std::nullopt,
+                    .thread_id = std::nullopt,
+                    .thread_reply_count = 0,
                 }},
                 .has_older = false,
                 .loading_older = false,
@@ -1142,6 +1144,8 @@ private slots:
                 .attachments = {},
                 .send_state = std::nullopt,
                 .delivery = std::nullopt,
+                .thread_id = std::nullopt,
+                .thread_reply_count = 0,
             });
         }
         msgs.push_back(tapback_ffi::MessageView{
@@ -1156,6 +1160,8 @@ private slots:
             .attachments = {},
             .send_state = tapback_ffi::SendState::kSending,
             .delivery = std::nullopt,
+            .thread_id = std::nullopt,
+            .thread_reply_count = 0,
         });
 
         portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
@@ -1210,6 +1216,8 @@ private slots:
             .send_state = std::nullopt,
             .delivery =
                 tapback_ffi::DeliveryStatus{tapback_ffi::DeliveryStatus::kDelivered{std::nullopt}},
+            .thread_id = std::nullopt,
+            .thread_reply_count = 0,
         };
         msgs.push_back(tapback_ffi::MessageView{
             .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{901}},
@@ -1223,6 +1231,8 @@ private slots:
             .attachments = {},
             .send_state = std::nullopt,
             .delivery = std::nullopt,
+            .thread_id = std::nullopt,
+            .thread_reply_count = 0,
         });
         portPtr->pushEvent(
             tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
@@ -1860,6 +1870,8 @@ private slots:
                 .attachments = {},
                 .send_state = std::nullopt,
                 .delivery = std::nullopt,
+                .thread_id = std::nullopt,
+                .thread_reply_count = 0,
             };
         };
 
@@ -2225,6 +2237,8 @@ private slots:
                 .attachments = std::move(attachments),
                 .send_state = std::nullopt,
                 .delivery = std::nullopt,
+                .thread_id = std::nullopt,
+                .thread_reply_count = 0,
             };
         };
 
@@ -2528,6 +2542,8 @@ private slots:
                 .attachments = {},
                 .send_state = std::nullopt,
                 .delivery = std::nullopt,
+                .thread_id = std::nullopt,
+                .thread_reply_count = 0,
             });
         }
         portPtr->pushEvent(
@@ -2705,6 +2721,8 @@ private slots:
                     .attachments = {},
                     .send_state = std::nullopt,
                     .delivery = std::nullopt,
+                    .thread_id = std::nullopt,
+                    .thread_reply_count = 0,
                 }},
                 .has_older = true,
                 .loading_older = false,
@@ -2823,6 +2841,557 @@ private slots:
         clickItem(roSession.window, roList);
         QTest::qWait(50);
         QVERIFY(!roCompose->property("activeFocus").toBool());
+    }
+
+    void consecutiveRepliesDeduplicateQuoteAndOpenThreadOverlay() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        constexpr qint64 baseMs = 1797076800000LL;
+        std::vector<tapback_ffi::MessageView> msgs;
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{1}},
+            .from_me = false,
+            .sender = std::string("Alex Example"),
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Parent message"}},
+            .at = baseMs,
+            .edited = false,
+            .reply = std::nullopt,
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M1"),
+            .thread_reply_count = 2,
+        });
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{2}},
+            .from_me = true,
+            .sender = std::nullopt,
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"First reply"}},
+            .at = baseMs + 60000,
+            .edited = false,
+            .reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent message"}},
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M1"),
+            .thread_reply_count = 2,
+        });
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{3}},
+            .from_me = true,
+            .sender = std::nullopt,
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Second reply"}},
+            .at = baseMs + 90000,
+            .edited = false,
+            .reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent message"}},
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M1"),
+            .thread_reply_count = 2,
+        });
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = std::move(msgs),
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QQuickItem *messageListView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(messageListView != nullptr);
+
+        QQuickItem *bubble1 = nullptr;
+        QQuickItem *bubble2 = nullptr;
+        QQuickItem *bubble3 = nullptr;
+        QTRY_VERIFY((bubble1 = findItem(messageListView, QStringLiteral("messageBubble_row_1"))) !=
+                    nullptr);
+        QTRY_VERIFY((bubble2 = findItem(messageListView, QStringLiteral("messageBubble_row_2"))) !=
+                    nullptr);
+        QTRY_VERIFY((bubble3 = findItem(messageListView, QStringLiteral("messageBubble_row_3"))) !=
+                    nullptr);
+
+        QQuickItem *replyStrip2 = findItem(bubble2, QStringLiteral("replyStrip"));
+        QQuickItem *replyStrip3 = findItem(bubble3, QStringLiteral("replyStrip"));
+        QVERIFY(replyStrip2 != nullptr && replyStrip3 != nullptr);
+        QTRY_VERIFY(replyStrip2->isVisible());
+        QVERIFY(!replyStrip3->isVisible());
+
+        QQuickItem *footer1 = findItem(bubble1, QStringLiteral("threadFooterButton"));
+        QQuickItem *footer2 = findItem(bubble2, QStringLiteral("threadFooterButton"));
+        QQuickItem *footer3 = findItem(bubble3, QStringLiteral("threadFooterButton"));
+        QVERIFY(footer1 != nullptr && footer2 != nullptr && footer3 != nullptr);
+        QTRY_VERIFY(footer1->isVisible());
+        QVERIFY(!footer2->isVisible());
+        QTRY_VERIFY(footer3->isVisible());
+        QVERIFY(footer1->property("text").toString().contains(QStringLiteral("2 replies")));
+        QVERIFY(footer3->property("text").toString().contains(QStringLiteral("2 replies")));
+
+        QQuickItem *threadOverlay = findItem(session.window, QStringLiteral("threadOverlay"));
+        QVERIFY(threadOverlay != nullptr);
+        QVERIFY(!threadOverlay->isVisible());
+
+        clickItem(session.window, footer3);
+        QTRY_VERIFY(session.bridge->threadOpen());
+        QTRY_VERIFY(threadOverlay->isVisible());
+
+        QQuickItem *threadListView = findItem(threadOverlay, QStringLiteral("threadListView"));
+        QQuickItem *missingBanner =
+            findItem(threadOverlay, QStringLiteral("threadMissingParentBanner"));
+        QVERIFY(threadListView != nullptr && missingBanner != nullptr);
+        QTRY_COMPARE(threadListView->property("count").toInt(), 3);
+        QVERIFY(!missingBanner->isVisible());
+
+        QQuickItem *threadDivider = nullptr;
+        QTRY_VERIFY((threadDivider = findItem(threadListView, QStringLiteral("threadDivider"))) !=
+                        nullptr &&
+                    threadDivider->isVisible());
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(!session.bridge->threadOpen());
+        QTRY_VERIFY(!threadOverlay->isVisible());
+
+        clickItem(session.window, replyStrip2);
+        QTRY_VERIFY(session.bridge->threadOpen());
+        QTRY_VERIFY(threadOverlay->isVisible());
+
+        QQuickItem *closeButton =
+            findItem(threadOverlay, QStringLiteral("threadOverlayCloseButton"));
+        QVERIFY(closeButton != nullptr);
+        clickItem(session.window, closeButton);
+        QTRY_VERIFY(!session.bridge->threadOpen());
+        QTRY_VERIFY(!threadOverlay->isVisible());
+
+        // Active search highlights + open ThreadOverlay: first Esc closes overlay without
+        // clearing search highlights; second Esc clears search highlights.
+        session.bridge->openSearchHit(1, 2, baseMs + 60000, QStringLiteral("reply"));
+        QTRY_COMPARE(session.bridge->activeSearchQuery(), QStringLiteral("reply"));
+        QTRY_VERIFY(session.bridge->searchMatchCount() > 0);
+
+        clickItem(session.window, footer3);
+        QTRY_VERIFY(session.bridge->threadOpen());
+        QTRY_VERIFY(threadOverlay->isVisible());
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(!session.bridge->threadOpen());
+        QTRY_VERIFY(!threadOverlay->isVisible());
+        QCOMPARE(session.bridge->activeSearchQuery(), QStringLiteral("reply"));
+        QVERIFY(session.bridge->searchMatchCount() > 0);
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(session.bridge->activeSearchQuery().isEmpty());
+        QCOMPARE(session.bridge->searchMatchCount(), 0);
+    }
+
+    void threadOverlayShowsMissingParentBannerAndBlocksClickThrough() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        constexpr qint64 baseMs = 1797076800000LL;
+        std::vector<tapback_ffi::MessageView> msgs;
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{10}},
+            .from_me = false,
+            .sender = std::string("Alex Example"),
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Orphan reply one"}},
+            .at = baseMs,
+            .edited = false,
+            .reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}},
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M404"),
+            .thread_reply_count = 2,
+        });
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{11}},
+            .from_me = true,
+            .sender = std::nullopt,
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Orphan reply two"}},
+            .at = baseMs + 60000,
+            .edited = false,
+            .reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}},
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M404"),
+            .thread_reply_count = 2,
+        });
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = std::move(msgs),
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QQuickItem *chatSearchField = findItem(session.window, QStringLiteral("chatSearchField"));
+        QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
+        QQuickItem *messageListView = findItem(session.window, QStringLiteral("messageListView"));
+        QVERIFY(chatSearchField != nullptr && composeArea != nullptr && messageListView != nullptr);
+
+        QQuickItem *bubble11 = nullptr;
+        QTRY_VERIFY((bubble11 = findItem(messageListView,
+                                         QStringLiteral("messageBubble_row_11"))) != nullptr);
+
+        clickItem(session.window, chatSearchField);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        QVERIFY(!composeArea->property("activeFocus").toBool());
+
+        QQuickItem *footer11 = findItem(bubble11, QStringLiteral("threadFooterButton"));
+        QVERIFY(footer11 != nullptr);
+        clickItem(session.window, footer11);
+
+        QQuickItem *threadOverlay = findItem(session.window, QStringLiteral("threadOverlay"));
+        QVERIFY(threadOverlay != nullptr);
+        QTRY_VERIFY(session.bridge->threadOpen());
+        QTRY_VERIFY(threadOverlay->isVisible());
+
+        QQuickItem *missingBanner =
+            findItem(threadOverlay, QStringLiteral("threadMissingParentBanner"));
+        QQuickItem *threadListView = findItem(threadOverlay, QStringLiteral("threadListView"));
+        QQuickItem *backdrop = findItem(threadOverlay, QStringLiteral("threadOverlayBackdrop"));
+        QVERIFY(missingBanner != nullptr && threadListView != nullptr && backdrop != nullptr);
+        QTRY_VERIFY(missingBanner->isVisible());
+        QTRY_COMPARE(threadListView->property("count").toInt(), 2);
+        QQuickItem *divider = findItem(threadListView, QStringLiteral("threadDivider"));
+        QVERIFY(divider == nullptr || !divider->isVisible());
+
+        // Clicking inside the card must not dismiss the overlay.
+        clickItem(session.window, missingBanner);
+        QTest::qWait(50);
+        QVERIFY(session.bridge->threadOpen());
+        QVERIFY(threadOverlay->isVisible());
+
+        // Clicking backdrop outside card closes overlay without focusing compose behind it.
+        const QPoint backdropCorner = backdrop->mapToScene(QPointF(8.0, 8.0)).toPoint();
+        QTest::mouseClick(session.window, Qt::LeftButton, Qt::NoModifier, backdropCorner);
+        QTRY_VERIFY(!session.bridge->threadOpen());
+        QTRY_VERIFY(!threadOverlay->isVisible());
+        QTest::qWait(50);
+        QVERIFY(!composeArea->property("activeFocus").toBool());
+    }
+
+    void threadOverlayTakesFocusFromComposeAndRespectsModalAndSearchEsc() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        constexpr qint64 baseMs = 1797076800000LL;
+        std::vector<tapback_ffi::MessageView> msgs;
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{1}},
+            .from_me = false,
+            .sender = std::string("Alex Example"),
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Parent message"}},
+            .at = baseMs,
+            .edited = false,
+            .reply = std::nullopt,
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M1"),
+            .thread_reply_count = 1,
+        });
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{2}},
+            .from_me = true,
+            .sender = std::nullopt,
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Threaded reply"}},
+            .at = baseMs + 60000,
+            .edited = false,
+            .reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent message"}},
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M1"),
+            .thread_reply_count = 1,
+        });
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = std::move(msgs),
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = true,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QQuickItem *composeArea = findItem(session.window, QStringLiteral("composeTextArea"));
+        QQuickItem *messageListView = findItem(session.window, QStringLiteral("messageListView"));
+        QQuickItem *threadOverlay = findItem(session.window, QStringLiteral("threadOverlay"));
+        QQuickItem *chatSearchField = findItem(session.window, QStringLiteral("chatSearchField"));
+        QObject *shortcutsDialog =
+            session.window->findChild<QObject *>(QStringLiteral("shortcutsDialog"));
+        QObject *attachFileAction =
+            session.window->findChild<QObject *>(QStringLiteral("attachFileAction"));
+        QObject *findNextAction =
+            session.window->findChild<QObject *>(QStringLiteral("findNextAction"));
+        QObject *findPrevAction =
+            session.window->findChild<QObject *>(QStringLiteral("findPrevAction"));
+        QObject *jumpToLatestAction =
+            session.window->findChild<QObject *>(QStringLiteral("jumpToLatestAction"));
+        QVERIFY(composeArea != nullptr && messageListView != nullptr && threadOverlay != nullptr &&
+                chatSearchField != nullptr && shortcutsDialog != nullptr &&
+                attachFileAction != nullptr && findNextAction != nullptr &&
+                findPrevAction != nullptr && jumpToLatestAction != nullptr);
+
+        QQuickItem *bubble2 = nullptr;
+        QTRY_VERIFY((bubble2 = findItem(messageListView, QStringLiteral("messageBubble_row_2"))) !=
+                    nullptr);
+        QQuickItem *replyStrip2 = findItem(bubble2, QStringLiteral("replyStrip"));
+        QVERIFY(replyStrip2 != nullptr);
+        QTRY_VERIFY(replyStrip2->isVisible());
+
+        // Turn on search highlights so findNext/findPrev would otherwise be enabled.
+        session.bridge->openSearchHit(1, 2, baseMs + 60000, QStringLiteral("reply"));
+        QTRY_VERIFY(session.bridge->searchMatchCount() > 0);
+        QTRY_VERIFY(attachFileAction->property("enabled").toBool());
+        QTRY_VERIFY(findNextAction->property("enabled").toBool());
+        QTRY_VERIFY(findPrevAction->property("enabled").toBool());
+        QTRY_VERIFY(jumpToLatestAction->property("enabled").toBool());
+
+        // Focus composeTextArea, enter a draft, then open ThreadOverlay via replyStrip.
+        clickItem(session.window, composeArea);
+        QTRY_VERIFY(composeArea->property("activeFocus").toBool());
+        typeText(session.window, QStringLiteral("Do not send this"));
+        QTRY_COMPARE(session.bridge->draftText(), QStringLiteral("Do not send this"));
+
+        clickItem(session.window, replyStrip2);
+        QTRY_VERIFY(session.bridge->threadOpen());
+        QTRY_VERIFY(threadOverlay->isVisible());
+        QTRY_VERIFY(!composeArea->property("activeFocus").toBool());
+        QVERIFY(!attachFileAction->property("enabled").toBool());
+        QVERIFY(!findNextAction->property("enabled").toBool());
+        QVERIFY(!findPrevAction->property("enabled").toBool());
+        QVERIFY(!jumpToLatestAction->property("enabled").toBool());
+
+        // Pressing Enter while ThreadOverlay is open must not send the hidden draft.
+        QTest::keyClick(session.window, Qt::Key_Return);
+        QTest::qWait(50);
+        QVERIFY(portPtr->recordedSend().sentTexts.isEmpty());
+        QCOMPARE(session.bridge->draftText(), QStringLiteral("Do not send this"));
+
+        // Opening ShortcutsDialog on top of ThreadOverlay: first Esc closes ShortcutsDialog only,
+        // second Esc closes ThreadOverlay.
+        QTest::keyClick(session.window, Qt::Key_F1);
+        QTRY_VERIFY(shortcutsDialog->property("opened").toBool());
+        QVERIFY(session.bridge->threadOpen());
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(!shortcutsDialog->property("opened").toBool());
+        QVERIFY(session.bridge->threadOpen());
+        QVERIFY(threadOverlay->isVisible());
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(!session.bridge->threadOpen());
+        QTRY_VERIFY(!threadOverlay->isVisible());
+
+        // Re-open ThreadOverlay, focus sidebar search and type query: first Esc clears search
+        // text without closing ThreadOverlay; second Esc closes ThreadOverlay.
+        clickItem(session.window, replyStrip2);
+        QTRY_VERIFY(session.bridge->threadOpen());
+        QTRY_VERIFY(threadOverlay->isVisible());
+
+        clickItem(session.window, chatSearchField);
+        QTRY_VERIFY(chatSearchField->property("activeFocus").toBool());
+        typeText(session.window, QStringLiteral("alex"));
+        QTRY_COMPARE(chatSearchField->property("text").toString(), QStringLiteral("alex"));
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_COMPARE(chatSearchField->property("text").toString(), QString());
+        QVERIFY(session.bridge->threadOpen());
+        QVERIFY(threadOverlay->isVisible());
+
+        QTest::keyClick(session.window, Qt::Key_Escape);
+        QTRY_VERIFY(!session.bridge->threadOpen());
+        QTRY_VERIFY(!threadOverlay->isVisible());
+    }
+
+    void threadOverlayTrackpadScrollUpStaysPinnedWhenLiveReplyArrives() {
+        auto port = std::make_unique<StubSessionPort>();
+        auto *portPtr = port.get();
+        WindowSession session;
+        QVERIFY(session.openPort(std::move(port)));
+
+        constexpr qint64 baseMs = 1797076800000LL;
+        std::vector<tapback_ffi::MessageView> msgs;
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{1}},
+            .from_me = false,
+            .sender = std::string("Alex Example"),
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Thread root message"}},
+            .at = baseMs,
+            .edited = false,
+            .reply = std::nullopt,
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M1"),
+            .thread_reply_count = 30,
+        });
+        for (int i = 1; i <= 30; ++i) {
+            const bool fromMe = (i % 2) == 0;
+            msgs.push_back(tapback_ffi::MessageView{
+                .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{1 + i}},
+                .from_me = fromMe,
+                .sender = fromMe ? std::nullopt : std::optional<std::string>{"Alex Example"},
+                .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Thread reply number " +
+                                                                   std::to_string(i)}},
+                .at = baseMs + static_cast<int64_t>(i) * 60000,
+                .edited = false,
+                .reply =
+                    tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Thread root message"}},
+                .reactions = {},
+                .attachments = {},
+                .send_state = std::nullopt,
+                .delivery = std::nullopt,
+                .thread_id = std::string("M1"),
+                .thread_reply_count = 30,
+            });
+        }
+
+        portPtr->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
+            tapback_ffi::LinkState{tapback_ffi::LinkState::kConnected{}}}});
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = msgs,
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QTRY_COMPARE(session.bridge->messages()->count(), 31);
+        session.bridge->openThread(QStringLiteral("M1"));
+
+        QQuickItem *threadOverlay = findItem(session.window, QStringLiteral("threadOverlay"));
+        QVERIFY(threadOverlay != nullptr);
+        QTRY_VERIFY(threadOverlay->isVisible());
+
+        QQuickItem *threadListView = findItem(threadOverlay, QStringLiteral("threadListView"));
+        QVERIFY(threadListView != nullptr);
+        QTRY_COMPARE(threadListView->property("count").toInt(), 31);
+        QTRY_VERIFY(threadListView->property("contentHeight").toReal() >
+                    threadListView->height() * 2.0);
+        QTRY_VERIFY(threadListView->property("atYEnd").toBool());
+        QTRY_VERIFY(threadListView->property("stickToBottom").toBool());
+
+        const qreal bottomY = threadListView->property("contentY").toReal();
+        const QPointF center = threadListView->mapToScene(
+            QPointF(threadListView->width() / 2.0, threadListView->height() / 2.0));
+        const QPointF globalCenter = session.window->mapToGlobal(center);
+
+        // Trackpad pixel-delta scroll up must clear stickToBottom without relying on dragging.
+        QPointingDevice touchpad(
+            QStringLiteral("test-thread-touchpad"), 2, QInputDevice::DeviceType::TouchPad,
+            QPointingDevice::PointerType::Finger,
+            QInputDevice::Capability::Position | QInputDevice::Capability::PixelScroll |
+                QInputDevice::Capability::Scroll,
+            2, 0);
+        QWheelEvent tpBegin(center, globalCenter, QPoint(0, 0), QPoint(0, 0), Qt::NoButton,
+                            Qt::NoModifier, Qt::ScrollBegin, false,
+                            Qt::MouseEventSynthesizedBySystem, &touchpad);
+        tpBegin.setTimestamp(2000);
+        QCoreApplication::sendEvent(session.window, &tpBegin);
+        QTest::qWait(20);
+        for (int step = 1; step <= 4; ++step) {
+            QWheelEvent tpUp(center, globalCenter, QPoint(0, 60), QPoint(0, 120), Qt::NoButton,
+                             Qt::NoModifier, Qt::ScrollUpdate, false,
+                             Qt::MouseEventSynthesizedBySystem, &touchpad);
+            tpUp.setTimestamp(2000 + step * 20);
+            QCoreApplication::sendEvent(session.window, &tpUp);
+            QTest::qWait(20);
+        }
+        QWheelEvent tpEnd(center, globalCenter, QPoint(0, 0), QPoint(0, 0), Qt::NoButton,
+                          Qt::NoModifier, Qt::ScrollEnd, false, Qt::MouseEventSynthesizedBySystem,
+                          &touchpad);
+        tpEnd.setTimestamp(2100);
+        QCoreApplication::sendEvent(session.window, &tpEnd);
+
+        QTRY_VERIFY(!threadListView->property("moving").toBool());
+        QTRY_VERIFY(threadListView->property("contentY").toReal() < bottomY - 40.0);
+        QVERIFY(!threadListView->property("atYEnd").toBool());
+        QVERIFY(!threadListView->property("stickToBottom").toBool());
+        const qreal scrolledUpY = threadListView->property("contentY").toReal();
+
+        // A live reply arriving while scrolled up must not snap the overlay back to the bottom.
+        for (auto &msg : msgs) {
+            msg.thread_reply_count = 31;
+        }
+        msgs.push_back(tapback_ffi::MessageView{
+            .key = tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{32}},
+            .from_me = false,
+            .sender = std::string("Alex Example"),
+            .body = tapback_ffi::Body{tapback_ffi::Body::kText{"Live reply while scrolled up"}},
+            .at = baseMs + 31 * 60000,
+            .edited = false,
+            .reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Thread root message"}},
+            .reactions = {},
+            .attachments = {},
+            .send_state = std::nullopt,
+            .delivery = std::nullopt,
+            .thread_id = std::string("M1"),
+            .thread_reply_count = 31,
+        });
+        portPtr->pushEvent(
+            tapback_ffi::Event{tapback_ffi::Event::kConversation{tapback_ffi::ConversationView{
+                .chat_id = 1,
+                .title = "Alex Example",
+                .is_group = false,
+                .messages = msgs,
+                .has_older = false,
+                .loading_older = false,
+                .has_newer = false,
+                .loading_newer = false,
+                .can_send = true,
+            }}});
+
+        QTRY_COMPARE(threadListView->property("count").toInt(), 32);
+        QTest::qWait(80);
+        QVERIFY(!threadListView->property("stickToBottom").toBool());
+        QVERIFY(!threadListView->property("atYEnd").toBool());
+        QVERIFY2(qAbs(threadListView->property("contentY").toReal() - scrolledUpY) < 40.0,
+                 qPrintable(QStringLiteral("expected contentY near %1, got %2")
+                                .arg(scrolledUpY)
+                                .arg(threadListView->property("contentY").toReal())));
     }
 };
 

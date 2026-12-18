@@ -112,6 +112,9 @@ pub struct Areas {
     /// The rows of each message on screen, as much of it as shows, with its index in the
     /// conversation.
     pub message_rows: Vec<(Rect, usize)>,
+    /// Clickable thread quote headers and `↳ N replies` footers on screen, with
+    /// `(thread_id, message_index)`.
+    pub thread_triggers: Vec<(Rect, String, usize)>,
     /// The newest message's last row is on screen.
     pub newest_on_screen: bool,
     /// The oldest loaded message's first row is on screen.
@@ -126,6 +129,28 @@ pub struct Areas {
     pub new_chat_rows: Vec<(Rect, NewChatTarget)>,
     /// Bounds of the Attach file modal while open, for click-outside dismissal.
     pub attach_overlay: Option<Rect>,
+    /// Bounds of the read-only Thread overlay while open, for click-outside dismissal and wheel.
+    pub thread_overlay: Rect,
+    /// Inner content rect of the read-only Thread overlay while open.
+    pub thread_inner: Rect,
+    /// Rendered rows of each projected thread message (`[parent?, reply_0, ...]`).
+    pub thread_rows: Vec<(Rect, usize)>,
+    /// Each attachment placeholder on screen inside the Thread overlay.
+    pub thread_placeholders: Vec<(Rect, i64, usize)>,
+    /// Each visible inline photo slot on screen inside the Thread overlay.
+    pub thread_photos: Vec<(Rect, i64, usize)>,
+}
+
+/// Read-only Thread modal overlay state (`t` on a thread message or clicking a thread trigger).
+#[derive(Debug, Default)]
+pub(crate) struct ThreadState {
+    pub(crate) open_thread_id: Option<String>,
+    /// Index into the projected thread messages: `[parent?, reply_0, reply_1, ...]`.
+    pub(crate) cursor: usize,
+    pub(crate) scroll_from_bottom: usize,
+    pub(crate) scroll_anchor: Option<(MessageKey, isize)>,
+    /// The next frame reveals `cursor` inside the thread viewport, then clears this.
+    pub(crate) reveal_cursor: bool,
 }
 
 /// New Chat modal overlay state (`Ctrl-T` anywhere, `c` outside compose).
@@ -303,6 +328,8 @@ pub struct App {
     pub(crate) last_prefetch_targets: Vec<i64>,
     /// Attach file path prompt modal.
     pub(crate) attach_prompt: AttachPromptState,
+    /// Read-only Thread modal overlay.
+    pub(crate) thread: ThreadState,
     /// Per-conversation staged attachment shown as a chip above the compose input.
     pub(crate) staged_attachments: HashMap<ComposeTarget, StagedAttachment>,
     /// Compose target awaiting an off-UI-thread clipboard image read, taken by the main event loop.
@@ -380,6 +407,7 @@ impl App {
             pending_jump_to_latest: None,
             last_prefetch_targets: Vec::new(),
             attach_prompt: AttachPromptState::default(),
+            thread: ThreadState::default(),
             staged_attachments: HashMap::new(),
             pending_clipboard_target: None,
             pending_sent_attachments: VecDeque::new(),
@@ -946,6 +974,109 @@ impl App {
             .collect()
     }
 
+    /// Returns `(loaded_parent, chronological_replies)` for the currently open thread, if any.
+    #[must_use]
+    pub(crate) fn thread_messages(&self) -> (Option<&MessageView>, Vec<&MessageView>) {
+        let Some(thread_id) = self.thread.open_thread_id.as_deref() else {
+            return (None, Vec::new());
+        };
+        let Some(conversation) = &self.conversation else {
+            return (None, Vec::new());
+        };
+        collect_thread_messages(&conversation.messages, thread_id)
+    }
+
+    /// Number of projected messages (`[parent?, reply_0, ...]`) in the open thread.
+    #[must_use]
+    pub(crate) fn thread_projected_len(&self) -> usize {
+        let (parent, replies) = self.thread_messages();
+        usize::from(parent.is_some()) + replies.len()
+    }
+
+    /// The message currently selected inside the open thread overlay.
+    #[must_use]
+    pub(crate) fn selected_thread_message(&self) -> Option<&MessageView> {
+        let (parent, replies) = self.thread_messages();
+        match (parent, self.thread.cursor) {
+            (Some(p), 0) => Some(p),
+            (Some(_), idx) => replies.get(idx - 1).copied(),
+            (None, idx) => replies.get(idx).copied(),
+        }
+    }
+
+    /// Opens the read-only thread overlay for `thread_id`, focusing `focus_key` when present.
+    pub(crate) fn open_thread(&mut self, thread_id: String, focus_key: Option<MessageKey>) {
+        let Some(conversation) = &self.conversation else {
+            return;
+        };
+        let (parent, replies) = collect_thread_messages(&conversation.messages, &thread_id);
+        if replies.is_empty() {
+            return;
+        }
+        let projected: Vec<MessageKey> = parent
+            .into_iter()
+            .chain(replies)
+            .map(|msg| msg.key)
+            .collect();
+        let cursor = focus_key
+            .and_then(|key| projected.iter().position(|&mk| mk == key))
+            .unwrap_or_else(|| projected.len().saturating_sub(1));
+        self.clear_vim_pending();
+        self.thread = ThreadState {
+            open_thread_id: Some(thread_id),
+            cursor,
+            scroll_from_bottom: 0,
+            scroll_anchor: None,
+            reveal_cursor: true,
+        };
+    }
+
+    /// Closes the read-only thread overlay.
+    pub(crate) fn close_thread(&mut self) {
+        if self.thread.open_thread_id.is_some() {
+            self.thread = ThreadState::default();
+            self.clear_vim_pending();
+        }
+    }
+
+    fn sync_thread_after_conversation_update(&mut self, previous: Option<&ConversationView>) {
+        let Some(thread_id) = self.thread.open_thread_id.clone() else {
+            return;
+        };
+        let same_chat = matches!(
+            (previous, &self.conversation),
+            (Some(old), Some(new)) if old.chat_id == new.chat_id
+        );
+        if !same_chat {
+            self.close_thread();
+            return;
+        }
+        let prev_key = previous.and_then(|old| {
+            let (parent, replies) = collect_thread_messages(&old.messages, &thread_id);
+            parent
+                .into_iter()
+                .chain(replies)
+                .nth(self.thread.cursor)
+                .map(|msg| msg.key)
+        });
+        let (parent, replies) = self.thread_messages();
+        if replies.is_empty() {
+            self.close_thread();
+            return;
+        }
+        let projected: Vec<MessageKey> = parent
+            .into_iter()
+            .chain(replies)
+            .map(|msg| msg.key)
+            .collect();
+        self.thread.cursor = prev_key
+            .and_then(|key| projected.iter().position(|&mk| mk == key))
+            .unwrap_or_else(|| self.thread.cursor.min(projected.len() - 1));
+        if self.thread.scroll_from_bottom == 0 {
+            self.thread.scroll_anchor = None;
+        }
+    }
+
     /// Keeps the cursor on the same chat as the list reorders: an index would land on whichever
     /// chat moved into its place.
     fn set_chats(&mut self, chats: Vec<ChatView>) {
@@ -957,6 +1088,7 @@ impl App {
     }
 
     fn set_direct(&mut self, next: Option<DirectConversationView>) {
+        self.close_thread();
         let was_same = match (&self.direct, &next) {
             (Some(old), Some(new)) => old.to == new.to,
             _ => false,
@@ -1068,6 +1200,7 @@ impl App {
             }
         }
         self.conversation = next;
+        self.sync_thread_after_conversation_update(previous.as_ref());
         if let Some(chat_id) = self.conversation.as_ref().map(|conv| conv.chat_id) {
             self.sync_direct_transition(chat_id);
         }
@@ -1374,6 +1507,26 @@ fn message_matches(message: &MessageView, is_group: bool, needle: &str) -> bool 
         .attachments
         .iter()
         .any(|att| !find_matches(&att.name, needle).is_empty())
+}
+
+fn collect_thread_messages<'a>(
+    messages: &'a [MessageView],
+    thread_id: &str,
+) -> (Option<&'a MessageView>, Vec<&'a MessageView>) {
+    let mut parent = None;
+    let mut replies = Vec::new();
+    for msg in messages {
+        if msg.thread_id.as_deref() == Some(thread_id) {
+            if msg.reply.is_none() {
+                if parent.is_none() {
+                    parent = Some(msg);
+                }
+            } else {
+                replies.push(msg);
+            }
+        }
+    }
+    (parent, replies)
 }
 
 #[cfg(test)]

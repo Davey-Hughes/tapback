@@ -11,6 +11,7 @@
 #include <QSet>
 
 #include <algorithm>
+#include <iterator>
 #include <variant>
 
 namespace {
@@ -47,7 +48,7 @@ SessionBridge::SessionBridge(std::unique_ptr<SessionPort> port, bool readOnly,
                              }),
       searchDebounce_(searchDebounce), activityClearDelay_(activityClearDelay),
       chats_(new ChatsModel(this)), messages_(new MessagesModel(this)),
-      search_(new SearchModel(this)),
+      threadMessages_(new MessagesModel(this, true)), search_(new SearchModel(this)),
       newChat_(new NewChatModel(
           [this](const std::string &a, const std::string &b) {
               return port_->handlesMatch(a, b);
@@ -200,6 +201,14 @@ QUrl SessionBridge::stagedAttachmentPreviewUrl() const {
     return QUrl::fromLocalFile(QString::fromStdString(staged->path));
 }
 
+bool SessionBridge::threadOpen() const { return !openThreadId_.isEmpty(); }
+
+QString SessionBridge::threadTitle() const { return threadTitle_; }
+
+bool SessionBridge::threadParentMissing() const { return threadParentMissing_; }
+
+MessagesModel *SessionBridge::threadMessages() const { return threadMessages_; }
+
 void SessionBridge::setDraftText(const QString &text) {
     const auto target = activeComposeTarget();
     if (!target || drafts_.value(*target) == text) {
@@ -234,6 +243,9 @@ void SessionBridge::setAtBottom(bool atBottom) {
 void SessionBridge::openChat(qint64 chatId) {
     if (closing_.load(std::memory_order_acquire)) {
         return;
+    }
+    if (!hasActiveChat_ || isDirect_ || activeChatId_ != chatId) {
+        closeThread();
     }
     pendingDirectTo_.reset();
     closingDirect_ = closingDirect_ || isDirect_;
@@ -615,6 +627,7 @@ bool SessionBridge::startDirectChat(const QString &rawTo) {
         return false;
     }
     clearSearchHighlight();
+    closeThread();
     closingDirect_ =
         closingDirect_ || (isDirect_ && !port_->handlesMatch(directTo_.toStdString(), *validated));
     pendingDirectTo_ = QString::fromStdString(*validated);
@@ -759,6 +772,25 @@ void SessionBridge::clearStagedAttachment() {
     emit stagedAttachmentChanged();
 }
 
+void SessionBridge::openThread(const QString &threadId) {
+    if (closing_.load(std::memory_order_acquire) || threadId.isEmpty()) {
+        return;
+    }
+    projectThread(threadId, now(), openThreadId_ != threadId);
+}
+
+void SessionBridge::closeThread() {
+    if (openThreadId_.isEmpty() && threadTitle_.isEmpty() && !threadParentMissing_ &&
+        threadMessages_->count() == 0) {
+        return;
+    }
+    openThreadId_.clear();
+    threadTitle_.clear();
+    threadParentMissing_ = false;
+    threadMessages_->setThreadMessages({}, activeIsGroup_, false, now());
+    emit threadChanged();
+}
+
 void SessionBridge::readLoop(QPointer<SessionBridge> self) {
     while (!closing_.load(std::memory_order_acquire)) {
         std::optional<tapback_ffi::Event> event = port_->nextEvent();
@@ -878,6 +910,7 @@ void SessionBridge::handleConversation(const std::optional<tapback_ffi::Conversa
         pendingSearchJump_.reset();
         pendingRecenter_.reset();
         clearSearchHighlightState();
+        closeThread();
         messages_->setConversation(std::nullopt, now());
         updateActiveAvatar();
         emitSnapshotChanges(before);
@@ -885,6 +918,9 @@ void SessionBridge::handleConversation(const std::optional<tapback_ffi::Conversa
     }
 
     const bool sameChat = hasActiveChat_ && !isDirect_ && activeChatId_ == conv->chat_id;
+    if (!sameChat) {
+        closeThread();
+    }
     const bool matchesPendingJump =
         pendingSearchJump_.has_value() && pendingSearchJump_->chatId == conv->chat_id;
     if (!sameChat && !matchesPendingJump) {
@@ -951,6 +987,9 @@ void SessionBridge::handleConversation(const std::optional<tapback_ffi::Conversa
     recordAttachmentNames(conv->messages);
     matchLocalSentAttachments(ComposeTarget::chat(conv->chat_id), conv->messages);
     messages_->setConversation(conv, now());
+    if (!openThreadId_.isEmpty()) {
+        refreshThreadModel(now());
+    }
 
     int scrollRow = -1;
     const bool hadPendingSearchJump =
@@ -1005,6 +1044,7 @@ void SessionBridge::handleDirectConversation(
         activeIsGroup_ = false;
         conversationCanSend_ = false;
         attachmentNames_.clear();
+        closeThread();
         messages_->setDirectConversation(std::nullopt, now());
         updateActiveAvatar();
         emitSnapshotChanges(before);
@@ -1016,6 +1056,7 @@ void SessionBridge::handleDirectConversation(
     pendingSearchJump_.reset();
     pendingRecenter_.reset();
     clearSearchHighlightState();
+    closeThread();
 
     hasActiveChat_ = false;
     activeChatId_ = 0;
@@ -1320,6 +1361,61 @@ void SessionBridge::clearSearchHighlightState() {
     searchMatchIds_.clear();
     currentSearchMatchIndex_ = -1;
     messages_->setSearchHighlight({}, -1);
+}
+
+bool SessionBridge::projectThread(const QString &threadId, const QDateTime &now, bool forceEmit) {
+    const std::string targetId = threadId.toStdString();
+    std::optional<tapback_ffi::MessageView> parent;
+    std::vector<tapback_ffi::MessageView> replies;
+    for (const tapback_ffi::MessageView &msg : messages_->rawMessages()) {
+        if (!msg.thread_id.has_value() || *msg.thread_id != targetId) {
+            continue;
+        }
+        if (!msg.reply.has_value()) {
+            if (!parent.has_value()) {
+                parent = msg;
+            }
+        } else {
+            replies.push_back(msg);
+        }
+    }
+    if (replies.empty()) {
+        return false;
+    }
+
+    const bool hasParent = parent.has_value();
+    std::vector<tapback_ffi::MessageView> projected;
+    projected.reserve((hasParent ? 1 : 0) + replies.size());
+    if (hasParent) {
+        projected.push_back(std::move(*parent));
+    }
+    projected.insert(projected.end(), std::make_move_iterator(replies.begin()),
+                     std::make_move_iterator(replies.end()));
+
+    const size_t replyCount = projected.size() - (hasParent ? 1 : 0);
+    const QString nextTitle = (replyCount == 1) ? QStringLiteral("1 reply")
+                                                : QStringLiteral("%1 replies").arg(replyCount);
+    const bool nextMissing = !hasParent;
+    const bool changed = forceEmit || openThreadId_ != threadId || threadTitle_ != nextTitle ||
+                         threadParentMissing_ != nextMissing;
+
+    openThreadId_ = threadId;
+    threadTitle_ = nextTitle;
+    threadParentMissing_ = nextMissing;
+    threadMessages_->setThreadMessages(projected, activeIsGroup_, hasParent, now);
+    if (changed) {
+        emit threadChanged();
+    }
+    return true;
+}
+
+void SessionBridge::refreshThreadModel(const QDateTime &now) {
+    if (openThreadId_.isEmpty()) {
+        return;
+    }
+    if (!projectThread(openThreadId_, now, false)) {
+        closeThread();
+    }
 }
 
 SessionBridge::ActiveSnapshot SessionBridge::captureSnapshot() const {

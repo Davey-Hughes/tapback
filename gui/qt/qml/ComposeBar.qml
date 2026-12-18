@@ -13,7 +13,9 @@ Rectangle {
     required property color accentColor
     required property color accentTextColor
 
-    readonly property bool composeEnabled: root.bridge.canSend && !root.bridge.readOnly
+    readonly property bool composeEnabled: root.bridge.canSend
+                                         && !root.bridge.readOnly
+                                         && !root.bridge.threadOpen
     readonly property bool canSubmitDraft: root.composeEnabled
                                          && (draftInput.text.trim().length > 0
                                              || root.bridge.hasStagedAttachment)
@@ -328,8 +330,10 @@ Rectangle {
         }
 
         function onFocusComposeRequested(): void {
-            draftInput.forceActiveFocus()
-            draftInput.cursorPosition = draftInput.length
+            if (!root.bridge.threadOpen) {
+                draftInput.forceActiveFocus()
+                draftInput.cursorPosition = draftInput.length
+            }
         }
     }
 }

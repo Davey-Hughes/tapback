@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <limits>
 #include <utility>
 #include <variant>
 
@@ -108,8 +109,8 @@ QVariantList buildAttachments(const std::vector<tapback_ffi::AttachmentView> &at
 
 } // namespace
 
-MessagesModel::MessagesModel(QObject *parent)
-    : QAbstractListModel(parent), now_(QDateTime::currentDateTime()) {}
+MessagesModel::MessagesModel(QObject *parent, bool threadMode)
+    : QAbstractListModel(parent), threadMode_(threadMode), now_(QDateTime::currentDateTime()) {}
 
 int MessagesModel::rowCount(const QModelIndex &parent) const {
     if (parent.isValid()) {
@@ -177,6 +178,18 @@ QVariant MessagesModel::data(const QModelIndex &index, int role) const {
         return row.isSearchMatch;
     case IsCurrentSearchMatchRole:
         return row.isCurrentSearchMatch;
+    case ThreadIdRole:
+        return row.threadId;
+    case ThreadReplyCountRole:
+        return row.threadReplyCount;
+    case IsThreadRootRole:
+        return row.isThreadRoot;
+    case ShowReplyQuoteRole:
+        return row.showReplyQuote;
+    case ShowThreadFooterRole:
+        return row.showThreadFooter;
+    case ThreadFooterTextRole:
+        return row.threadFooterText;
     default:
         return {};
     }
@@ -210,10 +223,29 @@ QHash<int, QByteArray> MessagesModel::roleNames() const {
         {DeliveryFailedRole, QByteArrayLiteral("deliveryFailed")},
         {IsSearchMatchRole, QByteArrayLiteral("isSearchMatch")},
         {IsCurrentSearchMatchRole, QByteArrayLiteral("isCurrentSearchMatch")},
+        {ThreadIdRole, QByteArrayLiteral("threadId")},
+        {ThreadReplyCountRole, QByteArrayLiteral("threadReplyCount")},
+        {IsThreadRootRole, QByteArrayLiteral("isThreadRoot")},
+        {ShowReplyQuoteRole, QByteArrayLiteral("showReplyQuote")},
+        {ShowThreadFooterRole, QByteArrayLiteral("showThreadFooter")},
+        {ThreadFooterTextRole, QByteArrayLiteral("threadFooterText")},
     };
 }
 
 int MessagesModel::count() const { return static_cast<int>(rows_.size()); }
+
+void MessagesModel::setThreadMode(bool threadMode) {
+    if (threadMode_ == threadMode) {
+        return;
+    }
+    threadMode_ = threadMode;
+    if (messages_.empty()) {
+        return;
+    }
+    std::vector<RowData> previousRows = std::move(rows_);
+    rows_ = buildRows(messages_, isGroup_, now_);
+    emitChangedRuns(0, count(), previousRows);
+}
 
 void MessagesModel::setConversation(const std::optional<tapback_ffi::ConversationView> &conv,
                                     const QDateTime &now) {
@@ -232,6 +264,35 @@ void MessagesModel::setDirectConversation(
     }
     applyConversation(Mode::Direct, 0, QString::fromStdString(conv->to), false, conv->messages,
                       now);
+}
+
+void MessagesModel::setThreadMessages(const std::vector<tapback_ffi::MessageView> &messages,
+                                      bool isGroup, bool hasParent, const QDateTime &now) {
+    if (messages.empty()) {
+        clearModel();
+        return;
+    }
+    const bool sameThreadShape =
+        mode_ == Mode::Thread && isGroup_ == isGroup && threadHasParent_ == hasParent;
+    if (!sameThreadShape) {
+        const int oldCount = count();
+        beginResetModel();
+        mode_ = Mode::Thread;
+        chatId_ = 0;
+        directTo_.clear();
+        isGroup_ = isGroup;
+        threadHasParent_ = hasParent;
+        now_ = now;
+        messages_ = messages;
+        rows_ = buildRows(messages_, isGroup_, now_);
+        endResetModel();
+        if (count() != oldCount) {
+            emit countChanged();
+        }
+        return;
+    }
+    now_ = now;
+    applyMessagesUpdate(messages, false);
 }
 
 void MessagesModel::setSearchHighlight(const QSet<qint64> &matchIds, qint64 currentMatchId) {
@@ -321,6 +382,10 @@ std::optional<qint64> MessagesModel::closestRowIdTo(qint64 epochMs) const {
     return bestId;
 }
 
+const std::vector<tapback_ffi::MessageView> &MessagesModel::rawMessages() const {
+    return messages_;
+}
+
 std::optional<tapback_ffi::MessageView> MessagesModel::messageByLocalId(uint64_t localId) const {
     for (const tapback_ffi::MessageView &msg : messages_) {
         if (const auto *local =
@@ -342,6 +407,7 @@ void MessagesModel::clearModel() {
     chatId_ = 0;
     directTo_.clear();
     isGroup_ = false;
+    threadHasParent_ = false;
     messages_.clear();
     rows_.clear();
     endResetModel();
@@ -365,6 +431,7 @@ void MessagesModel::applyConversation(Mode targetMode, int64_t chatId, const QSt
         chatId_ = chatId;
         directTo_ = directTo;
         isGroup_ = isGroup;
+        threadHasParent_ = false;
         now_ = now;
         messages_ = messages;
         rows_ = buildRows(messages_, isGroup_, now_);
@@ -376,6 +443,11 @@ void MessagesModel::applyConversation(Mode targetMode, int64_t chatId, const QSt
     }
 
     now_ = now;
+    applyMessagesUpdate(messages, true);
+}
+
+void MessagesModel::applyMessagesUpdate(const std::vector<tapback_ffi::MessageView> &messages,
+                                        bool checkPrepend) {
     const size_t oldSize = messages_.size();
     const size_t newSize = messages.size();
 
@@ -393,7 +465,7 @@ void MessagesModel::applyConversation(Mode targetMode, int64_t chatId, const QSt
     }
 
     // Check LoadOlder prepend first so prepending older pages always emits prependedRows.
-    if (oldSize > 0 && newSize > oldSize) {
+    if (checkPrepend && oldSize > 0 && newSize > oldSize) {
         const size_t prependCount = newSize - oldSize;
         bool matchesSuffix = true;
         for (size_t i = 0; i < oldSize; ++i) {
@@ -552,6 +624,13 @@ MessagesModel::buildRows(const std::vector<tapback_ffi::MessageView> &messages, 
         const bool isSearchMatch = !isLocal && matchIds_.contains(messageId);
         const bool isCurrentSearchMatch = isSearchMatch && messageId == currentMatchId_;
 
+        const QString threadId =
+            msg.thread_id.has_value() ? QString::fromStdString(*msg.thread_id) : QString();
+        const int threadReplyCount = static_cast<int>(std::min<uint32_t>(
+            msg.thread_reply_count, static_cast<uint32_t>(std::numeric_limits<int>::max())));
+        const bool isThreadRoot =
+            !msg.reply.has_value() && !threadId.isEmpty() && threadReplyCount > 0;
+
         result.push_back(RowData{
             .isLocal = isLocal,
             .messageId = messageId,
@@ -579,24 +658,69 @@ MessagesModel::buildRows(const std::vector<tapback_ffi::MessageView> &messages, 
             .deliveryFailed = deliveryFailed,
             .isSearchMatch = isSearchMatch,
             .isCurrentSearchMatch = isCurrentSearchMatch,
+            .threadId = threadId,
+            .threadReplyCount = threadReplyCount,
+            .isThreadRoot = isThreadRoot,
+            .showReplyQuote = false,
+            .showThreadFooter = false,
+            .threadFooterText = {},
         });
     }
 
     const auto canCluster = [&](size_t prevIdx, size_t nextIdx) {
         const RowData &prev = result[prevIdx];
         const RowData &next = result[nextIdx];
+        if (threadMode_) {
+            if (prevIdx == 0 && threadHasParent_) {
+                return false;
+            }
+        } else {
+            if (prev.hasReply != next.hasReply) {
+                return false;
+            }
+            if (prev.hasReply && (prev.threadId.isEmpty() || prev.threadId != next.threadId)) {
+                return false;
+            }
+            if (prev.isThreadRoot) {
+                return false;
+            }
+        }
         return !next.showTimeHeader && prev.fromMe == next.fromMe &&
                (prev.fromMe || prev.sender == next.sender) &&
                (messages[nextIdx].at - messages[prevIdx].at <= kGroupGapMs);
     };
 
+    size_t groupStart = 0;
     for (size_t i = 0; i < result.size(); ++i) {
         const bool clusteredWithPrev = (i > 0) && canCluster(i - 1, i);
         const bool clusteredWithNext = (i + 1 < result.size()) && canCluster(i, i + 1);
         result[i].isGroupStart = !clusteredWithPrev;
         result[i].isGroupEnd = !clusteredWithNext;
+        if (result[i].isGroupStart) {
+            groupStart = i;
+        }
         result[i].showSender =
             isGroup && !result[i].fromMe && !result[i].sender.isEmpty() && result[i].isGroupStart;
+
+        if (threadMode_) {
+            result[i].showReplyQuote = false;
+            result[i].showThreadFooter = false;
+            result[i].threadFooterText.clear();
+        } else {
+            RowData &row = result[i];
+            row.showReplyQuote = row.hasReply && row.isGroupStart;
+            const bool directAfterRoot = (groupStart > 0) && result[groupStart - 1].isThreadRoot &&
+                                         result[groupStart - 1].threadId == row.threadId;
+            const bool showReplyGroupFooter = row.hasReply && row.isGroupEnd &&
+                                              !row.threadId.isEmpty() && row.threadReplyCount > 0 &&
+                                              (row.threadReplyCount >= 2 || !directAfterRoot);
+            row.showThreadFooter = row.isThreadRoot || showReplyGroupFooter;
+            if (row.showThreadFooter) {
+                row.threadFooterText = (row.threadReplyCount == 1)
+                                           ? QStringLiteral("1 reply")
+                                           : QStringLiteral("%1 replies").arg(row.threadReplyCount);
+            }
+        }
     }
 
     return result;

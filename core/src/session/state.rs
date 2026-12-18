@@ -2972,14 +2972,22 @@ impl State {
                     .get(open.chat_id, guid)
                     .map(|status| (id, status))
             });
+        let threads = resolve_threads(&open.messages);
         let mut messages: Vec<MessageView> = open
             .messages
             .iter()
-            .map(|message| {
+            .zip(&threads.reply_roots)
+            .map(|(message, reply_root)| {
                 let delivery = delivery_target
                     .filter(|(id, _)| *id == message.id)
                     .map(|(_, status)| status);
-                message.view(&open.messages, &self.previews.states, delivery)
+                message.view(
+                    &open.messages,
+                    &self.previews.states,
+                    delivery,
+                    reply_root.as_deref(),
+                    &threads.counts,
+                )
             })
             .collect();
         if !open.has_newer {
@@ -4576,6 +4584,8 @@ impl Loaded {
         loaded: &[Loaded],
         previews: &HashMap<(i64, usize), PreviewState>,
         delivery: Option<DeliveryStatus>,
+        reply_root: Option<&str>,
+        thread_counts: &HashMap<String, u32>,
     ) -> MessageView {
         let body = if self.unsent {
             Body::Unsent
@@ -4584,15 +4594,31 @@ impl Loaded {
         } else {
             Body::Unsupported
         };
-        let reply = self.reply_to.as_ref().map(|guid| {
-            loaded
-                .iter()
-                .find(|m| &m.guid == guid)
-                .filter(|target| !target.unsent && !target.text.is_empty())
-                .map_or(ReplyView::Unknown, |target| {
-                    ReplyView::Quote(target.text.chars().take(QUOTE_CHARS).collect())
-                })
-        });
+        let reply = if self.unsent {
+            None
+        } else {
+            self.reply_to.as_ref().map(|guid| {
+                loaded
+                    .iter()
+                    .find(|m| &m.guid == guid)
+                    .filter(|target| !target.unsent && !target.text.is_empty())
+                    .map_or(ReplyView::Unknown, |target| {
+                        ReplyView::Quote(target.text.chars().take(QUOTE_CHARS).collect())
+                    })
+            })
+        };
+        let thread_id = if let Some(root) = reply_root {
+            Some(root.to_owned())
+        } else if !self.guid.is_empty() && thread_counts.contains_key(&self.guid) {
+            Some(self.guid.clone())
+        } else {
+            None
+        };
+        let thread_reply_count = thread_id
+            .as_deref()
+            .and_then(|id| thread_counts.get(id))
+            .copied()
+            .unwrap_or(0);
         MessageView {
             key: MessageKey::Row(self.id),
             from_me: self.from_me,
@@ -4620,7 +4646,60 @@ impl Loaded {
                 .collect(),
             send_state: None,
             delivery,
+            thread_id,
+            thread_reply_count,
         }
+    }
+}
+
+struct ThreadIndex {
+    reply_roots: Vec<Option<String>>,
+    counts: HashMap<String, u32>,
+}
+
+/// Resolves each non-unsent reply to its flat thread root GUID and counts non-unsent replies per root.
+fn resolve_threads(loaded: &[Loaded]) -> ThreadIndex {
+    let by_guid: HashMap<&str, usize> = loaded
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| !message.guid.is_empty())
+        .map(|(idx, message)| (message.guid.as_str(), idx))
+        .collect();
+    let mut reply_roots = Vec::with_capacity(loaded.len());
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for message in loaded {
+        if message.unsent {
+            reply_roots.push(None);
+            continue;
+        }
+        let Some(mut target) = message.reply_to.as_deref() else {
+            reply_roots.push(None);
+            continue;
+        };
+        let mut visited = HashSet::new();
+        if !message.guid.is_empty() {
+            visited.insert(message.guid.as_str());
+        }
+        let root = loop {
+            if !visited.insert(target) {
+                break target;
+            }
+            let Some(&idx) = by_guid.get(target) else {
+                break target;
+            };
+            match loaded[idx].reply_to.as_deref() {
+                Some(next) => target = next,
+                None => break loaded[idx].guid.as_str(),
+            }
+        };
+        let root_owned = root.to_owned();
+        let count = counts.entry(root_owned.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        reply_roots.push(Some(root_owned));
+    }
+    ThreadIndex {
+        reply_roots,
+        counts,
     }
 }
 
@@ -4691,6 +4770,8 @@ impl Outgoing {
             attachments,
             send_state: Some(self.state),
             delivery: None,
+            thread_id: None,
+            thread_reply_count: 0,
         }
     }
 }
@@ -6922,6 +7003,129 @@ mod tests {
             view.messages[5].reply,
             Some(ReplyView::Quote("plain words".to_owned()))
         );
+    }
+
+    #[test]
+    fn thread_metadata_groups_direct_chained_and_missing_root_replies() {
+        let mut run = ready_run();
+        let m1 = row(1, "root message");
+        let mut m2 = row(2, "direct reply");
+        m2["reply_to_guid"] = json!("M1");
+        let mut m3 = row(3, "chained reply");
+        m3["reply_to_guid"] = json!("M2");
+        let mut m4 = row(4, "reply to missing one");
+        m4["reply_to_guid"] = json!("M404");
+        let mut m5 = row(5, "reply to missing two");
+        m5["reply_to_guid"] = json!("M404");
+        let mut m6 = row(6, "reply to other missing");
+        m6["reply_to_guid"] = json!("M405");
+        let m7 = row(7, "standalone message");
+
+        let view = opened(
+            &mut run,
+            1,
+            json!({ "messages": [m1, m2, m3, m4, m5, m6, m7] }),
+        );
+
+        assert_eq!(view.messages[0].thread_id.as_deref(), Some("M1"));
+        assert_eq!(view.messages[0].thread_reply_count, 2);
+        assert_eq!(view.messages[0].reply, None);
+
+        assert_eq!(view.messages[1].thread_id.as_deref(), Some("M1"));
+        assert_eq!(view.messages[1].thread_reply_count, 2);
+        assert_eq!(
+            view.messages[1].reply,
+            Some(ReplyView::Quote("root message".to_owned()))
+        );
+
+        assert_eq!(view.messages[2].thread_id.as_deref(), Some("M1"));
+        assert_eq!(view.messages[2].thread_reply_count, 2);
+        assert_eq!(
+            view.messages[2].reply,
+            Some(ReplyView::Quote("direct reply".to_owned()))
+        );
+
+        assert_eq!(view.messages[3].thread_id.as_deref(), Some("M404"));
+        assert_eq!(view.messages[3].thread_reply_count, 2);
+        assert_eq!(view.messages[3].reply, Some(ReplyView::Unknown));
+
+        assert_eq!(view.messages[4].thread_id.as_deref(), Some("M404"));
+        assert_eq!(view.messages[4].thread_reply_count, 2);
+        assert_eq!(view.messages[4].reply, Some(ReplyView::Unknown));
+
+        assert_eq!(view.messages[5].thread_id.as_deref(), Some("M405"));
+        assert_eq!(view.messages[5].thread_reply_count, 1);
+        assert_eq!(view.messages[5].reply, Some(ReplyView::Unknown));
+
+        assert_eq!(view.messages[6].thread_id, None);
+        assert_eq!(view.messages[6].thread_reply_count, 0);
+    }
+
+    #[test]
+    fn thread_metadata_excludes_unsent_replies_and_preserves_unsent_or_attachment_parents() {
+        let mut run = ready_run();
+        let mut m1 = row(1, "withdrawn parent");
+        m1["unsent_at"] = json!(at(1));
+        let mut m2 = row(2, "reply to unsent parent");
+        m2["reply_to_guid"] = json!("M1");
+        let mut m3 = row(3, "withdrawn reply");
+        m3["unsent_at"] = json!(at(3));
+        m3["reply_to_guid"] = json!("M1");
+        let mut m4 = row(4, "\u{FFFC}");
+        m4["attachments"] = json!([{"transfer_name": "photo.jpg", "mime_type": "image/jpeg"}]);
+        let mut m5 = row(5, "reply to photo");
+        m5["reply_to_guid"] = json!("M4");
+
+        let view = opened(&mut run, 1, json!({ "messages": [m1, m2, m3, m4, m5] }));
+
+        assert_eq!(view.messages[0].thread_id.as_deref(), Some("M1"));
+        assert_eq!(view.messages[0].thread_reply_count, 1);
+        assert_eq!(view.messages[0].body, Body::Unsent);
+
+        assert_eq!(view.messages[1].thread_id.as_deref(), Some("M1"));
+        assert_eq!(view.messages[1].thread_reply_count, 1);
+        assert_eq!(view.messages[1].reply, Some(ReplyView::Unknown));
+
+        assert_eq!(view.messages[2].thread_id, None);
+        assert_eq!(view.messages[2].thread_reply_count, 0);
+        assert_eq!(view.messages[2].reply, None);
+        assert_eq!(view.messages[2].body, Body::Unsent);
+
+        assert_eq!(view.messages[3].thread_id.as_deref(), Some("M4"));
+        assert_eq!(view.messages[3].thread_reply_count, 1);
+
+        assert_eq!(view.messages[4].thread_id.as_deref(), Some("M4"));
+        assert_eq!(view.messages[4].thread_reply_count, 1);
+        assert_eq!(view.messages[4].reply, Some(ReplyView::Unknown));
+    }
+
+    #[test]
+    fn thread_metadata_breaks_reply_cycles_safely() {
+        let mut run_a = ready_run();
+        let mut run_b = ready_run();
+        let mut m1 = row(1, "cycle one");
+        m1["reply_to_guid"] = json!("M2");
+        let mut m2 = row(2, "cycle two");
+        m2["reply_to_guid"] = json!("M1");
+        let mut m3 = row(3, "self cycle");
+        m3["reply_to_guid"] = json!("M3");
+
+        let view_a = opened(
+            &mut run_a,
+            1,
+            json!({ "messages": [m1.clone(), m2.clone(), m3.clone()] }),
+        );
+        let view_b = opened(&mut run_b, 1, json!({ "messages": [m1, m2, m3] }));
+
+        assert_eq!(view_a.messages.len(), 3);
+        for (a, b) in view_a.messages.iter().zip(view_b.messages.iter()) {
+            assert!(a.thread_id.is_some());
+            assert!(a.thread_reply_count >= 1);
+            assert_eq!(a.thread_id, b.thread_id);
+            assert_eq!(a.thread_reply_count, b.thread_reply_count);
+        }
+        assert_eq!(view_a.messages[2].thread_id.as_deref(), Some("M3"));
+        assert_eq!(view_a.messages[2].thread_reply_count, 1);
     }
 
     #[test]

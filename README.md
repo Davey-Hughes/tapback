@@ -139,6 +139,7 @@ Focus moves between three panes: the chat list, the messages and the compose lin
 | Enter | messages | Load the selected message's first photo preview if unloaded, or open its first attachment in your viewer. |
 | 1 to 9 | messages | Load that photo preview if unloaded, or open that attachment of the selected message in your viewer. |
 | e | messages | On a message that was not sent, copy its text into the compose line (on a new line after anything typed there) and re-stage its local file if it was an attachment. |
+| t | messages | Open the read-only Thread overlay for the selected message's thread (Esc or t closes; Up/Down/j/k scroll; Enter and 1–9 open attachments). |
 | Enter | compose | Send the draft and any staged attachment. A blank draft without a staged attachment sends nothing. |
 | Ctrl-V, Alt-V | compose, attach prompt | Paste an image from the system clipboard (`wl-paste` on Wayland, `xclip` on X11, `pngpaste` or `osascript` on macOS, Windows PowerShell on Windows) and stage it in compose. Use `Alt-V` in Windows Terminal, which intercepts `Ctrl+V` by default. |
 | Ctrl-X | compose | Remove the staged attachment without clearing draft text. |
@@ -172,8 +173,9 @@ the compose box (displaying `INSERT` or `NORMAL` in the compose border when focu
 | `i`, `a`, `I`, `A`, `o`, `O` | compose (Normal) | Enter Insert mode before/after cursor, at line start/end, or on a new line below/above. |
 | `x`, `dd`, `D`, `C`, `dw`, `cw`, `cc`, `r<char>`, `u` | compose (Normal) | Delete, change, replace, and undo edits per draft. |
 
-Existing non-conflicting bindings (`1`–`9`, `c`, `e`, `f`, `/`, `n`, `N`, `r`, `q`, `Tab`, `Ctrl-F`,
-`Ctrl-J`, `Ctrl-K`, `Ctrl-L`, `Ctrl-N`, `Ctrl-P`, `Ctrl-T`, `Ctrl-C`) stay active in Vim mode.
+Existing non-conflicting bindings (`1`–`9`, `c`, `e`, `f`, `/`, `n`, `N`, `t`, `r`, `q`, `Tab`, `Ctrl-F`,
+`Ctrl-J`, `Ctrl-K`, `Ctrl-L`, `Ctrl-N`, `Ctrl-P`, `Ctrl-T`, `Ctrl-C`) stay active in Vim mode, and `gg`,
+`G`, `Ctrl-D`, and `Ctrl-U` also work inside the Thread overlay.
 
 On macOS, Option-Enter counts as Alt-Enter only when the terminal sends Option as Meta: "Use Option
 as Meta key" in Terminal.app, the Option key set to Esc+ in iTerm2, `macos-option-as-alt` in
@@ -185,6 +187,7 @@ every terminal.
 | Click a chat | Open it. |
 | Click the compose box | Focus it. |
 | Click a message | Select it. |
+| Click a reply quote or `↳ N replies` link | Open that message's Thread overlay. |
 | Click a `click to load` photo caption | Load and display its inline photo preview. |
 | Click an inline photo, loaded/failed caption, or file placeholder | Open the original attachment in your viewer. |
 | Wheel over the messages | Scroll the conversation. |
@@ -250,7 +253,8 @@ defaults when `XDG_CONFIG_HOME` is unset).
 |---|---|
 | `Ctrl+F`, `Ctrl+K` | Focus the inline sidebar search field to filter chats and search message history (`Up`/`Down` or `Ctrl+P`/`Ctrl+N` navigate results; `Enter` opens a chat hit and clears search, or jumps to a message hit while keeping results visible). |
 | `F3`, `Shift+F3` | Jump to next or previous search match. |
-| `Esc` | Clear inline sidebar search when focused, clear active search highlights in the conversation, or close an open dialog. |
+| `Esc` | Clear inline sidebar search when focused, clear active search highlights in the conversation, or close an open dialog or Thread overlay. |
+| Click a reply quote or `↳ N replies` link | Open the read-only Thread overlay for that thread; consecutive replies to the same thread group their reply quote on the first message and show a `↳ N replies` footer (`Esc` or clicking outside closes the overlay). |
 | `Ctrl+T`, `Ctrl+N` | Open New Chat to jump to or start a 1:1 conversation (`Ctrl+N` opens New Chat outside search, or steps down when sidebar search is focused; `Up`/`Down`, `Ctrl+P`/`Ctrl+N` navigate dialog results). |
 | `☰` menu | Open the sidebar overflow menu for **New Chat**, **Attach File**, **Known Contacts Only**, **Use iMessage Blue**, zoom controls, **Jump to Latest**, **Close Direct Chat**, **Reconnect**, **Keyboard Shortcuts**, and **Quit**. |
 | `Ctrl+O` | Open the Attach File dialog when the open chat can send. |

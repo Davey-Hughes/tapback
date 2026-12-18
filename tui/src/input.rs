@@ -156,7 +156,11 @@ impl App {
                     }
                     return Vec::new();
                 }
-                KeyCode::Char('a') if !self.search.open && !self.new_chat.open => {
+                KeyCode::Char('a')
+                    if !self.search.open
+                        && !self.new_chat.open
+                        && self.thread.open_thread_id.is_none() =>
+                {
                     self.open_attach_prompt();
                     return Vec::new();
                 }
@@ -168,6 +172,9 @@ impl App {
         }
         if self.new_chat.open {
             return self.new_chat_key(key);
+        }
+        if self.thread.open_thread_id.is_some() {
+            return self.thread_key(key);
         }
         if ctrl {
             match key.code {
@@ -244,6 +251,7 @@ impl App {
                 return self.open_attachment(index);
             }
             (KeyCode::Char('e'), Focus::Messages) => self.copy_failed_send(),
+            (KeyCode::Char('t'), Focus::Messages) => self.open_selected_thread(),
             (KeyCode::Char('g'), Focus::List | Focus::Messages) if self.vim => {
                 self.pending_key = Some(PendingKey::G);
             }
@@ -343,6 +351,7 @@ impl App {
             self.status_hint = Some("read-only mode".to_owned());
             return;
         }
+        self.close_thread();
         self.new_chat = NewChatState {
             open: true,
             ..NewChatState::default()
@@ -422,6 +431,7 @@ impl App {
 
     fn open_search(&mut self) {
         self.clear_vim_pending();
+        self.close_thread();
         if !self.search.open {
             self.search = SearchState {
                 open: true,
@@ -1048,6 +1058,9 @@ impl App {
             self.new_chat.error = None;
             return Vec::new();
         }
+        if self.thread.open_thread_id.is_some() {
+            return Vec::new();
+        }
         let save_undo = self.vim && !self.insert_undo_saved;
         let Some(draft) = self.compose_draft() else {
             return Vec::new();
@@ -1297,6 +1310,118 @@ impl App {
         }
     }
 
+    fn open_selected_thread(&mut self) {
+        let Some(msg) = self.selected() else {
+            return;
+        };
+        let Some(thread_id) = msg.thread_id.clone() else {
+            return;
+        };
+        let key = msg.key;
+        self.open_thread(thread_id, Some(key));
+    }
+
+    fn thread_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        if self.vim && self.pending_key == Some(PendingKey::G) {
+            self.pending_key = None;
+            if plain(key) && key.code == KeyCode::Char('g') {
+                self.jump_thread_top();
+            }
+            return Vec::new();
+        }
+        if self.vim && key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('u') => self.scroll_thread(Toward::Top, self.thread_half_page()),
+                KeyCode::Char('d') => self.scroll_thread(Toward::Bottom, self.thread_half_page()),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if !plain(key) {
+            return Vec::new();
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('t') => self.close_thread(),
+            KeyCode::Up | KeyCode::Char('k') => self.step_thread_cursor(Toward::Top),
+            KeyCode::Down | KeyCode::Char('j') => self.step_thread_cursor(Toward::Bottom),
+            KeyCode::PageUp => self.scroll_thread(Toward::Top, self.thread_page()),
+            KeyCode::PageDown => self.scroll_thread(Toward::Bottom, self.thread_page()),
+            KeyCode::Home => self.jump_thread_top(),
+            KeyCode::End => self.jump_thread_bottom(),
+            KeyCode::Char('g') if self.vim => self.pending_key = Some(PendingKey::G),
+            KeyCode::Char('G') if self.vim => self.jump_thread_bottom(),
+            KeyCode::Enter => return self.open_thread_attachment(0),
+            KeyCode::Char(digit @ '1'..='9') => {
+                let index = (u32::from(digit) - u32::from('1')) as usize;
+                return self.open_thread_attachment(index);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn step_thread_cursor(&mut self, toward: Toward) {
+        let Some(last) = self.thread_projected_len().checked_sub(1) else {
+            return;
+        };
+        self.thread.cursor = match toward {
+            Toward::Top => self.thread.cursor.saturating_sub(1),
+            Toward::Bottom => (self.thread.cursor + 1).min(last),
+        };
+        self.thread.reveal_cursor = true;
+        self.thread.scroll_anchor = None;
+    }
+
+    fn jump_thread_top(&mut self) {
+        if self.thread_projected_len() == 0 {
+            return;
+        }
+        self.thread.cursor = 0;
+        self.thread.scroll_from_bottom = usize::MAX;
+        self.thread.scroll_anchor = None;
+        self.thread.reveal_cursor = false;
+    }
+
+    fn jump_thread_bottom(&mut self) {
+        let Some(last) = self.thread_projected_len().checked_sub(1) else {
+            return;
+        };
+        self.thread.cursor = last;
+        self.thread.scroll_from_bottom = 0;
+        self.thread.scroll_anchor = None;
+        self.thread.reveal_cursor = false;
+    }
+
+    fn scroll_thread(&mut self, toward: Toward, rows: usize) {
+        self.thread.scroll_anchor = None;
+        self.thread.reveal_cursor = false;
+        self.thread.scroll_from_bottom = match toward {
+            Toward::Top => self.thread.scroll_from_bottom.saturating_add(rows),
+            Toward::Bottom => self.thread.scroll_from_bottom.saturating_sub(rows),
+        };
+    }
+
+    fn thread_page(&self) -> usize {
+        usize::from(self.areas.thread_inner.height)
+            .saturating_sub(1)
+            .max(1)
+    }
+
+    fn thread_half_page(&self) -> usize {
+        (usize::from(self.areas.thread_inner.height) / 2).max(1)
+    }
+
+    fn open_thread_attachment(&self, index: usize) -> Vec<Action> {
+        match self.selected_thread_message() {
+            Some(MessageView {
+                key: MessageKey::Row(message_id),
+                attachments,
+                ..
+            }) if index < attachments.len() => self.activate_attachment(*message_id, index),
+            _ => Vec::new(),
+        }
+    }
+
     /// Puts the text of a send that failed, or may have, in the draft: in place of a blank one, and
     /// on a new line after any text typed, which it must not wipe. Only a fresh Enter sends it
     /// again: a send that may have gone out must never go twice on its own.
@@ -1459,6 +1584,12 @@ impl App {
             }
             return;
         }
+        if self.thread.open_thread_id.is_some() {
+            if self.areas.thread_overlay.contains(at) {
+                self.scroll_thread(toward, usize::from(WHEEL_ROWS));
+            }
+            return;
+        }
         if self.areas.list.contains(at) {
             self.scroll_list(toward, usize::from(WHEEL_ROWS));
         } else if self.areas.messages.contains(at) {
@@ -1511,6 +1642,9 @@ impl App {
             }
             return Vec::new();
         }
+        if self.thread.open_thread_id.is_some() {
+            return self.thread_click(at);
+        }
         if let Some(&(_, chat_id)) = self.areas.chat_rows.iter().find(|(rect, _)| hit(rect)) {
             let index = self
                 .visible_chats()
@@ -1522,6 +1656,21 @@ impl App {
             self.enter_compose_insert();
             return Vec::new();
         }
+        if let Some((_, thread_id, index)) = self
+            .areas
+            .thread_triggers
+            .iter()
+            .find(|(rect, ..)| hit(rect))
+            .cloned()
+            && let Some(key) = self
+                .active_messages()
+                .and_then(|messages| messages.get(index))
+                .map(|msg| msg.key)
+        {
+            self.select_clicked_message(index);
+            self.open_thread(thread_id, Some(key));
+            return Vec::new();
+        }
         if let Some(&(_, index)) = self.areas.message_rows.iter().find(|(rect, _)| hit(rect))
             && self
                 .active_messages()
@@ -1529,12 +1678,7 @@ impl App {
         {
             // What was clicked is on screen already: revealing it could move the view under the
             // pointer.
-            self.message_cursor = Some(index);
-            self.pending_recenter = None;
-            self.pending_jump_to_latest = None;
-            self.center_cursor = false;
-            self.sync_search_match_to_cursor();
-            self.set_focus(Focus::Messages);
+            self.select_clicked_message(index);
         }
         if let Some(&(_, message_id, index)) = self.areas.photos.iter().find(|(rect, ..)| hit(rect))
         {
@@ -1542,6 +1686,41 @@ impl App {
         }
         self.areas
             .placeholders
+            .iter()
+            .find(|(rect, ..)| hit(rect))
+            .map_or_else(Vec::new, |&(_, message_id, index)| {
+                self.activate_attachment(message_id, index)
+            })
+    }
+
+    fn select_clicked_message(&mut self, index: usize) {
+        self.message_cursor = Some(index);
+        self.pending_recenter = None;
+        self.pending_jump_to_latest = None;
+        self.center_cursor = false;
+        self.sync_search_match_to_cursor();
+        self.set_focus(Focus::Messages);
+    }
+
+    fn thread_click(&mut self, at: Position) -> Vec<Action> {
+        let hit = |rect: &Rect| rect.contains(at);
+        if !self.areas.thread_overlay.contains(at) {
+            self.close_thread();
+            return Vec::new();
+        }
+        if let Some(&(_, index)) = self.areas.thread_rows.iter().find(|(rect, _)| hit(rect))
+            && index < self.thread_projected_len()
+        {
+            self.thread.cursor = index;
+            self.thread.reveal_cursor = false;
+        }
+        if let Some(&(_, message_id, index)) =
+            self.areas.thread_photos.iter().find(|(rect, ..)| hit(rect))
+        {
+            return vec![Action::OpenAttachment { message_id, index }];
+        }
+        self.areas
+            .thread_placeholders
             .iter()
             .find(|(rect, ..)| hit(rect))
             .map_or_else(Vec::new, |&(_, message_id, index)| {
@@ -5249,5 +5428,483 @@ mod tests {
             app.active_staged_attachment().map(|s| s.path.as_path()),
             Some(canonical.as_path())
         );
+    }
+
+    fn thread_fixture() -> Vec<MessageView> {
+        use crate::test_support::at;
+        use tapback_core::session::ReplyView;
+
+        let mut parent = message(10, "parent message");
+        parent.at = at("2026-12-09T14:00:00Z");
+        parent.thread_id = Some("M1".to_owned());
+        parent.thread_reply_count = 2;
+
+        let mut standalone = mine(11, "standalone message");
+        standalone.at = at("2026-12-09T14:00:05Z");
+
+        let mut r1 = mine(12, "first reply");
+        r1.at = at("2026-12-09T14:00:10Z");
+        r1.reply = Some(ReplyView::Quote("parent message".to_owned()));
+        r1.thread_id = Some("M1".to_owned());
+        r1.thread_reply_count = 2;
+
+        let mut r2 = message(13, "second reply");
+        r2.at = at("2026-12-09T14:00:20Z");
+        r2.reply = Some(ReplyView::Quote("parent message".to_owned()));
+        r2.thread_id = Some("M1".to_owned());
+        r2.thread_reply_count = 2;
+
+        vec![parent, standalone, r1, r2]
+    }
+
+    #[test]
+    fn pressing_t_opens_and_closes_thread_overlay_in_standard_and_vim_modes() {
+        for vim in [false, true] {
+            let mut app = connected();
+            app.vim = vim;
+            app.on_session(SessionEvent::Conversation(Some(conversation(
+                1,
+                thread_fixture(),
+            ))));
+            app.focus = Focus::Messages;
+
+            // Standalone message: `t` is a no-op.
+            app.message_cursor = Some(1);
+            assert_eq!(press(&mut app, KeyCode::Char('t')), []);
+            assert_eq!(app.thread.open_thread_id, None);
+
+            // Parent message: `t` opens thread with cursor on parent (index 0).
+            app.message_cursor = Some(0);
+            assert_eq!(press(&mut app, KeyCode::Char('t')), []);
+            assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+            assert_eq!(app.thread.cursor, 0);
+
+            // Paste and Ctrl-A are ignored while thread overlay is open (read-only).
+            assert_eq!(paste(&mut app, "ignored paste"), []);
+            assert_eq!(draft(&app, 1), "");
+            assert_eq!(
+                app.on_input(&with(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+                []
+            );
+            assert!(!app.attach_prompt.open);
+            assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+
+            // Esc closes thread and preserves main focus and cursor.
+            assert_eq!(press(&mut app, KeyCode::Esc), []);
+            assert_eq!(app.thread.open_thread_id, None);
+            assert_eq!(app.focus, Focus::Messages);
+            assert_eq!(app.message_cursor, Some(0));
+
+            // Reply message: `t` opens thread with cursor on that reply (index 2: [parent, r1, r2]).
+            app.message_cursor = Some(3);
+            assert_eq!(press(&mut app, KeyCode::Char('t')), []);
+            assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+            assert_eq!(app.thread.cursor, 2);
+
+            // `t` toggles the thread overlay closed and preserves main focus.
+            assert_eq!(press(&mut app, KeyCode::Char('t')), []);
+            assert_eq!(app.thread.open_thread_id, None);
+            assert_eq!(app.focus, Focus::Messages);
+            assert_eq!(app.message_cursor, Some(3));
+
+            // Ctrl-F / Ctrl-K / Ctrl-T close thread and open Search / New Chat.
+            press(&mut app, KeyCode::Char('t'));
+            assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+            app.on_input(&with(KeyCode::Char('f'), KeyModifiers::CONTROL));
+            assert_eq!(app.thread.open_thread_id, None);
+            assert!(app.search.open);
+            press(&mut app, KeyCode::Esc);
+
+            press(&mut app, KeyCode::Char('t'));
+            app.on_input(&with(KeyCode::Char('k'), KeyModifiers::CONTROL));
+            assert_eq!(app.thread.open_thread_id, None);
+            assert!(app.search.open);
+            press(&mut app, KeyCode::Esc);
+
+            press(&mut app, KeyCode::Char('t'));
+            app.on_input(&with(KeyCode::Char('t'), KeyModifiers::CONTROL));
+            assert_eq!(app.thread.open_thread_id, None);
+            assert!(app.new_chat.open);
+        }
+    }
+
+    #[test]
+    fn clicking_thread_footer_or_quote_line_opens_thread_overlay_and_clicking_outside_closes() {
+        let mut app = connected();
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            thread_fixture(),
+        ))));
+        draw(&mut app, 100, 30);
+
+        // Find the quote trigger on r1 (message index 2) and parent footer trigger (message index 0).
+        let quote_trigger = app
+            .areas
+            .thread_triggers
+            .iter()
+            .find(|(_, tid, idx)| tid == "M1" && *idx == 2)
+            .cloned()
+            .expect("quote trigger on r1");
+        let parent_footer = app
+            .areas
+            .thread_triggers
+            .iter()
+            .find(|(_, tid, idx)| tid == "M1" && *idx == 0)
+            .cloned()
+            .expect("footer trigger on parent");
+
+        // Clicking quote line selects message and opens thread with cursor on r1 (projected index 1).
+        assert_eq!(app.on_input(&click(quote_trigger.0)), []);
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+        assert_eq!(app.focus, Focus::Messages);
+        assert_eq!(app.message_cursor, Some(2));
+        assert_eq!(app.thread.cursor, 1);
+
+        // Draw with thread open and click the parent row inside the modal.
+        draw(&mut app, 100, 30);
+        assert!(app.areas.thread_overlay.width > 0);
+        assert_eq!(app.areas.thread_rows.len(), 3);
+        let parent_row = app.areas.thread_rows[0].0;
+        assert_eq!(app.on_input(&click(parent_row)), []);
+        assert_eq!(app.thread.cursor, 0);
+        // Click inside modal must NOT leak to main timeline cursor behind the modal.
+        assert_eq!(app.message_cursor, Some(2));
+
+        // Clicking outside the modal (on a chat row at top-left) closes thread without switching chats.
+        let outside = Rect::new(0, 0, 1, 1);
+        assert!(
+            !app.areas
+                .thread_overlay
+                .contains((outside.x, outside.y).into())
+        );
+        assert_eq!(app.on_input(&click(outside)), []);
+        assert_eq!(app.thread.open_thread_id, None);
+        assert_eq!(app.focus, Focus::Messages);
+
+        // Clicking the `↳ 2 replies` footer on the parent selects parent and opens thread at cursor 0.
+        draw(&mut app, 100, 30);
+        assert_eq!(app.on_input(&click(parent_footer.0)), []);
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+        assert_eq!(app.message_cursor, Some(0));
+        assert_eq!(app.thread.cursor, 0);
+    }
+
+    fn long_thread_with_attachments() -> Vec<MessageView> {
+        use crate::test_support::at;
+        use tapback_core::session::ReplyView;
+
+        let mut msgs = Vec::new();
+        let mut parent = message(100, "parent topic");
+        parent.at = at("2026-12-09T14:00:00Z");
+        parent.thread_id = Some("M1".to_owned());
+        parent.thread_reply_count = 10;
+        msgs.push(parent);
+
+        for i in 0..10_i64 {
+            let mut reply = if i % 2 == 0 {
+                mine(101 + i, &format!("reply number {i}"))
+            } else {
+                message(101 + i, &format!("reply number {i}"))
+            };
+            reply.at = at(&format!("2026-12-09T14:{:02}:00Z", 1 + i));
+            reply.reply = Some(ReplyView::Quote("parent topic".to_owned()));
+            reply.thread_id = Some("M1".to_owned());
+            reply.thread_reply_count = 10;
+            if i == 0 {
+                reply.attachments = vec![photo("snap.jpg")];
+            } else if i == 1 {
+                reply.attachments = vec![
+                    AttachmentView {
+                        kind: AttachmentKind::File,
+                        name: "notes.pdf".to_owned(),
+                        bytes: Some(2048),
+                        preview: PreviewState::None,
+                    },
+                    AttachmentView {
+                        kind: AttachmentKind::File,
+                        name: "slides.pdf".to_owned(),
+                        bytes: Some(4096),
+                        preview: PreviewState::None,
+                    },
+                ];
+            }
+            msgs.push(reply);
+        }
+        msgs
+    }
+
+    #[test]
+    fn thread_overlay_navigation_and_attachments_work() {
+        let (mut app, _backend) = app_with_images();
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            long_thread_with_attachments(),
+        ))));
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(2); // reply 1 (projected index 2)
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+        assert_eq!(app.thread.cursor, 2);
+
+        draw(&mut app, 80, 16);
+
+        // Standard navigation: j/k/Up/Down/Home/End/PageUp/PageDown.
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.thread.cursor, 1);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.thread.cursor, 2);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.thread.cursor, 1);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.thread.cursor, 2);
+
+        press(&mut app, KeyCode::End);
+        assert_eq!((app.thread.cursor, app.thread.scroll_from_bottom), (10, 0));
+
+        press(&mut app, KeyCode::PageUp);
+        let scrolled = app.thread.scroll_from_bottom;
+        assert!(scrolled > 0);
+        press(&mut app, KeyCode::PageDown);
+        assert!(app.thread.scroll_from_bottom < scrolled);
+
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.thread.cursor, 0);
+        draw(&mut app, 80, 16);
+        assert!(app.thread.scroll_from_bottom > 0);
+
+        // Vim navigation: G, gg, Ctrl-U, Ctrl-D.
+        app.vim = true;
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!((app.thread.cursor, app.thread.scroll_from_bottom), (10, 0));
+        draw(&mut app, 80, 16);
+
+        app.on_input(&with(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let after_u = app.thread.scroll_from_bottom;
+        assert!(after_u > 0);
+        app.on_input(&with(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(app.thread.scroll_from_bottom < after_u);
+
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.thread.cursor, 0);
+
+        // Attachments: reply 0 (index 1) has unloaded photo -> LoadPreview.
+        press(&mut app, KeyCode::Char('j'));
+        let load_preview = [Action::LoadPreview {
+            message_id: 101,
+            index: 0,
+        }];
+        assert_eq!(press(&mut app, KeyCode::Enter), load_preview);
+        assert_eq!(press(&mut app, KeyCode::Char('1')), load_preview);
+
+        // Reply 1 (index 2) has two file attachments -> OpenAttachment for Enter, 1, 2.
+        press(&mut app, KeyCode::Char('j'));
+        let open_first = [Action::OpenAttachment {
+            message_id: 102,
+            index: 0,
+        }];
+        assert_eq!(press(&mut app, KeyCode::Enter), open_first);
+        assert_eq!(press(&mut app, KeyCode::Char('1')), open_first);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('2')),
+            [Action::OpenAttachment {
+                message_id: 102,
+                index: 1
+            }]
+        );
+        assert_eq!(press(&mut app, KeyCode::Char('3')), []);
+
+        // Clicking a placeholder inside the thread modal activates its attachment.
+        draw(&mut app, 80, 16);
+        let placeholder = app
+            .areas
+            .thread_placeholders
+            .iter()
+            .find(|(_, msg_id, idx)| *msg_id == 102 && *idx == 0)
+            .copied()
+            .expect("placeholder for reply 1 attachment 0");
+        assert_eq!(app.on_input(&click(placeholder.0)), open_first);
+
+        // Wheel scrolls thread when inside overlay and never leaks to main timeline.
+        press(&mut app, KeyCode::End);
+        draw(&mut app, 80, 16);
+        app.on_input(&mouse(MouseEventKind::ScrollUp, Rect::new(0, 0, 1, 1)));
+        assert_eq!(
+            (app.thread.scroll_from_bottom, app.scroll_from_bottom),
+            (0, 0)
+        );
+        app.on_input(&mouse(MouseEventKind::ScrollUp, app.areas.thread_overlay));
+        assert!(app.thread.scroll_from_bottom > 0);
+        assert_eq!(app.scroll_from_bottom, 0);
+    }
+
+    #[test]
+    fn thread_overlay_updates_live_and_closes_on_chat_switch_or_all_replies_unsent() {
+        use crate::test_support::at;
+        use tapback_core::session::{Body, DirectConversationView, ReplyView};
+
+        let mut app = connected();
+        let mut parent = message(10, "parent message");
+        parent.at = at("2026-12-09T14:00:00Z");
+        parent.thread_id = Some("M1".to_owned());
+        parent.thread_reply_count = 1;
+
+        let mut r1 = mine(11, "first reply");
+        r1.at = at("2026-12-09T14:00:10Z");
+        r1.reply = Some(ReplyView::Quote("parent message".to_owned()));
+        r1.thread_id = Some("M1".to_owned());
+        r1.thread_reply_count = 1;
+
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![parent.clone(), r1.clone()],
+        ))));
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(1);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+        assert_eq!(app.thread.cursor, 1);
+        assert_eq!(app.thread.scroll_from_bottom, 0);
+        draw(&mut app, 100, 24);
+
+        // Live conversation update appends a new reply to the open thread.
+        let mut parent_2 = parent.clone();
+        parent_2.thread_reply_count = 2;
+        let mut r1_2 = r1.clone();
+        r1_2.thread_reply_count = 2;
+        let mut r2 = message(12, "live reply arrived");
+        r2.at = at("2026-12-09T14:00:20Z");
+        r2.reply = Some(ReplyView::Quote("parent message".to_owned()));
+        r2.thread_id = Some("M1".to_owned());
+        r2.thread_reply_count = 2;
+
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![parent_2, r1_2, r2],
+        ))));
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+        assert_eq!(app.thread.cursor, 1);
+        assert_eq!(app.thread.scroll_from_bottom, 0);
+        let (p, replies) = app.thread_messages();
+        assert_eq!(p.map(|m| m.key), Some(MessageKey::Row(10)));
+        assert_eq!(replies.len(), 2);
+        let term = draw(&mut app, 100, 24);
+        assert!(screen(&term).join("\n").contains("live reply arrived"));
+
+        // Unsending all replies closes the thread overlay.
+        let mut parent_0 = parent.clone();
+        parent_0.thread_id = None;
+        parent_0.thread_reply_count = 0;
+        let mut r1_unsent = message(11, "");
+        r1_unsent.body = Body::Unsent;
+        let mut r2_unsent = message(12, "");
+        r2_unsent.body = Body::Unsent;
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![parent_0, r1_unsent, r2_unsent],
+        ))));
+        assert_eq!(app.thread.open_thread_id, None);
+
+        // Switching to another chat closes an open thread.
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![parent.clone(), r1.clone()],
+        ))));
+        app.open_thread("M1".to_owned(), Some(MessageKey::Row(11)));
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            2,
+            vec![message(20, "other chat")],
+        ))));
+        assert_eq!(app.thread.open_thread_id, None);
+
+        // Switching to a direct conversation closes an open thread.
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![parent, r1],
+        ))));
+        app.open_thread("M1".to_owned(), Some(MessageKey::Row(11)));
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+        app.on_session(SessionEvent::DirectConversation(Some(
+            DirectConversationView {
+                to: "+15555550100".to_owned(),
+                messages: Vec::new(),
+                can_send: true,
+            },
+        )));
+        assert_eq!(app.thread.open_thread_id, None);
+    }
+
+    #[test]
+    fn thread_overlay_live_unsent_parent_and_inline_photo_click() {
+        use crate::test_support::at;
+        use tapback_core::session::{Body, ReplyView};
+
+        let (mut app, backend) = app_with_images();
+        app.on_session(SessionEvent::Link(LinkState::Connected));
+
+        let mut bg = message(9, "background photo");
+        bg.at = at("2026-12-09T13:59:00Z");
+        let mut bg_photo = photo("bg.jpg");
+        bg_photo.preview = PreviewState::Ready(PathBuf::from("/tmp/bg.jpg"));
+        bg.attachments = vec![bg_photo];
+
+        let mut parent = message(10, "withdrawn parent text");
+        parent.at = at("2026-12-09T14:00:00Z");
+        parent.thread_id = Some("M1".to_owned());
+        parent.thread_reply_count = 1;
+
+        let mut reply = mine(11, "reply with photo");
+        reply.at = at("2026-12-09T14:00:10Z");
+        reply.reply = Some(ReplyView::Quote("withdrawn parent text".to_owned()));
+        reply.thread_id = Some("M1".to_owned());
+        reply.thread_reply_count = 1;
+        let mut r_photo = photo("reply.jpg");
+        r_photo.preview = PreviewState::Ready(PathBuf::from("/tmp/reply.jpg"));
+        reply.attachments = vec![r_photo];
+
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![bg.clone(), parent.clone(), reply.clone()],
+        ))));
+        app.focus = Focus::Messages;
+        app.message_cursor = Some(0);
+        app.open_thread("M1".to_owned(), Some(MessageKey::Row(10)));
+
+        draw(&mut app, 100, 30);
+        finish_decodes(&mut app, &backend);
+        draw(&mut app, 100, 30);
+        assert_eq!(app.areas.photos, []);
+        assert_eq!(app.areas.thread_photos.len(), 1);
+        let (photo_rect, msg_id, idx) = app.areas.thread_photos[0];
+        assert_eq!((msg_id, idx), (11, 0));
+
+        // Clicking an inline photo inside the thread overlay opens it without leaking behind modal.
+        assert_eq!(
+            app.on_input(&click(photo_rect)),
+            [Action::OpenAttachment {
+                message_id: 11,
+                index: 0,
+            }]
+        );
+        assert_eq!(app.thread.cursor, 1);
+        assert_eq!(app.message_cursor, Some(0));
+
+        // Live unsend of the parent message keeps the thread open and hides withdrawn text.
+        let mut unsent_parent = parent;
+        unsent_parent.body = Body::Unsent;
+        let mut reply_after = reply;
+        reply_after.reply = Some(ReplyView::Unknown);
+        app.on_session(SessionEvent::Conversation(Some(conversation(
+            1,
+            vec![bg, unsent_parent, reply_after],
+        ))));
+        assert_eq!(app.thread.open_thread_id.as_deref(), Some("M1"));
+
+        let term = draw(&mut app, 100, 30);
+        let rendered = screen(&term).join("\n");
+        assert!(rendered.contains("message unsent"), "{rendered}");
+        assert!(!rendered.contains("withdrawn parent text"), "{rendered}");
     }
 }

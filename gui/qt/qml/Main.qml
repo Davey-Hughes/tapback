@@ -95,6 +95,7 @@ ApplicationWindow {
         text: qsTr("Attach File")
         shortcut: "Ctrl+O"
         enabled: !root.modalDialogOpen
+                 && !root.bridge.threadOpen
                  && (root.bridge.hasActiveChat || root.bridge.isDirect)
                  && root.bridge.canSend
                  && !root.bridge.readOnly
@@ -133,6 +134,7 @@ ApplicationWindow {
         text: qsTr("Find Next")
         shortcut: "F3"
         enabled: !root.modalDialogOpen
+                 && !root.bridge.threadOpen
                  && (root.bridge.hasActiveChat || root.bridge.isDirect)
                  && root.bridge.activeSearchQuery !== ""
                  && root.bridge.searchMatchCount > 0
@@ -145,6 +147,7 @@ ApplicationWindow {
         text: qsTr("Find Previous")
         shortcut: "Shift+F3"
         enabled: !root.modalDialogOpen
+                 && !root.bridge.threadOpen
                  && (root.bridge.hasActiveChat || root.bridge.isDirect)
                  && root.bridge.activeSearchQuery !== ""
                  && root.bridge.searchMatchCount > 0
@@ -208,6 +211,7 @@ ApplicationWindow {
         objectName: "jumpToLatestAction"
         text: qsTr("Jump to Latest")
         enabled: !root.modalDialogOpen
+                 && !root.bridge.threadOpen
                  && root.bridge.hasActiveChat
                  && !root.bridge.isDirect
                  && root.bridge.hasNewer
@@ -261,6 +265,7 @@ ApplicationWindow {
         id: clearSearchShortcut
         sequence: "Esc"
         enabled: !root.modalDialogOpen
+                 && !root.bridge.threadOpen
                  && !(chatListPane.searchFocused && chatListPane.hasSearchText)
                  && root.bridge.activeSearchQuery !== ""
         onActivated: root.bridge.clearSearchHighlight()
@@ -402,6 +407,8 @@ ApplicationWindow {
             darkTheme: root.darkTheme
             accentColor: root.accentColor
             accentTextColor: root.accentTextColor
+            modalDialogOpen: root.modalDialogOpen
+            searchCapturingEsc: chatListPane.searchFocused && chatListPane.hasSearchText
             SplitView.fillWidth: true
             SplitView.minimumWidth: 360
         }

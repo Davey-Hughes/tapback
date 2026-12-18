@@ -77,6 +77,8 @@ tapback_ffi::MessageView makeMessage(tapback_ffi::MessageKey key, bool fromMe,
         .attachments = std::move(attachments),
         .send_state = sendState,
         .delivery = std::nullopt,
+        .thread_id = std::nullopt,
+        .thread_reply_count = 0,
     };
 }
 
@@ -571,6 +573,8 @@ private slots:
             .attachments = {},
             .send_state = tapback_ffi::SendState::kNotSent,
             .delivery = std::nullopt,
+            .thread_id = std::nullopt,
+            .thread_reply_count = 0,
         });
 
         rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kLink{
@@ -2506,6 +2510,143 @@ private slots:
         bridge.sendCurrentDraft();
         QCOMPARE(bridge.noticeText(), QString());
         QVERIFY(!bridge.hasDismissibleStatus());
+    }
+
+    void openThreadProjectsParentAndRepliesAndUpdatesLive() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
+
+        QVERIFY(!bridge.threadOpen());
+        QCOMPARE(bridge.threadTitle(), QString());
+        QVERIFY(!bridge.threadParentMissing());
+        QVERIFY(bridge.threadMessages() != nullptr);
+        QCOMPARE(bridge.threadMessages()->count(), 0);
+
+        const qint64 t0 = utcMs(2026, 12, 12, 14, 0);
+        auto parent = makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{1}},
+                                       false, "Parent", t0);
+        parent.sender = "Alex Example";
+        parent.thread_id = "M1";
+        parent.thread_reply_count = 2;
+
+        auto unrelated = makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{2}},
+                                          false, "Unrelated", t0 + 10 * 1000);
+        unrelated.sender = "Sam Example";
+
+        auto reply1 = makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{3}},
+                                       true, "Reply 1", t0 + 20 * 1000);
+        reply1.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent"}};
+        reply1.thread_id = "M1";
+        reply1.thread_reply_count = 2;
+
+        auto reply2 = makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{4}},
+                                       false, "Reply 2", t0 + 30 * 1000);
+        reply2.sender = "Alex Example";
+        reply2.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent"}};
+        reply2.thread_id = "M1";
+        reply2.thread_reply_count = 2;
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
+            makeConversation(10, "Group", true, {parent, unrelated, reply1, reply2})}});
+        QTRY_COMPARE(bridge.messages()->count(), 4);
+
+        QSignalSpy threadSpy(&bridge, &SessionBridge::threadChanged);
+        bridge.openThread(QStringLiteral("M1"));
+
+        QCOMPARE(threadSpy.count(), 1);
+        QVERIFY(bridge.threadOpen());
+        QVERIFY(!bridge.threadParentMissing());
+        QCOMPARE(bridge.threadTitle(), QStringLiteral("2 replies"));
+        QCOMPARE(bridge.threadMessages()->count(), 3);
+        QCOMPARE(bridge.threadMessages()->index(0, 0).data(MessagesModel::BodyTextRole).toString(),
+                 QStringLiteral("Parent"));
+
+        // Live update adds a 3rd reply.
+        parent.thread_reply_count = 3;
+        reply1.thread_reply_count = 3;
+        reply2.thread_reply_count = 3;
+        auto reply3 = makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{5}},
+                                       true, "Reply 3", t0 + 40 * 1000);
+        reply3.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kQuote{"Parent"}};
+        reply3.thread_id = "M1";
+        reply3.thread_reply_count = 3;
+
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
+            makeConversation(10, "Group", true, {parent, unrelated, reply1, reply2, reply3})}});
+        QTRY_COMPARE(bridge.threadMessages()->count(), 4);
+        QCOMPARE(bridge.threadTitle(), QStringLiteral("3 replies"));
+        QVERIFY(bridge.threadOpen());
+        QVERIFY(!bridge.threadParentMissing());
+
+        // Live parent unsend while replies remain keeps the thread open.
+        auto unsentParent = parent;
+        unsentParent.body = tapback_ffi::Body{tapback_ffi::Body::kUnsent{}};
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{makeConversation(
+            10, "Group", true, {unsentParent, unrelated, reply1, reply2, reply3})}});
+        QTRY_COMPARE(
+            bridge.threadMessages()->index(0, 0).data(MessagesModel::BodyTextRole).toString(),
+            QStringLiteral("Message unsent"));
+        QVERIFY(bridge.threadOpen());
+        QVERIFY(!bridge.threadParentMissing());
+        QCOMPARE(bridge.threadTitle(), QStringLiteral("3 replies"));
+
+        // Live update where all replies are unsent / gone closes the thread.
+        unsentParent.thread_id = std::nullopt;
+        unsentParent.thread_reply_count = 0;
+        rawPort->pushEvent(tapback_ffi::Event{tapback_ffi::Event::kConversation{
+            makeConversation(10, "Group", true, {unsentParent, unrelated})}});
+        QTRY_VERIFY(!bridge.threadOpen());
+        QCOMPARE(bridge.threadMessages()->count(), 0);
+        QCOMPARE(bridge.threadTitle(), QString());
+    }
+
+    void openThreadWithMissingParentAndCloseOnChatSwitch() {
+        auto port = std::make_unique<FakeSessionPort>();
+        FakeSessionPort *rawPort = port.get();
+        SessionBridge bridge(std::move(port), false, nullptr, fixedClock);
+
+        const qint64 t0 = utcMs(2026, 12, 12, 14, 0);
+        auto r1 = makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{101}},
+                                   false, "Reply A", t0);
+        r1.sender = "Alex Example";
+        r1.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}};
+        r1.thread_id = "M404";
+        r1.thread_reply_count = 2;
+
+        auto r2 = makeTimedMessage(tapback_ffi::MessageKey{tapback_ffi::MessageKey::kRow{102}},
+                                   true, "Reply B", t0 + 10 * 1000);
+        r2.reply = tapback_ffi::ReplyView{tapback_ffi::ReplyView::kUnknown{}};
+        r2.thread_id = "M404";
+        r2.thread_reply_count = 2;
+
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(10, "Chat 10", false, {r1, r2})}});
+        QTRY_COMPARE(bridge.messages()->count(), 2);
+
+        bridge.openThread(QStringLiteral("M404"));
+        QVERIFY(bridge.threadOpen());
+        QVERIFY(bridge.threadParentMissing());
+        QCOMPARE(bridge.threadTitle(), QStringLiteral("2 replies"));
+        QCOMPARE(bridge.threadMessages()->count(), 2);
+
+        // Switching to another chat closes the thread.
+        bridge.openChat(20);
+        QVERIFY(!bridge.threadOpen());
+        QCOMPARE(bridge.threadMessages()->count(), 0);
+        QVERIFY(!bridge.threadParentMissing());
+        QCOMPARE(bridge.threadTitle(), QString());
+
+        // Reopen on chat 10, then startDirectChat also closes the thread.
+        rawPort->pushEvent(tapback_ffi::Event{
+            tapback_ffi::Event::kConversation{makeConversation(10, "Chat 10", false, {r1, r2})}});
+        QTRY_COMPARE(bridge.messages()->count(), 2);
+        bridge.openThread(QStringLiteral("M404"));
+        QVERIFY(bridge.threadOpen());
+
+        QVERIFY(bridge.startDirectChat(QStringLiteral("+15551234567")));
+        QVERIFY(!bridge.threadOpen());
+        QCOMPARE(bridge.threadMessages()->count(), 0);
     }
 };
 

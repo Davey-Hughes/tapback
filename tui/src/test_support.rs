@@ -119,6 +119,8 @@ pub fn message(id: i64, text: &str) -> MessageView {
         attachments: Vec::new(),
         send_state: None,
         delivery: None,
+        thread_id: None,
+        thread_reply_count: 0,
     }
 }
 
